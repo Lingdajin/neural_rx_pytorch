@@ -14,6 +14,7 @@ function writeNeuralRxH5(filename, data)
 %   codedBits    [N,S,K,2,Qmax] single (0/1; Qmax <= 10)
 % Optional training teacher/comparison fields:
 %   channelEst   [N,S,K,2,2] complex, H(rx,layer)
+%   idealChannel [N,S,K,2,2] complex, ideal H(rx,layer) training label
 %   traditionalEq [N,S,K,2] complex
 
 arguments
@@ -53,6 +54,9 @@ if isfield(data, 'traditionalEq')
 end
 if isfield(data, 'channelEst')
     writeReal(filename, '/channel_est', complexToIQ(data.channelEst));
+end
+if isfield(data, 'idealChannel')
+    writeReal(filename, '/ideal_channel', complexToIQ(data.idealChannel));
 end
 end
 

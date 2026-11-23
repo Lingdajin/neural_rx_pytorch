@@ -20,6 +20,7 @@ ARRAY_FIELDS = {
     "dmrs_grid": 5,
     "dmrs_mask": 4,
     "channel_est": 6,
+    "ideal_channel": 6,
     "data_mask": 4,
     "tx_symbols": 5,
     "coded_bits": 5,
@@ -93,6 +94,7 @@ class MatlabH5Dataset(Dataset[dict[str, Tensor]]):
         self._handles: dict[Path, h5py.File] = {}
         optional_array_flags: dict[str, list[bool]] = {
             "channel_est": [],
+            "ideal_channel": [],
             "traditional_eq": [],
         }
         metadata: dict[str, list[np.ndarray]] = {name: [] for name in METADATA_FIELDS}
@@ -155,6 +157,19 @@ class MatlabH5Dataset(Dataset[dict[str, Tensor]]):
                         raise ValueError(
                             f"{path}: channel_est has invalid logical shape {channel_shape}."
                         )
+                if "ideal_channel" in handle:
+                    channel_shape = _logical_shape(handle["ideal_channel"], axis_order)
+                    if channel_shape != (
+                        count,
+                        num_symbols,
+                        max_subcarriers,
+                        2,
+                        2,
+                        2,
+                    ):
+                        raise ValueError(
+                            f"{path}: ideal_channel has invalid logical shape {channel_shape}."
+                        )
                 if "traditional_eq" in handle:
                     traditional_shape = _logical_shape(handle["traditional_eq"], axis_order)
                     if traditional_shape != (count, num_symbols, max_subcarriers, 2, 2):
@@ -203,6 +218,7 @@ class MatlabH5Dataset(Dataset[dict[str, Tensor]]):
                     f"{name} must be present in every shard or omitted from every shard."
                 )
         self.has_channel_est = all(optional_array_flags["channel_est"])
+        self.has_ideal_channel = all(optional_array_flags["ideal_channel"])
         self.has_traditional_eq = all(optional_array_flags["traditional_eq"])
 
         self.offsets = np.concatenate(
@@ -283,6 +299,8 @@ class MatlabH5Dataset(Dataset[dict[str, Tensor]]):
             names.extend(("tx_symbols", "coded_bits"))
         if self.has_channel_est:
             names.append("channel_est")
+        if self.require_targets and self.has_ideal_channel:
+            names.append("ideal_channel")
         if self.has_traditional_eq:
             names.append("traditional_eq")
         for name in names:

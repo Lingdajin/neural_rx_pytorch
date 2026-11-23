@@ -57,6 +57,7 @@ def create_dataset(
         handle.create_dataset("dmrs_mask", data=stored(dmrs_mask))
         if include_channel_est:
             handle.create_dataset("channel_est", data=stored(channel))
+        handle.create_dataset("ideal_channel", data=stored(channel))
         handle.create_dataset("data_mask", data=stored(mask))
         handle.create_dataset("tx_symbols", data=stored(tx))
         handle.create_dataset("coded_bits", data=stored(bits))
@@ -111,11 +112,11 @@ class ReceiverSmokeTest(unittest.TestCase):
                 loss.backward()
                 self.assertTrue(any(parameter.grad is not None for parameter in model.parameters()))
                 no_teacher_batch = {
-                    name: value for name, value in batch.items() if name != "channel_est"
+                    name: value for name, value in batch.items() if name != "ideal_channel"
                 }
-                self.assertTrue(
-                    torch.isfinite(ReceiverLoss()(outputs, no_teacher_batch)["loss"])
-                )
+                no_teacher_losses = ReceiverLoss()(outputs, no_teacher_batch)
+                self.assertTrue(torch.isfinite(no_teacher_losses["loss"]))
+                self.assertEqual(float(no_teacher_losses["channel_loss"]), 0.0)
 
                 splits = make_stratified_splits(dataset, 0.5, 0.25, 0.25, seed=42)
                 self.assertEqual(sum(len(value) for value in splits.values()), len(dataset))
@@ -144,7 +145,7 @@ class ReceiverSmokeTest(unittest.TestCase):
                     left = python_data[index]
                     right = matlab_data[index]
                     for name in (
-                        "rx_grid", "dmrs_grid", "dmrs_mask", "channel_est",
+                        "rx_grid", "dmrs_grid", "dmrs_mask", "channel_est", "ideal_channel",
                         "data_mask", "tx_symbols", "coded_bits",
                     ):
                         torch.testing.assert_close(left[name], right[name])

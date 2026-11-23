@@ -102,6 +102,11 @@ def main() -> None:
     dataset = MatlabH5Dataset(
         args.data, max_bits_per_symbol=int(config["model"]["max_bits_per_symbol"])
     )
+    if not dataset.has_ideal_channel:
+        dataset.close()
+        raise ValueError(
+            "Training requires ideal_channel in every HDF5 shard for channel supervision."
+        )
     split = config["split"]
     split_path = output_dir / "splits.npz"
     if args.resume:

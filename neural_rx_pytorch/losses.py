@@ -41,12 +41,12 @@ class ReceiverLoss(nn.Module):
         )
         zero = bit_loss.new_zeros(())
         channel_loss = zero
-        if "channel_est" in batch and self.channel_weight > 0.0:
+        if "ideal_channel" in batch and self.channel_weight > 0.0:
             channel_mask = data_mask[:, :, :, None, :, None]
             channel_error = (
-                outputs["refined_channel"] - batch["channel_est"]
+                outputs["refined_channel"] - batch["ideal_channel"]
             ).square()
-            channel_power = batch["channel_est"].square()
+            channel_power = batch["ideal_channel"].square()
             channel_loss = (channel_error * channel_mask).sum() / (
                 (channel_power * channel_mask).sum().clamp_min(1e-8)
             )
