@@ -37,10 +37,34 @@ for _font in ("Microsoft YaHei", "SimHei", "SimSun", "KaiTi"):
 plt.rcParams["axes.unicode_minus"] = False
 
 
+# The report CSV groups by MCS and Qm but omits the table stored in its HDF5 shards.
+_REPORT_MCS_TABLES = {(6, 2): 1, (13, 4): 1, (24, 6): 1, (24, 8): 2, (24, 10): 4}
+_MODULATION_NAMES = {2: "QPSK", 4: "16QAM", 6: "64QAM", 8: "256QAM", 10: "1024QAM"}
+
+
+def _group_mcs_scenarios(
+    rows: list[dict[str, float]],
+) -> dict[tuple[int, int, int], list[dict[str, float]]]:
+    groups: dict[tuple[int, int, int], list[dict[str, float]]] = {}
+    for row in rows:
+        mcs = int(row["mcs_index"])
+        qm = int(row["qm"])
+        table_value = row.get("mcs_table", row.get("MCSTable"))
+        table = _REPORT_MCS_TABLES.get((mcs, qm), 0) if table_value is None else int(table_value)
+        groups.setdefault((mcs, qm, table), []).append(row)
+    return groups
+
+
+def _mcs_label(mcs: int, qm: int, table: int) -> str:
+    modulation = _MODULATION_NAMES.get(qm, f"Qm={qm}")
+    label = f"MCS {mcs} / {modulation}"
+    return f"{label} (Table {table})" if table else label
+
+
 def fig_training() -> None:
-    """Training curves from runs/pdsch_2x2/history.csv."""
+    """Training curves from runs/joint_pdsch_2x2_1124/history.csv."""
     rows = []
-    with (ROOT / "runs" / "pdsch_2x2" / "history.csv").open() as handle:
+    with (ROOT / "runs" / "joint_pdsch_2x2_1124" / "history.csv").open() as handle:
         for row in csv.DictReader(handle):
             rows.append({k: float(v) for k, v in row.items()})
     epochs = [int(r["epoch"]) for r in rows]
@@ -85,7 +109,7 @@ def fig_training() -> None:
     ax.grid(alpha=0.3)
     ax.legend()
 
-    fig.suptitle("神经接收机训练过程(runs/pdsch_2x2)", fontsize=12)
+    fig.suptitle("神经接收机训练过程(runs/joint_pdsch_2x2_1124)", fontsize=12)
     fig.tight_layout(rect=(0, 0, 1, 0.97))
     fig.savefig(OUT / "fig_training.png")
     plt.close(fig)
@@ -93,9 +117,9 @@ def fig_training() -> None:
 
 
 def fig_ber_snr() -> None:
-    """Coded BER vs SNR grouped by RB from results/test/metrics_by_scenario.csv."""
+    """Coded BER vs SNR grouped by RB from results/joint_test_1124/metrics_by_scenario.csv."""
     rows = []
-    with (ROOT / "results" / "test" / "metrics_by_scenario.csv").open() as handle:
+    with (ROOT / "results" / "joint_test_1124" / "metrics_by_scenario.csv").open() as handle:
         for row in csv.DictReader(handle):
             rows.append({k: float(v) for k, v in row.items()})
     # RB adaptation must hold the modulation fixed.  MCS 6 is the QPSK
@@ -130,29 +154,17 @@ def fig_ber_snr() -> None:
 
 def fig_modulation_ber_snr() -> None:
     """Coded BER vs SNR grouped by modulation at a common RB allocation."""
-    rows = []
-    with (ROOT / "results" / "test" / "metrics_by_scenario.csv").open() as handle:
-        for row in csv.DictReader(handle):
-            rows.append({k: float(v) for k, v in row.items()})
     target_rb = 52
-    rows = [r for r in rows if int(r["num_rbs"]) == target_rb]
-    labels = {
-        6: "MCS 6 / QPSK (Qm=2)",
-        13: "MCS 13 / 16QAM (Qm=4)",
-        24: "MCS 24 / 64QAM (Qm=6)",
-    }
-    colors = {6: "#1f77b4", 13: "#ff7f0e", 24: "#2ca02c"}
+    rows = [r for r in _load_test_metrics() if int(r["num_rbs"]) == target_rb]
     fig, ax = plt.subplots(figsize=(6.8, 4.8))
-    for mcs in sorted({int(r["mcs_index"]) for r in rows}):
-        subset = [r for r in rows if int(r["mcs_index"]) == mcs]
+    for scenario, subset in sorted(_group_mcs_scenarios(rows).items()):
         subset.sort(key=lambda r: r["snr_db"])
         ax.semilogy(
             [r["snr_db"] for r in subset],
             [r["ber"] for r in subset],
             marker="o",
             ms=4,
-            color=colors.get(mcs),
-            label=labels.get(mcs, f"MCS {mcs}"),
+            label=_mcs_label(*scenario),
         )
     ax.set(
         xlabel="SNR (dB)",
@@ -170,7 +182,7 @@ def fig_modulation_ber_snr() -> None:
 def fig_evm_snr() -> None:
     """EVM vs SNR: neural vs traditional, averaged over RB."""
     rows = []
-    with (ROOT / "results" / "test" / "metrics_by_scenario.csv").open() as handle:
+    with (ROOT / "results" / "joint_test_1124" / "metrics_by_scenario.csv").open() as handle:
         for row in csv.DictReader(handle):
             rows.append({k: float(v) for k, v in row.items()})
     snrs = sorted({r["snr_db"] for r in rows})
@@ -245,7 +257,7 @@ def fig_constellation() -> None:
 def fig_pipeline_demo() -> None:
     """Schematic gain bars: EVM improvement vs SNR from test metrics."""
     rows = []
-    with (ROOT / "results" / "test" / "metrics_by_scenario.csv").open() as handle:
+    with (ROOT / "results" / "joint_test_1124" / "metrics_by_scenario.csv").open() as handle:
         for row in csv.DictReader(handle):
             rows.append({k: float(v) for k, v in row.items()})
     snrs = sorted({r["snr_db"] for r in rows})
@@ -268,7 +280,7 @@ def fig_pipeline_demo() -> None:
 
 def _load_test_metrics() -> list[dict[str, float]]:
     rows = []
-    with (ROOT / "results" / "test" / "metrics_by_scenario.csv").open() as handle:
+    with (ROOT / "results" / "joint_test_1124" / "metrics_by_scenario.csv").open() as handle:
         for row in csv.DictReader(handle):
             rows.append({k: float(v) for k, v in row.items()})
     return rows
@@ -282,24 +294,21 @@ def fig_rb_adaptation() -> None:
     # Use the middle SNR as a direct width comparison and show all-SNR spread.
     mid_snr = snrs[len(snrs) // 2]
     selected = [r for r in rows if r["snr_db"] == mid_snr]
-    selected.sort(key=lambda r: (r["mcs_index"], r["num_rbs"]))
-    mcs_values = sorted({int(r["mcs_index"]) for r in selected})
-    fig, axes = plt.subplots(1, 2, figsize=(10.2, 4.2))
+    fig, axes = plt.subplots(1, 2, figsize=(10.2, 4.8))
 
     ax = axes[0]
-    for mcs in mcs_values:
-        subset = [r for r in selected if int(r["mcs_index"]) == mcs]
+    for scenario, subset in sorted(_group_mcs_scenarios(selected).items()):
         subset.sort(key=lambda r: r["num_rbs"])
         ax.plot(
             [r["num_rbs"] for r in subset],
             [100 * r["neural_evm"] for r in subset],
             marker="o",
-            label=f"MCS {mcs}",
+            label=_mcs_label(*scenario),
         )
     ax.set(xlabel="RB allocation", ylabel="Neural EVM (%)", title=f"(a) 固定 SNR={mid_snr:.0f} dB")
     ax.set_xticks(rbs, [str(rb) for rb in rbs])
     ax.grid(alpha=0.3)
-    ax.legend(title="调制场景")
+    fig.legend(*ax.get_legend_handles_labels(), loc="lower center", ncols=3)
 
     ax = axes[1]
     # Relative gain is computed against the supplied traditional_eq baseline.
@@ -311,13 +320,14 @@ def fig_rb_adaptation() -> None:
                             np.mean([r["traditional_evm"] for r in subset])))
         labels.append(str(rb))
     ax.bar(labels, gains, color="#2ca02c")
-    ax.set(xlabel="RB allocation", ylabel="EVM improvement (%)", title="(b) 跨 SNR、MCS 的平均改善")
+    ax.set(xlabel="RB allocation", ylabel="EVM improvement (%)", title="(b) 跨 SNR、调制场景的平均改善")
     ax.axhline(0, color="k", lw=0.7)
     ax.grid(alpha=0.3, axis="y")
+    ax.margins(y=0.08)
     for index, value in enumerate(gains):
         ax.text(index, value + 0.8, f"{value:.1f}%", ha="center", va="bottom", fontsize=8)
     fig.suptitle("RB 自适应结果：共享全卷积权重覆盖不同带宽", fontsize=12)
-    fig.tight_layout()
+    fig.tight_layout(rect=(0, 0.1, 1, 1))
     fig.savefig(OUT / "fig_rb_adaptation.png")
     plt.close(fig)
     print("wrote fig_rb_adaptation.png")
@@ -326,24 +336,21 @@ def fig_rb_adaptation() -> None:
 def fig_modulation_adaptation() -> None:
     """Modulation adaptation result: MCS/Qm curves at a common RB width."""
     rows = _load_test_metrics()
-    mcs_values = sorted({int(r["mcs_index"]) for r in rows})
     rb = 52 if any(int(r["num_rbs"]) == 52 for r in rows) else sorted({int(r["num_rbs"]) for r in rows})[0]
-    snrs = sorted({r["snr_db"] for r in rows})
+    selected = [r for r in rows if int(r["num_rbs"]) == rb]
     fig, axes = plt.subplots(1, 2, figsize=(10.2, 4.2))
-    labels = {6: "MCS 6 / QPSK (Qm=2)", 13: "MCS 13 / 16QAM (Qm=4)", 24: "MCS 24 / 64QAM (Qm=6)"}
-    colors = ["#1f77b4", "#ff7f0e", "#2ca02c"]
-    for mcs, color in zip(mcs_values, colors):
-        subset = [r for r in rows if int(r["mcs_index"]) == mcs and int(r["num_rbs"]) == rb]
+    for scenario, subset in sorted(_group_mcs_scenarios(selected).items()):
         subset.sort(key=lambda r: r["snr_db"])
-        label = labels.get(mcs, f"MCS {mcs}")
-        axes[0].semilogy([r["snr_db"] for r in subset], [r["ber"] for r in subset], marker="o", color=color, label=label)
-        axes[1].plot([r["snr_db"] for r in subset], [100 * r["neural_evm"] for r in subset], marker="o", color=color, label=label)
+        label = _mcs_label(*scenario)
+        snrs = [r["snr_db"] for r in subset]
+        axes[0].semilogy(snrs, [r["ber"] for r in subset], marker="o", label=label)
+        axes[1].plot(snrs, [100 * r["neural_evm"] for r in subset], marker="o", label=label)
     axes[0].set(xlabel="SNR (dB)", ylabel="Coded BER", title=f"(a) RB={rb} 的软比特输出")
     axes[1].set(xlabel="SNR (dB)", ylabel="Neural EVM (%)", title=f"(b) RB={rb} 的星座均衡输出")
     for ax in axes:
         ax.grid(alpha=0.3, which="both")
         ax.legend(fontsize=7)
-    fig.suptitle("调制方式自适应结果：同一网络权重覆盖 Qm=2/4/6", fontsize=12)
+    fig.suptitle("调制方式自适应结果：不同调制场景的性能对比", fontsize=12)
     fig.tight_layout()
     fig.savefig(OUT / "fig_modulation_adaptation.png")
     plt.close(fig)
