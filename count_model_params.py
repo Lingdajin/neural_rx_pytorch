@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Count the parameter budget of :class:`NeuralPDSCHReceiver`.
+
+Usage examples::
+
+    python count_model_params.py
+    python count_model_params.py --config config/default_2x2.json
+    python count_model_params.py --breakdown --json out/params.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+from torch import nn
+
+from neural_rx_pytorch.model import NeuralPDSCHReceiver
+
+DEFAULT_CONFIG = Path(__file__).resolve().parent / "config" / "default_2x2.json"
+
+
+def load_model_config(path: Path) -> dict[str, Any]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if "model" not in data:
+        raise KeyError(f"{path} does not contain a 'model' section.")
+    return data["model"]
+
+
+def count_parameters(module: nn.Module) -> tuple[int, int]:
+    """Return ``(total, trainable)`` parameter counts."""
+    total = sum(parameter.numel() for parameter in module.parameters())
+    trainable = sum(
+        parameter.numel()
+        for parameter in module.parameters()
+        if parameter.requires_grad
+    )
+    return total, trainable
+
+
+def parameter_breakdown(model: nn.Module) -> dict[str, int]:
+    """Count parameters of every direct child module (sorted, large first)."""
+    entries = {
+        name: sum(parameter.numel() for parameter in child.parameters())
+        for name, child in model.named_children()
+    }
+    return dict(sorted(entries.items(), key=lambda item: item[1], reverse=True))
+
+
+def human_readable(count: int) -> str:
+    if count >= 1_000_000:
+        return f"{count / 1_000_000:.3f} M"
+    if count >= 1_000:
+        return f"{count / 1_000:.3f} K"
+    return str(count)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Count NeuralPDSCHReceiver parameters.")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_CONFIG,
+        help="JSON file holding the 'model' section.",
+    )
+    parser.add_argument(
+        "--breakdown",
+        action="store_true",
+        help="Print a per-submodule parameter breakdown.",
+    )
+    parser.add_argument(
+        "--json",
+        type=Path,
+        default=None,
+        help="Optionally dump the statistics to a JSON file.",
+    )
+    args = parser.parse_args()
+
+    model_config = load_model_config(args.config)
+    model = NeuralPDSCHReceiver.from_config(model_config)
+    total, trainable = count_parameters(model)
+
+    print(f"Model        : {type(model).__name__}")
+    print(f"Config       : {args.config}")
+    print("Configuration:")
+    for key, value in model_config.items():
+        print(f"  {key:<20}: {value}")
+    print(f"Total params : {total:,} ({human_readable(total)})")
+    print(f"Trainable    : {trainable:,} ({human_readable(trainable)})")
+    print(f"Frozen       : {total - trainable:,}")
+
+    breakdown = parameter_breakdown(model)
+    if args.breakdown:
+        print("\nPer-submodule parameters:")
+        width = max(len(name) for name in breakdown)
+        for name, count in breakdown.items():
+            share = 100.0 * count / total if total else 0.0
+            print(
+                f"  {name:<{width}}  {count:>12,}  {human_readable(count):>10}  "
+                f"{share:5.1f}%"
+            )
+
+    if args.json is not None:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "model": type(model).__name__,
+            "config_path": str(args.config),
+            "model_config": model_config,
+            "total_parameters": total,
+            "trainable_parameters": trainable,
+            "breakdown": breakdown,
+        }
+        args.json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        print(f"\nWrote statistics to {args.json}")
+
+
+if __name__ == "__main__":
+    main()

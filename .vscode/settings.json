@@ -1,4 +1,10 @@
 {
     "python-envs.defaultEnvManager": "ms-python.python:conda",
-    "python-envs.defaultPackageManager": "ms-python.python:conda"
+    "python-envs.defaultPackageManager": "ms-python.python:conda",
+    "chat.tools.terminal.autoApprove": {
+        "/^& \"D:/Anaconda_envs/envs/pytorch_env/python\\.exe\" \\.\\\\count_model_params\\.py --breakdown$/": {
+            "approve": true,
+            "matchCommandLine": true
+        }
+    }
 }
