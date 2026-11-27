@@ -17,12 +17,13 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from neural_rx_pytorch.checkpoint import EXPECTED_ARCHITECTURE, save_checkpoint
+from neural_rx_pytorch.checkpoint import receiver_from_checkpoint, save_checkpoint
 from neural_rx_pytorch.config import load_config, save_config
 from neural_rx_pytorch.data import MatlabH5Dataset, ResourceGridBatchSampler, padded_collate
 from neural_rx_pytorch.engine import run_epoch
 from neural_rx_pytorch.losses import ReceiverLoss
 from neural_rx_pytorch.model import NeuralPDSCHReceiver
+from neural_rx_pytorch.receivers import build_receiver
 from neural_rx_pytorch.splits import (
     load_splits,
     make_stratified_splits,
@@ -37,7 +38,7 @@ ROOT = Path(__file__).resolve().parent
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", nargs="+", required=True, help="HDF5 files, glob, or directory")
-    parser.add_argument("--config", default=str(ROOT / "config" / "default_2x2.json"))
+    parser.add_argument("--config", help="Override the default LSTM or the resumed run's config")
     parser.add_argument("--output-dir", default=str(ROOT / "runs" / "default"))
     parser.add_argument("--resume", default=None, help="Checkpoint to resume, usually last.pt")
     parser.add_argument("--device", default="cuda", choices=("cuda", "cpu"))
@@ -85,28 +86,35 @@ def plot_history(history: list[dict[str, float]], path: Path) -> None:
 
 def main() -> None:
     args = parse_args()
-    config = load_config(args.config)
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA was requested but PyTorch cannot see a CUDA device. Use --device cpu.")
+    device = torch.device(args.device)
+    if args.resume:
+        model, config, checkpoint = receiver_from_checkpoint(args.resume, device, args.config)
+    else:
+        config = load_config(args.config or ROOT / "config" / "default_2x2.json")
     training = config["training"]
     epochs = args.epochs or int(training["epochs"])
     batch_size = args.batch_size or int(training["batch_size"])
     num_workers = args.num_workers if args.num_workers is not None else int(training["num_workers"])
     seed = int(training["seed"])
     seed_everything(seed)
+    if not args.resume:
+        model = build_receiver(config["model"]).to(device)
 
-    if args.device == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA was requested but PyTorch cannot see a CUDA device. Use --device cpu.")
-    device = torch.device(args.device)
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
     dataset = MatlabH5Dataset(
         args.data, max_bits_per_symbol=int(config["model"]["max_bits_per_symbol"])
     )
-    if not dataset.has_ideal_channel:
+    if not dataset.has_ideal_channel and isinstance(model, NeuralPDSCHReceiver):
         dataset.close()
         raise ValueError(
             "Training requires ideal_channel in every HDF5 shard for channel supervision."
         )
+    if not dataset.has_ideal_channel:
+        print("No ideal_channel labels. Training with bit, symbol and pilot reconstruction losses.")
     split = config["split"]
     split_path = output_dir / "splits.npz"
     if args.resume:
@@ -157,7 +165,7 @@ def main() -> None:
         dataset, batch_sampler=validation_batch_sampler, **loader_options
     )
 
-    model = NeuralPDSCHReceiver.from_config(config["model"]).to(device)
+    print(f"Receiver architecture: {model.architecture}")
     criterion = ReceiverLoss(**config["loss"])
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -175,19 +183,6 @@ def main() -> None:
     stale_epochs = 0
     history: list[dict[str, float]] = []
     if args.resume:
-        checkpoint = torch.load(args.resume, map_location=device, weights_only=False)
-        if checkpoint.get("architecture") != EXPECTED_ARCHITECTURE:
-            raise ValueError(
-                "The resume checkpoint is not a joint DMRS receiver checkpoint. "
-                "Start a new run; LMMSE-assisted weights are not compatible."
-            )
-        try:
-            model.load_state_dict(checkpoint["model_state"])
-        except RuntimeError as error:
-            raise ValueError(
-                "Resume checkpoint and config do not describe the same model. "
-                "Use the config.json from the original run."
-            ) from error
         optimizer.load_state_dict(checkpoint["optimizer_state"])
         scheduler.load_state_dict(checkpoint["scheduler_state"])
         if checkpoint.get("scaler_state"):
@@ -228,7 +223,7 @@ def main() -> None:
         else:
             stale_epochs += 1
         state = {
-            "architecture": EXPECTED_ARCHITECTURE,
+            "architecture": model.architecture,
             "epoch": epoch,
             "model_state": model.state_dict(),
             "optimizer_state": optimizer.state_dict(),

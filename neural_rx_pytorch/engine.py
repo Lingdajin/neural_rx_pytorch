@@ -8,6 +8,7 @@ import torch
 from torch import Tensor, nn
 
 from .metrics import ReceiverMetricAccumulator
+from .lstm_receiver import RBLSTMReceiver
 
 
 MODEL_INPUTS = (
@@ -24,6 +25,13 @@ MODEL_INPUTS = (
 
 def move_to_device(batch: dict[str, Tensor], device: torch.device) -> dict[str, Tensor]:
     return {name: value.to(device, non_blocking=True) for name, value in batch.items()}
+
+
+def forward_batch(model: nn.Module, batch: dict[str, Tensor]) -> dict[str, Tensor]:
+    inputs = tuple(batch[name] for name in MODEL_INPUTS)
+    if isinstance(model, RBLSTMReceiver):
+        return model(*inputs, num_symbols=batch.get("num_symbols"))
+    return model(*inputs)
 
 
 def run_epoch(
@@ -50,7 +58,7 @@ def run_epoch(
                 dtype=torch.float16,
                 enabled=amp_enabled and device.type == "cuda",
             ):
-                outputs = model(*(batch[name] for name in MODEL_INPUTS))
+                outputs = forward_batch(model, batch)
                 losses = criterion(outputs, batch)
             if training:
                 if scaler is not None and scaler.is_enabled():

@@ -336,6 +336,7 @@ def padded_collate(samples: Sequence[dict[str, Tensor]]) -> dict[str, Tensor]:
     max_subcarriers = max(int(sample["rx_grid"].shape[1]) for sample in samples)
     result: dict[str, Tensor] = {}
     array_names = set(ARRAY_FIELDS).intersection(samples[0])
+    result["num_symbols"] = torch.tensor([sample["rx_grid"].shape[0] for sample in samples])
     for name in array_names:
         tail = samples[0][name].shape[2:]
         dtype = samples[0][name].dtype

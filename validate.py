@@ -12,13 +12,11 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from neural_rx_pytorch.checkpoint import load_model_checkpoint
-from neural_rx_pytorch.config import load_config
+from neural_rx_pytorch.checkpoint import receiver_from_checkpoint
 from neural_rx_pytorch.data import MatlabH5Dataset, ResourceGridBatchSampler, padded_collate
-from neural_rx_pytorch.engine import MODEL_INPUTS, move_to_device
+from neural_rx_pytorch.engine import forward_batch, move_to_device
 from neural_rx_pytorch.losses import ReceiverLoss
 from neural_rx_pytorch.metrics import ReceiverMetricAccumulator
-from neural_rx_pytorch.model import NeuralPDSCHReceiver
 from neural_rx_pytorch.model import lmmse_equalize
 from neural_rx_pytorch.splits import load_splits
 
@@ -31,7 +29,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--data", nargs="+", required=True)
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--splits", required=True)
-    parser.add_argument("--config", default=str(ROOT / "config" / "default_2x2.json"))
+    parser.add_argument("--config", help="Override the configuration saved with the checkpoint")
     parser.add_argument("--split", choices=("validation", "test"), default="validation")
     parser.add_argument("--output-dir", default=str(ROOT / "results" / "validation"))
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
@@ -45,7 +43,7 @@ def main() -> None:
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA unavailable; use --device cpu.")
     device = torch.device(args.device)
-    config = load_config(args.config)
+    model, config, checkpoint = receiver_from_checkpoint(args.checkpoint, device, args.config)
     dataset = MatlabH5Dataset(
         args.data, max_bits_per_symbol=int(config["model"]["max_bits_per_symbol"])
     )
@@ -60,8 +58,6 @@ def main() -> None:
         persistent_workers=args.num_workers > 0,
         collate_fn=padded_collate,
     )
-    model = NeuralPDSCHReceiver.from_config(config["model"]).to(device)
-    checkpoint = load_model_checkpoint(args.checkpoint, model, device)
     criterion = ReceiverLoss(**config["loss"])
 
     overall = ReceiverMetricAccumulator()
@@ -70,8 +66,7 @@ def main() -> None:
     with torch.no_grad():
         for batch in loader:
             batch = move_to_device(batch, device)
-            outputs = model(*(batch[name] for name in MODEL_INPUTS))
-            losses = criterion(outputs, batch)
+            outputs = forward_batch(model, batch)
             for sample in range(batch["rx_grid"].shape[0]):
                 selection = slice(sample, sample + 1)
                 sample_batch = {name: value[selection] for name, value in batch.items()}
@@ -121,6 +116,7 @@ def main() -> None:
         writer.writerows(rows)
     summary = {
         "split": args.split,
+        "architecture": model.architecture,
         "samples": len(indices),
         "checkpoint_epoch": int(checkpoint["epoch"]),
         "metrics": overall.compute(),

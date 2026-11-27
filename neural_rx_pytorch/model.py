@@ -183,6 +183,8 @@ def _nearest_distance(mask: Tensor) -> tuple[Tensor, Tensor]:
 class NeuralPDSCHReceiver(nn.Module):
     """Joint receiver using raw RX samples and known DM-RS only."""
 
+    architecture = "joint_dmrs_cgnn_v1"
+
     def __init__(
         self,
         num_rx_antennas: int = 2,
@@ -253,7 +255,11 @@ class NeuralPDSCHReceiver(nn.Module):
         )
 
     @classmethod
-    def from_config(cls, config: dict[str, Any]) -> "NeuralPDSCHReceiver":
+    def from_config(cls, config: dict[str, Any]) -> nn.Module:
+        if "architecture" in config:
+            from .receivers import build_receiver
+
+            return build_receiver(config)
         return cls(**config)
 
     def forward(

@@ -1,17 +1,10 @@
 # PyTorch 版 2x2 MIMO PDSCH 神经接收机
 
-本目录是独立于原 TensorFlow/Sionna PUSCH 运行环境的新实现。模型保留了
-CGNN 的主要结构：状态初始化、层间消息聚合、多轮卷积状态更新和读出头，
-并针对 MATLAB 采集的 PDSCH 数据改为监督训练。原 TensorFlow 权重不能直接
-加载，需要使用 PDSCH 数据重新训练。
-
-模型以 `Qm`、目标码率和 RB 数作为条件输入，卷积权重不依赖固定带宽；不同
-RB 的网格会在 batch 内补零并用 `data_mask` 屏蔽，因此一个检查点可以覆盖
-多种 MCS 和 RB 配置。
-
-联合模型直接输入接收网格 `rx_grid`、已知的逐层 `dmrs_grid/dmrs_mask` 与调度
-信息。扩张卷积导频编码器先传播稀疏 DM-RS 观测，再由 CGNN 层间迭代同时完成
-信道推断、均衡符号和 bit logit 预测。前向路径不使用传统 `channel_est` 或 LMMSE。
+新训练默认使用 `rb_bilstm_v1`。时间 BiLSTM 沿每个子载波的 OFDM 符号传播导频信息，
+频率 BiLSTM 将每个 RB 的 12 个子载波作为一步。接收机联合读取双天线 RX、双层已知
+DM-RS 和调度信息，逐 RE 输出均衡符号、bit logits 和有效信道。调制阶数和目标码率
+参与条件编码，实际 RB 数决定频率序列长度。已有 `joint_dmrs_cgnn_v1` 检查点仍可
+通过相同的验证和推理入口加载。[结构对照、运行命令与实测范围](LSTM/RB双轴BiLSTM实现与训练验证.md)
 
 ## 1. 安装
 
@@ -59,7 +52,7 @@ python inspect_dataset.py --data dataset_h5 --output dataset_report.json
 只有报告状态为 `PASS` 或已确认 `WARN` 原因后再开始训练。
 
 ```bash
-python train.py --data data --output-dir runs/pdsch_2x2 --device cuda
+python train.py --data data --output-dir runs/rb_lstm_2x2 --device cuda
 ```
 
 训练脚本按 `(MCS,Qm,RB)` 分层生成固定的 80%/10%/10% 训练、验证和测试集。如果
@@ -78,18 +71,18 @@ python train.py --data data --output-dir runs/pdsch_2x2 --device cuda
 续训命令：
 
 ```bash
-python train.py --data data --output-dir runs/pdsch_2x2 \
-  --config runs/pdsch_2x2/config.json \
-  --resume runs/pdsch_2x2/last.pt --device cuda
+python train.py --data data --output-dir runs/rb_lstm_2x2 \
+  --config runs/rb_lstm_2x2/config.json \
+  --resume runs/rb_lstm_2x2/last.pt --device cuda
 ```
 
 ## 4. 验证和测试
 
 ```bash
 python validate.py --data data \
-  --checkpoint runs/pdsch_2x2/best.pt \
-  --splits runs/pdsch_2x2/splits.npz \
-  --config runs/pdsch_2x2/config.json \
+  --checkpoint runs/rb_lstm_2x2/best.pt \
+  --splits runs/rb_lstm_2x2/splits.npz \
+  --config runs/rb_lstm_2x2/config.json \
   --split validation --output-dir results/validation
 ```
 
@@ -104,9 +97,9 @@ MATLAB PDSCH 解扰、速率恢复、LDPC 和 CRC 流程，绘制各 MCS/RB/SNR 
 
 ```bash
 python export_constellation.py --data data \
-  --checkpoint runs/pdsch_2x2/best.pt \
-  --splits runs/pdsch_2x2/splits.npz \
-  --config runs/pdsch_2x2/config.json \
+  --checkpoint runs/rb_lstm_2x2/best.pt \
+  --splits runs/rb_lstm_2x2/splits.npz \
+  --config runs/rb_lstm_2x2/config.json \
   --split test --output results/constellation.mat
 ```
 

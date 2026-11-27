@@ -15,6 +15,8 @@ import torch
 from torch.utils.data import DataLoader
 
 from neural_rx_pytorch.data import MatlabH5Dataset, padded_collate
+from neural_rx_pytorch.engine import forward_batch
+from neural_rx_pytorch.lstm_receiver import RBLSTMReceiver
 from neural_rx_pytorch.losses import ReceiverLoss
 from neural_rx_pytorch.metrics import masked_ber
 from neural_rx_pytorch.model import NeuralPDSCHReceiver
@@ -73,6 +75,49 @@ def create_dataset(
 
 
 class ReceiverSmokeTest(unittest.TestCase):
+    def test_lstm_mixed_lengths_modulation_and_padding(self) -> None:
+        torch.manual_seed(17)
+        model = RBLSTMReceiver(re_channels=8, time_hidden=4, rb_hidden=4, decoder_channels=8)
+        samples = []
+        for i, (rbs, symbols, qm) in enumerate(((1, 3, 2), (3, 4, 10), (1, 3, 4),
+                                                (2, 3, 6), (2, 4, 8))):
+            rx = torch.randn(symbols, 12 * rbs, 2, 2)
+            pilots = torch.zeros(rx.shape[:-1], dtype=torch.bool)
+            pilots[1, 1:12:2, 0] = True
+            pilots[1, :12:2, 1] = True
+            samples.append(dict(rx_grid=rx, dmrs_grid=torch.randn_like(rx) * pilots[..., None],
+                                dmrs_mask=pilots, data_mask=~pilots, qm=torch.tensor(qm),
+                                code_rate=torch.tensor(0.5), num_rbs=torch.tensor(rbs),
+                                noise_var=torch.tensor(0.1), sample_index=torch.tensor(i)))
+        batch = padded_collate(samples)
+        batch["rx_grid"][0, 3:] = 100
+        batch["rx_grid"][0, :, 12:] = -100
+        mixed = forward_batch(model, batch)
+        for i, sample in enumerate(samples):
+            single = forward_batch(model, padded_collate([sample]))
+            s, k = sample["rx_grid"].shape[:2]
+            for name in single:
+                torch.testing.assert_close(mixed[name][i, :s, :k], single[name][0])
+                self.assertFalse(mixed[name][i, s:].any())
+                self.assertFalse(mixed[name][i, :, k:].any())
+            logits = mixed["bit_logits"][i, :s, :k]
+            self.assertFalse(logits[..., int(sample["qm"]):].any())
+            self.assertFalse(logits[sample["dmrs_mask"]].any())
+        mixed["bit_logits"].square().sum().backward()
+        for module in (model.time_lstm, model.rb_lstm, *model.bit_heads.values()):
+            for param in module.parameters():
+                self.assertTrue(torch.isfinite(param.grad).all())
+                self.assertTrue(param.grad.abs().sum() > 0)
+
+        # Flip the distant RB's phase while preserving the sample-wide RMS.
+        # The first RB can then change only via the frequency recurrence.
+        with torch.no_grad():
+            neighbor_batch = padded_collate([samples[1]])
+            before = forward_batch(model, neighbor_batch)["equalized_symbols"][:, :, :12]
+            neighbor_batch["rx_grid"][:, :, -12:] *= -1
+            after = forward_batch(model, neighbor_batch)["equalized_symbols"][:, :, :12]
+            self.assertGreater((after - before).abs().max().item(), 1e-7)
+
     def test_ber_counter_does_not_overflow_float16(self) -> None:
         bit_count = 100_000
         bits = torch.zeros((1, 1, bit_count, 1, 1), dtype=torch.float32)
@@ -169,14 +214,15 @@ class ReceiverSmokeTest(unittest.TestCase):
             create_dataset(inference_data_path, include_channel_est=False)
             config = {
                 "model": {
+                    "architecture": "rb_bilstm_v1",
                     "num_rx_antennas": 2,
                     "num_layers": 2,
                     "max_bits_per_symbol": 4,
-                    "hidden_channels": 8,
+                    "re_channels": 8,
+                    "time_hidden": 4,
+                    "rb_hidden": 4,
+                    "decoder_channels": 8,
                     "condition_channels": 4,
-                    "pilot_channels": 4,
-                    "num_iterations": 1,
-                    "max_num_rbs": 2,
                     "supported_qm": [2, 4],
                 },
                 "training": {
@@ -206,12 +252,21 @@ class ReceiverSmokeTest(unittest.TestCase):
             self.assertTrue((run_dir / "best.pt").is_file())
             self.assertTrue((run_dir / "loss.png").is_file())
             self.assertTrue((run_dir / "split_report.json").is_file())
+            resumed_args = [
+                "train.py", "--data", str(data_path), "--output-dir", str(run_dir),
+                "--resume", str(run_dir / "last.pt"), "--device", "cpu", "--epochs", "2",
+            ]
+            with patch.object(sys, "argv", resumed_args):
+                train.main()
+            resumed = torch.load(run_dir / "last.pt", map_location="cpu", weights_only=False)
+            self.assertEqual(resumed["epoch"], 2)
+            self.assertEqual(resumed["architecture"], "rb_bilstm_v1")
 
             validation_dir = root / "validation"
             validation_args = [
                 "validate.py", "--data", str(data_path), "--checkpoint",
                 str(run_dir / "best.pt"), "--splits", str(run_dir / "splits.npz"),
-                "--config", str(run_dir / "config.json"), "--output-dir",
+                "--output-dir",
                 str(validation_dir), "--device", "cpu", "--num-workers", "0",
             ]
             with patch.object(sys, "argv", validation_args):

@@ -2,25 +2,19 @@
 
 [中文使用说明](README_zh.md)
 
-This folder is independent of the original TensorFlow/Sionna PUSCH runtime. It
-contains a fully convolutional PyTorch receiver trained from MATLAB link-level
-captures. One checkpoint supports variable MCS and RB allocations by using
-`Qm`, code rate, and RB count as conditioning inputs and masking padded REs.
-
-The model consumes the raw received grid plus the known layer-specific DM-RS
-grid/mask. A dilated pilot encoder spreads sparse pilot evidence, then iterative
-convolutional graph blocks exchange messages between the two spatial layers.
-No traditional channel estimate or LMMSE result is used in the forward path.
-It predicts:
+New training runs use the `rb_bilstm_v1` receiver. A temporal BiLSTM processes
+each subcarrier across OFDM symbols. A frequency BiLSTM then processes one
+12-subcarrier block per step across the real allocation. The receiver uses
+both antennas, layer-specific DM-RS, modulation order and code rate to predict
+the following outputs.
 
 - neural equalized constellation symbols;
 - coded-bit logits for up to 1024-QAM (`Qm <= 10`);
 - an internal effective-channel estimate for auxiliary supervision/diagnostics.
 
-This is a structural CGNN migration (state initialization, inter-layer graph
-aggregation, iterative convolutional updates, and readout heads), adapted to
-supervised PDSCH capture data. TensorFlow checkpoints from the original PUSCH
-model are not weight-compatible; the PyTorch model must be trained anew.
+Validation and inference also support the earlier PyTorch convolutional
+`joint_dmrs_cgnn_v1` checkpoints using their saved configuration.
+[LSTM architecture and validation notes](LSTM/RB双轴BiLSTM实现与训练验证.md)
 
 It deliberately does not reproduce MATLAB's PDSCH channel estimation, rate
 recovery, LDPC decoder, or CRC. Those standards-sensitive stages remain in the
@@ -59,13 +53,13 @@ Required inference inputs are `rx_grid`, `dmrs_grid`, `dmrs_mask`, `data_mask`,
 Run commands from `neural_rx_pytorch/`:
 
 ```bash
-python train.py --data data/*.h5 --output-dir runs/pdsch_2x2 --device cuda
+python train.py --data data/*.h5 --output-dir runs/rb_lstm_2x2 --device cuda
 ```
 
 Override common settings without editing JSON:
 
 ```bash
-python train.py --data data --output-dir runs/pdsch_2x2 \
+python train.py --data data --output-dir runs/rb_lstm_2x2 \
   --epochs 80 --batch-size 24 --num-workers 8
 ```
 
@@ -73,8 +67,8 @@ Outputs include `best.pt`, `last.pt`, `history.csv`, `loss.png`, `config.json`,
 `splits.npz`, and the auditable per-scenario `split_report.json`. Resume with:
 
 ```bash
-python train.py --data data --output-dir runs/pdsch_2x2 \
-  --resume runs/pdsch_2x2/last.pt
+python train.py --data data --output-dir runs/rb_lstm_2x2 \
+  --resume runs/rb_lstm_2x2/last.pt
 ```
 
 Do not change or reorder the dataset shards when resuming or evaluating: the
@@ -86,15 +80,15 @@ checkpoint files are rejected explicitly.
 
 ```bash
 python validate.py --data data \
-  --checkpoint runs/pdsch_2x2/best.pt \
-  --splits runs/pdsch_2x2/splits.npz \
-  --config runs/pdsch_2x2/config.json \
+  --checkpoint runs/rb_lstm_2x2/best.pt \
+  --splits runs/rb_lstm_2x2/splits.npz \
+  --config runs/rb_lstm_2x2/config.json \
   --split validation --output-dir results/validation
 
 python validate.py --data data \
-  --checkpoint runs/pdsch_2x2/best.pt \
-  --splits runs/pdsch_2x2/splits.npz \
-  --config runs/pdsch_2x2/config.json \
+  --checkpoint runs/rb_lstm_2x2/best.pt \
+  --splits runs/rb_lstm_2x2/splits.npz \
+  --config runs/rb_lstm_2x2/config.json \
   --split test --output-dir results/test
 ```
 
@@ -109,9 +103,9 @@ decoder; coded BER alone is not a substitute for BLER.
 
 ```bash
 python export_constellation.py --data data \
-  --checkpoint runs/pdsch_2x2/best.pt \
-  --splits runs/pdsch_2x2/splits.npz \
-  --config runs/pdsch_2x2/config.json \
+  --checkpoint runs/rb_lstm_2x2/best.pt \
+  --splits runs/rb_lstm_2x2/splits.npz \
+  --config runs/rb_lstm_2x2/config.json \
   --split test --output results/constellation.mat
 ```
 

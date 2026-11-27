@@ -12,11 +12,9 @@ import torch
 from scipy.io import savemat
 from torch.utils.data import DataLoader, Subset
 
-from neural_rx_pytorch.checkpoint import load_model_checkpoint
-from neural_rx_pytorch.config import load_config
+from neural_rx_pytorch.checkpoint import receiver_from_checkpoint
 from neural_rx_pytorch.data import MatlabH5Dataset, padded_collate
-from neural_rx_pytorch.engine import MODEL_INPUTS, move_to_device
-from neural_rx_pytorch.model import NeuralPDSCHReceiver
+from neural_rx_pytorch.engine import forward_batch, move_to_device
 from neural_rx_pytorch.model import lmmse_equalize
 from neural_rx_pytorch.splits import load_splits
 
@@ -29,7 +27,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--data", nargs="+", required=True)
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--splits", required=True)
-    parser.add_argument("--config", default=str(ROOT / "config" / "default_2x2.json"))
+    parser.add_argument("--config", help="Override the configuration saved with the checkpoint")
     parser.add_argument("--split", choices=("validation", "test"), default="test")
     parser.add_argument("--output", default=str(ROOT / "results" / "constellation.mat"))
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
@@ -47,7 +45,7 @@ def main() -> None:
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA unavailable; use --device cpu.")
     device = torch.device(args.device)
-    config = load_config(args.config)
+    model, config, _ = receiver_from_checkpoint(args.checkpoint, device, args.config)
     dataset = MatlabH5Dataset(
         args.data, max_bits_per_symbol=int(config["model"]["max_bits_per_symbol"])
     )
@@ -55,8 +53,6 @@ def main() -> None:
     loader = DataLoader(
         Subset(dataset, indices.tolist()), batch_size=1, shuffle=False, collate_fn=padded_collate
     )
-    model = NeuralPDSCHReceiver.from_config(config["model"]).to(device)
-    load_model_checkpoint(args.checkpoint, model, device)
     fields: dict[str, list[np.ndarray]] = {
         "reference": [], "neural": [], "traditional": [], "mcs_index": [],
         "num_rbs": [], "layer": [], "sample_index": [],
@@ -65,7 +61,7 @@ def main() -> None:
     with torch.no_grad():
         for batch in loader:
             batch = move_to_device(batch, device)
-            outputs = model(*(batch[name] for name in MODEL_INPUTS))
+            outputs = forward_batch(model, batch)
             traditional = batch.get("traditional_eq")
             if traditional is None:
                 if "channel_est" not in batch:
