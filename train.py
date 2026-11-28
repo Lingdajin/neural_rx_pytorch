@@ -17,12 +17,12 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from neural_rx_pytorch.checkpoint import EXPECTED_ARCHITECTURE, save_checkpoint
+from neural_rx_pytorch.checkpoint import save_checkpoint
 from neural_rx_pytorch.config import load_config, save_config
 from neural_rx_pytorch.data import MatlabH5Dataset, ResourceGridBatchSampler, padded_collate
 from neural_rx_pytorch.engine import run_epoch
 from neural_rx_pytorch.losses import ReceiverLoss
-from neural_rx_pytorch.model import NeuralPDSCHReceiver
+from neural_rx_pytorch.receivers import build_receiver, get_model_architecture
 from neural_rx_pytorch.splits import (
     load_splits,
     make_stratified_splits,
@@ -157,7 +157,8 @@ def main() -> None:
         dataset, batch_sampler=validation_batch_sampler, **loader_options
     )
 
-    model = NeuralPDSCHReceiver.from_config(config["model"]).to(device)
+    model = build_receiver(config["model"]).to(device)
+    architecture = get_model_architecture(model)
     criterion = ReceiverLoss(**config["loss"])
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -176,10 +177,10 @@ def main() -> None:
     history: list[dict[str, float]] = []
     if args.resume:
         checkpoint = torch.load(args.resume, map_location=device, weights_only=False)
-        if checkpoint.get("architecture") != EXPECTED_ARCHITECTURE:
+        if checkpoint.get("architecture") != architecture:
             raise ValueError(
-                "The resume checkpoint is not a joint DMRS receiver checkpoint. "
-                "Start a new run; LMMSE-assisted weights are not compatible."
+                f"Resume checkpoint architecture is {checkpoint.get('architecture')!r}, "
+                f"expected {architecture!r}. Use the matching config.json or start a new run."
             )
         try:
             model.load_state_dict(checkpoint["model_state"])
@@ -228,7 +229,7 @@ def main() -> None:
         else:
             stale_epochs += 1
         state = {
-            "architecture": EXPECTED_ARCHITECTURE,
+            "architecture": architecture,
             "epoch": epoch,
             "model_state": model.state_dict(),
             "optimizer_state": optimizer.state_dict(),

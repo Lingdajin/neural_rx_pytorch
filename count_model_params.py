@@ -17,7 +17,7 @@ from typing import Any
 
 from torch import nn
 
-from neural_rx_pytorch.model import NeuralPDSCHReceiver
+from neural_rx_pytorch.receivers import build_receiver, get_model_architecture
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent / "config" / "default_2x2.json"
 
@@ -79,10 +79,10 @@ def main() -> None:
     args = parser.parse_args()
 
     model_config = load_model_config(args.config)
-    model = NeuralPDSCHReceiver.from_config(model_config)
+    model = build_receiver(model_config)
     total, trainable = count_parameters(model)
 
-    print(f"Model        : {type(model).__name__}")
+    print(f"Model        : {type(model).__name__} ({get_model_architecture(model)})")
     print(f"Config       : {args.config}")
     print("Configuration:")
     for key, value in model_config.items():

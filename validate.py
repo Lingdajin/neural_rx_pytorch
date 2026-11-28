@@ -18,8 +18,8 @@ from neural_rx_pytorch.data import MatlabH5Dataset, ResourceGridBatchSampler, pa
 from neural_rx_pytorch.engine import MODEL_INPUTS, move_to_device
 from neural_rx_pytorch.losses import ReceiverLoss
 from neural_rx_pytorch.metrics import ReceiverMetricAccumulator
-from neural_rx_pytorch.model import NeuralPDSCHReceiver
 from neural_rx_pytorch.model import lmmse_equalize
+from neural_rx_pytorch.receivers import build_receiver, get_model_architecture
 from neural_rx_pytorch.splits import load_splits
 
 
@@ -60,7 +60,7 @@ def main() -> None:
         persistent_workers=args.num_workers > 0,
         collate_fn=padded_collate,
     )
-    model = NeuralPDSCHReceiver.from_config(config["model"]).to(device)
+    model = build_receiver(config["model"]).to(device)
     checkpoint = load_model_checkpoint(args.checkpoint, model, device)
     criterion = ReceiverLoss(**config["loss"])
 
@@ -121,6 +121,7 @@ def main() -> None:
         writer.writerows(rows)
     summary = {
         "split": args.split,
+        "architecture": get_model_architecture(model),
         "samples": len(indices),
         "checkpoint_epoch": int(checkpoint["epoch"]),
         "metrics": overall.compute(),
