@@ -145,3 +145,6 @@ D:\Anaconda_envs\envs\pytorch_env\python.exe -m unittest discover -s tests -v
 5. **代码质量与验证要求**：
    - 修改 `neural_rx_pytorch/` 或顶层脚本后，**必须**在 `pytorch_env` 下运行 `python -m unittest discover -s tests -v` 并确认全部用例通过。
    - 保持现有与本次修改无关的注释与文档完整；如需新增公共类或函数，应提供简洁清晰的 docstring。
+6. **模型结构变更同步绘图工作流（Model Architecture Diagram Workflow）**：
+   - 凡修改现有模型结构（如 `neural_rx_pytorch/lstm_receiver.py`、`neural_rx_pytorch/model.py`、`neural_rx_pytorch/receivers.py`）、调整影响网络拓扑或维度的配置（如 `config/default_2x2.json`），或新增模型架构后，**必须调用工作区 skill `model-architecture-diagram`**（位于 `.agents/skills/model-architecture-diagram/SKILL.md`）。
+   - 严格依据最新源码与默认配置重新生成或新增对应的模型结构图（同时导出高清 `.png` 与矢量 `.svg`），统一存入项目根目录下的 `doc/` 目录，并完成零告警与目视审查后再交付。
