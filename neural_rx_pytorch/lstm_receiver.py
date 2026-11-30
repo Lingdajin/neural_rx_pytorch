@@ -1,0 +1,853 @@
+"""面向 2x2 MIMO 5G NR PDSCH 的双轴解耦纯 BiLSTM 神经接收机（路线 B）。
+
+本模块实现 ``AxialRBLSTMReceiver``（架构标识 ``rb_axial_bilstm_v1``），全程不使用
+2D 卷积，完全由逐 RE 线性映射、时间轴 BiLSTM、频域 RB 级 BiLSTM 与逐 RE 跨层
+消息交互组成，通过将多 RB 拆分后按序列送入双向 LSTM 实现任意 RB 带宽自适应
+（支持 ``1..275`` RB）。
+
+设计约束与物理约定：
+1. 严禁输入 ``channel_est``、``ideal_channel`` 或 ``traditional_eq``，仅使用接收
+   网格、已知 DM-RS、掩码、噪声方差与调制编码元信息；
+2. 全程采用逐 RE ``LayerNorm``、固定尺度导频距离、RB 内周期位置编码与
+   ``pack_padded_sequence``，确保混合 RB 批次中的补零区域不污染有效 RE 的前向输出
+   与反向梯度；
+3. ``bit_logits`` 遵循正值表示 bit 1 的符号约定；``refined_channel`` 输出恢复 RMS
+   尺度后的有效信道，用于与 ``ideal_channel`` 及导频重构损失联合监督训练。
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F
+from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
+
+from .model import _as_complex, _as_real
+
+AXIAL_RBLSTM_ARCHITECTURE = "rb_axial_bilstm_v1"
+SUBCARRIERS_PER_RB = 12
+DEFAULT_TIME_DISTANCE_SCALE = 14.0
+DEFAULT_FREQ_DISTANCE_SCALE = 12.0
+MAX_CUDNN_LSTM_BATCH = 32768
+
+
+def _fixed_scale_pilot_distance(
+    dmrs_mask: Tensor,
+    active_grid_mask: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """计算与带宽和批内补零无关的固定尺度最近导频时频距离。
+
+    使用固定物理尺度（时间轴 14 符号、频率轴 12 子载波即 1 个 RB）归一化距离，
+    避免按整网格 ``K-1`` 归一化在跨 RB（如 10 RB 与 273 RB）时引入尺度漂移。
+
+    Args:
+        dmrs_mask: 逐层 DM-RS 布尔掩码，形状为 ``[B, S, K, L]``。
+        active_grid_mask: 有效时频网格布尔掩码，形状为 ``[B, S, K]``。
+
+    Returns:
+        二元组 ``(time_distance, frequency_distance)``，形状均为 ``[B, S, K, L]``，
+        取值范围 ``[0, 1]``，补零位置严格置零。
+    """
+    batch, symbols, subcarriers, layers = dmrs_mask.shape
+
+    def _distance_1d(has_pilot: Tensor, scale: float) -> Tensor:
+        """沿单轴计算每个位置到最近导频的固定尺度归一化距离。"""
+        length = has_pilot.shape[1]
+        index = torch.arange(length, device=dmrs_mask.device).view(1, length, 1)
+        index = index.expand(has_pilot.shape[0], -1, has_pilot.shape[2])
+        # 左侧无导频时置为 -length，右侧无导频时置为 2*length，避免越界污染最近值比较。
+        left = torch.cummax(
+            torch.where(has_pilot, index, torch.full_like(index, -length)),
+            dim=1,
+        ).values
+        right = torch.flip(
+            torch.cummin(
+                torch.flip(
+                    torch.where(has_pilot, index, torch.full_like(index, 2 * length)),
+                    dims=(1,),
+                ),
+                dim=1,
+            ).values,
+            dims=(1,),
+        )
+        distance = torch.minimum(index - left, right - index).clamp(0, length)
+        return (distance.to(torch.float32) / scale).clamp(0.0, 1.0)
+
+    masked_dmrs = dmrs_mask & active_grid_mask[..., None]
+    time_distance = _distance_1d(
+        masked_dmrs.any(dim=2), DEFAULT_TIME_DISTANCE_SCALE
+    )[:, :, None, :].expand(batch, symbols, subcarriers, layers)
+    frequency_distance = _distance_1d(
+        masked_dmrs.any(dim=1), DEFAULT_FREQ_DISTANCE_SCALE
+    )[:, None, :, :].expand(batch, symbols, subcarriers, layers)
+
+    active_float = active_grid_mask[..., None].to(torch.float32)
+    return time_distance * active_float, frequency_distance * active_float
+
+
+def _intra_rb_position_encoding(
+    subcarriers: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> Tensor:
+    """生成 RB 内 12 子载波周期正余弦位置编码。
+
+    该编码对任意 RB 数量保持周期平移不变，能够显式向纯 LSTM 网络提供 Comb-2
+    奇偶子载波相位与 RB 边界索引信息。
+
+    Args:
+        subcarriers: 子载波总数 ``K``（须为 12 的整数倍）。
+        device: 目标计算设备。
+        dtype: 目标浮点数据类型。
+
+    Returns:
+        形状为 ``[1, 1, 1, K, 2]`` 的通道末维位置编码张量。
+    """
+    k_in_rb = torch.arange(subcarriers, device=device, dtype=torch.float32) % SUBCARRIERS_PER_RB
+    angle = (2.0 * math.pi / SUBCARRIERS_PER_RB) * k_in_rb
+    encoding = torch.stack((torch.sin(angle), torch.cos(angle)), dim=-1)
+    return encoding.to(dtype=dtype).view(1, 1, 1, subcarriers, 2)
+
+
+class TimeAxisBiLSTM(nn.Module):
+    """沿 OFDM 符号时间轴的双向 LSTM 残差模块。
+
+    对每个子载波独立沿时间维 ``S`` 双向扫描（常规 5G NR 时隙 ``S=14``），
+    将稀疏 DM-RS 符号（如 ``s=2, 11``）的信道观测传播至所有数据符号，并建模
+    多普勒相位变化。
+    """
+
+    def __init__(self, hidden_channels: int, lstm_hidden: int) -> None:
+        """初始化时间轴双向 LSTM 模块。
+
+        Args:
+            hidden_channels: 逐 RE 主干通道维度 ``d``。
+            lstm_hidden: 单向时间 BiLSTM 隐状态维度。
+        """
+        super().__init__()
+        self.in_norm = nn.LayerNorm(hidden_channels)
+        self.in_proj = nn.Linear(hidden_channels, lstm_hidden)
+        self.lstm = nn.LSTM(
+            input_size=lstm_hidden,
+            hidden_size=lstm_hidden,
+            num_layers=1,
+            batch_first=True,
+            bidirectional=True,
+        )
+        self.out_proj = nn.Linear(2 * lstm_hidden, hidden_channels)
+        # 采用近零 LayerScale 缩放，保证多层堆叠时的训练稳定性。
+        self.gamma = nn.Parameter(torch.full((hidden_channels,), 0.1))
+
+    def _run_lstm_chunked(
+        self,
+        sequences: Tensor,
+        lengths: Tensor | None,
+        total_symbols: int,
+    ) -> Tensor:
+        """按安全批上限分块执行 cuDNN BiLSTM。
+
+        在 ``num_rbs=273`` 且 ``batch_size=16`` 时，``B*L*K`` 达 104,832；分块调用
+        可避免超出 cuDNN 16 位批维网格限制并平滑瞬时显存峰值，且数学结果完全等价。
+        """
+        total_seqs = sequences.shape[0]
+        if total_seqs <= MAX_CUDNN_LSTM_BATCH:
+            if lengths is None:
+                output, _ = self.lstm(sequences)
+                return output
+            packed = pack_padded_sequence(
+                sequences, lengths, batch_first=True, enforce_sorted=False
+            )
+            packed_out, _ = self.lstm(packed)
+            output, _ = pad_packed_sequence(
+                packed_out, batch_first=True, total_length=total_symbols
+            )
+            return output
+
+        chunks: list[Tensor] = []
+        for start in range(0, total_seqs, MAX_CUDNN_LSTM_BATCH):
+            end = min(start + MAX_CUDNN_LSTM_BATCH, total_seqs)
+            sub_seq = sequences[start:end]
+            if lengths is None:
+                sub_out, _ = self.lstm(sub_seq)
+            else:
+                packed = pack_padded_sequence(
+                    sub_seq, lengths[start:end], batch_first=True, enforce_sorted=False
+                )
+                packed_out, _ = self.lstm(packed)
+                sub_out, _ = pad_packed_sequence(
+                    packed_out, batch_first=True, total_length=total_symbols
+                )
+            chunks.append(sub_out)
+        return torch.cat(chunks, dim=0)
+
+    def forward(
+        self,
+        state: Tensor,
+        active_mask: Tensor,
+        valid_sym_lengths: Tensor,
+    ) -> Tensor:
+        """沿时间轴执行双向 LSTM 更新并残差回加至主干状态。
+
+        Args:
+            state: 通道末维隐状态，形状为 ``[B, L, S, K, d]``。
+            active_mask: 有效 RE 浮点掩码，形状为 ``[B, 1, S, K, 1]``。
+            valid_sym_lengths: 每样本有效 OFDM 符号数（CPU int64），形状为 ``[B]``。
+
+        Returns:
+            更新后的隐状态，形状为 ``[B, L, S, K, d]``，补零位置严格为零。
+        """
+        batch, layers, symbols, subcarriers, channels = state.shape
+        tokens = state.permute(0, 1, 3, 2, 4).reshape(
+            batch * layers * subcarriers, symbols, channels
+        )
+        projected = F.silu(self.in_proj(self.in_norm(tokens)))
+
+        # 常规全 S=14 批次无需 pack，仅在存在变符号补零样本时走 pack_padded_sequence。
+        has_variable_symbols = bool((valid_sym_lengths < symbols).any().item())
+        seq_lengths = (
+            valid_sym_lengths.repeat_interleave(layers * subcarriers)
+            if has_variable_symbols
+            else None
+        )
+        lstm_out = self._run_lstm_chunked(projected, seq_lengths, symbols)
+        delta = self.out_proj(lstm_out) * self.gamma
+        delta = delta.reshape(batch, layers, subcarriers, symbols, channels).permute(
+            0, 1, 3, 2, 4
+        )
+        return (state + delta) * active_mask.to(dtype=state.dtype)
+
+
+class FrequencyRBBiLSTM(nn.Module):
+    """频域 RB 级拆分双向 LSTM 残差模块（路线 B 核心）。
+
+    在每个 OFDM 符号内，将每个 RB 的 12 个子载波经轻量线性降维后拼接为 1 个 RB Token
+    （形状 ``[B*L*S, N_RB, 12*d_rb]``），通过 ``pack_padded_sequence`` 按真实
+    ``num_rbs`` 送入双向 LSTM 完成跨 RB 频域建模与 RB 内子载波联合插值，再映射回
+    12 个子载波并与主干特征残差相加。
+    """
+
+    def __init__(
+        self,
+        hidden_channels: int,
+        rb_subcarrier_dim: int,
+        rb_lstm_hidden: int,
+        rb_lstm_layers: int = 1,
+    ) -> None:
+        """初始化频域 RB 级双向 LSTM 模块。
+
+        Args:
+            hidden_channels: 逐 RE 主干通道维度 ``d``。
+            rb_subcarrier_dim: RB 打包前每个子载波的投影维度 ``d_rb``。
+            rb_lstm_hidden: 单向频域 RB-BiLSTM 隐状态维度。
+            rb_lstm_layers: 频域 RB-BiLSTM 堆叠层数。
+        """
+        super().__init__()
+        self.rb_subcarrier_dim = rb_subcarrier_dim
+        rb_token_dim = SUBCARRIERS_PER_RB * rb_subcarrier_dim
+
+        self.in_norm = nn.LayerNorm(hidden_channels)
+        self.subcarrier_down = nn.Linear(hidden_channels, rb_subcarrier_dim)
+        self.token_norm = nn.LayerNorm(rb_token_dim)
+        self.rb_lstm = nn.LSTM(
+            input_size=rb_token_dim,
+            hidden_size=rb_lstm_hidden,
+            num_layers=rb_lstm_layers,
+            batch_first=True,
+            bidirectional=True,
+        )
+        self.out_norm = nn.LayerNorm(2 * rb_lstm_hidden)
+        self.token_up = nn.Linear(2 * rb_lstm_hidden, rb_token_dim)
+        self.subcarrier_up = nn.Linear(rb_subcarrier_dim, hidden_channels)
+        self.gamma = nn.Parameter(torch.full((hidden_channels,), 0.1))
+
+    def forward(
+        self,
+        state: Tensor,
+        active_mask: Tensor,
+        rb_lengths_cpu: Tensor,
+        valid_rb_mask: Tensor,
+    ) -> Tensor:
+        """按 RB 拆分频域网格并执行双向 LSTM 序列建模。
+
+        Args:
+            state: 通道末维隐状态，形状为 ``[B, L, S, K, d]``（``K`` 须为 12 的整数倍）。
+            active_mask: 有效 RE 浮点掩码，形状为 ``[B, 1, S, K, 1]``。
+            rb_lengths_cpu: 每样本真实 RB 数（CPU int64），形状为 ``[B]``。
+            valid_rb_mask: 有效 RB 布尔掩码，形状为 ``[B, N_RB]``。
+
+        Returns:
+            融合频域 RB-BiLSTM 残差后的隐状态，形状为 ``[B, L, S, K, d]``，补零位严格为零。
+        """
+        batch, layers, symbols, subcarriers, channels = state.shape
+        max_rbs = subcarriers // SUBCARRIERS_PER_RB
+
+        # 逐 RE 降维并按 12 子载波拼接为 RB 级 Token：[B, L, S, N_RB, 12*d_rb]。
+        compressed = F.silu(self.subcarrier_down(self.in_norm(state)))
+        rb_tokens = compressed.reshape(
+            batch, layers, symbols, max_rbs, SUBCARRIERS_PER_RB * self.rb_subcarrier_dim
+        )
+        rb_tokens = self.token_norm(rb_tokens) * valid_rb_mask[:, None, None, :, None].to(
+            compressed.dtype
+        )
+
+        flat_tokens = rb_tokens.reshape(batch * layers * symbols, max_rbs, -1)
+        flat_lengths = rb_lengths_cpu.repeat_interleave(layers * symbols)
+
+        # 使用 pack_padded_sequence 严格按真实 num_rbs 截断前向与反向状态传递。
+        packed = pack_padded_sequence(
+            flat_tokens, flat_lengths, batch_first=True, enforce_sorted=False
+        )
+        packed_out, _ = self.rb_lstm(packed)
+        lstm_out, _ = pad_packed_sequence(
+            packed_out, batch_first=True, total_length=max_rbs
+        )
+        lstm_out = self.out_norm(lstm_out).reshape(batch, layers, symbols, max_rbs, -1)
+        lstm_out = lstm_out * valid_rb_mask[:, None, None, :, None].to(lstm_out.dtype)
+
+        # 将 RB 级隐状态展开回 12 子载波并投影回主干通道，与高分辨率主干残差融合。
+        expanded = F.silu(self.token_up(lstm_out)).reshape(
+            batch, layers, symbols, max_rbs, SUBCARRIERS_PER_RB, self.rb_subcarrier_dim
+        )
+        delta = self.subcarrier_up(expanded).reshape(
+            batch, layers, symbols, subcarriers, channels
+        )
+        delta = delta * self.gamma
+        return (state + delta) * active_mask.to(dtype=state.dtype)
+
+
+class PointwiseInterLayerBlock(nn.Module):
+    """纯逐 RE 线性消息交换的 2x2 MIMO 空间层间融合块（无卷积）。
+
+    在同一 RE 上显式聚合另一空间层的隐状态，并与原始物理证据拼接后通过门控 MLP
+    更新当前层隐状态，实现纯非卷积架构下的 2x2 MIMO 层间干扰消除。
+    """
+
+    def __init__(self, hidden_channels: int, raw_evidence_channels: int) -> None:
+        """初始化逐 RE 跨层线性融合块。
+
+        Args:
+            hidden_channels: 逐 RE 隐状态通道数 ``d``。
+            raw_evidence_channels: 原始物理证据通道数。
+        """
+        super().__init__()
+        self.msg_norm = nn.LayerNorm(hidden_channels)
+        self.msg_proj = nn.Linear(hidden_channels, hidden_channels)
+        self.update_fc1 = nn.Linear(
+            hidden_channels * 2 + raw_evidence_channels, hidden_channels
+        )
+        self.update_norm1 = nn.LayerNorm(hidden_channels)
+        self.update_fc2 = nn.Linear(hidden_channels, hidden_channels)
+        self.update_norm2 = nn.LayerNorm(hidden_channels)
+        self.gate = nn.Linear(hidden_channels, hidden_channels)
+
+    def forward(
+        self,
+        state: Tensor,
+        raw_evidence: Tensor,
+        active_mask: Tensor,
+    ) -> Tensor:
+        """执行逐 RE 层间消息交换与门控残差更新。
+
+        Args:
+            state: 当前逐层隐状态，形状为 ``[B, L, S, K, d]``。
+            raw_evidence: 原始物理证据张量，形状为 ``[B, L, S, K, C_in]``。
+            active_mask: 有效 RE 浮点掩码，形状为 ``[B, 1, S, K, 1]``。
+
+        Returns:
+            更新后的逐层隐状态，形状为 ``[B, L, S, K, d]``，补零位置严格为零。
+        """
+        mask = active_mask.to(dtype=state.dtype)
+        layers = state.shape[1]
+        message = F.silu(self.msg_proj(self.msg_norm(state))) * mask
+        if layers > 1:
+            other_message = (message.sum(dim=1, keepdim=True) - message) / (layers - 1)
+        else:
+            other_message = torch.zeros_like(message)
+
+        update_input = torch.cat((state, other_message, raw_evidence), dim=-1)
+        delta = F.silu(self.update_norm1(self.update_fc1(update_input)))
+        delta = F.silu(self.update_norm2(self.update_fc2(delta)))
+        delta = torch.sigmoid(self.gate(delta)) * delta
+        return (state + delta) * mask
+
+
+class AxialRBLSTMBlock(nn.Module):
+    """路线 B 双轴解耦纯 BiLSTM 基础块。
+
+    每个块顺序执行：时间轴 BiLSTM → 频域 RB 级 BiLSTM → 逐 RE 跨层线性融合，
+    全程不含任何 2D 卷积层。
+    """
+
+    def __init__(
+        self,
+        hidden_channels: int,
+        raw_evidence_channels: int,
+        time_lstm_hidden: int,
+        rb_subcarrier_dim: int,
+        rb_lstm_hidden: int,
+        rb_lstm_layers: int,
+    ) -> None:
+        """初始化双轴解耦纯 BiLSTM 块。
+
+        Args:
+            hidden_channels: 主干通道维度 ``d``。
+            raw_evidence_channels: 原始证据通道数。
+            time_lstm_hidden: 时间轴单向 BiLSTM 隐维。
+            rb_subcarrier_dim: RB 打包前单子载波投影维度 ``d_rb``。
+            rb_lstm_hidden: 频域 RB 级单向 BiLSTM 隐维。
+            rb_lstm_layers: 频域 RB 级 BiLSTM 层数。
+        """
+        super().__init__()
+        self.time_bilstm = TimeAxisBiLSTM(hidden_channels, time_lstm_hidden)
+        self.freq_rb_bilstm = FrequencyRBBiLSTM(
+            hidden_channels=hidden_channels,
+            rb_subcarrier_dim=rb_subcarrier_dim,
+            rb_lstm_hidden=rb_lstm_hidden,
+            rb_lstm_layers=rb_lstm_layers,
+        )
+        self.inter_layer = PointwiseInterLayerBlock(
+            hidden_channels=hidden_channels,
+            raw_evidence_channels=raw_evidence_channels,
+        )
+
+    def forward(
+        self,
+        state: Tensor,
+        raw_evidence: Tensor,
+        active_mask: Tensor,
+        valid_sym_lengths: Tensor,
+        rb_lengths_cpu: Tensor,
+        valid_rb_mask: Tensor,
+    ) -> Tensor:
+        """依次执行时间轴 BiLSTM、频域 RB-BiLSTM 与跨层线性交互。
+
+        Args:
+            state: 逐层隐状态，形状为 ``[B, L, S, K, d]``。
+            raw_evidence: 原始物理证据，形状为 ``[B, L, S, K, C_in]``。
+            active_mask: 有效 RE 浮点掩码，形状为 ``[B, 1, S, K, 1]``。
+            valid_sym_lengths: 每样本有效 OFDM 符号数（CPU int64）。
+            rb_lengths_cpu: 每样本真实 RB 数（CPU int64）。
+            valid_rb_mask: 有效 RB 布尔掩码，形状为 ``[B, N_RB]``。
+
+        Returns:
+            更新后的逐层隐状态，形状为 ``[B, L, S, K, d]``。
+        """
+        state = self.time_bilstm(state, active_mask, valid_sym_lengths)
+        state = self.freq_rb_bilstm(state, active_mask, rb_lengths_cpu, valid_rb_mask)
+        state = self.inter_layer(state, raw_evidence, active_mask)
+        return state
+
+
+class PointwiseHead(nn.Module):
+    """纯逐 RE 两层 MLP 输出头（无卷积）。"""
+
+    def __init__(self, in_channels: int, out_channels: int) -> None:
+        """初始化逐 RE MLP 输出头。
+
+        Args:
+            in_channels: 输入隐藏通道维度。
+            out_channels: 输出通道维度。
+        """
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.LayerNorm(in_channels),
+            nn.Linear(in_channels, in_channels),
+            nn.SiLU(),
+            nn.Linear(in_channels, out_channels),
+        )
+
+    def forward(self, inputs: Tensor) -> Tensor:
+        """逐 RE 执行线性映射。
+
+        Args:
+            inputs: 末维为 ``in_channels`` 的任意形状特征张量。
+
+        Returns:
+            末维为 ``out_channels`` 的输出张量。
+        """
+        return self.net(inputs)
+
+
+class AxialRBLSTMReceiver(nn.Module):
+    """基于路线 B 的 2x2 MIMO PDSCH 双轴解耦纯 BiLSTM 神经接收机。
+
+    该接收机全程采用“逐 RE 线性映射 + 时间轴 BiLSTM + 频域 RB 拆分 BiLSTM + 逐 RE
+    跨层线性融合”，不含任何 2D 卷积层，并严格兼容仓库既有的 8 项前向输入与 4 项输出
+    字典契约（含 ``ideal_channel`` 信道标签监督）。
+    """
+
+    architecture = AXIAL_RBLSTM_ARCHITECTURE
+
+    def __init__(
+        self,
+        num_rx_antennas: int = 2,
+        num_layers: int = 2,
+        max_bits_per_symbol: int = 10,
+        hidden_channels: int = 64,
+        condition_channels: int = 16,
+        num_blocks: int = 3,
+        time_lstm_hidden: int = 48,
+        rb_subcarrier_dim: int = 16,
+        rb_lstm_hidden: int = 80,
+        rb_lstm_layers: int = 1,
+        max_num_rbs: int = 275,
+        supported_qm: list[int] | tuple[int, ...] = (2, 4, 6, 8, 10),
+        use_num_rbs_condition: bool = False,
+        gradient_checkpointing: bool = False,
+    ) -> None:
+        """初始化双轴解耦纯 BiLSTM 神经接收机。
+
+        Args:
+            num_rx_antennas: 接收天线数，当前限定为 2。
+            num_layers: 空间发送层数，当前限定为 2。
+            max_bits_per_symbol: 支持的最大每符号比特数（最高 10 对应 1024-QAM）。
+            hidden_channels: 逐 RE 主干隐藏维度 ``d``。
+            condition_channels: 调制与码率条件嵌入维度。
+            num_blocks: 双轴 BiLSTM 块的堆叠数量。
+            time_lstm_hidden: 时间轴单向 BiLSTM 隐状态维度。
+            rb_subcarrier_dim: RB 打包前单子载波投影维度 ``d_rb``（RB Token 维为 ``12*d_rb``）。
+            rb_lstm_hidden: 频域 RB 级单向 BiLSTM 隐状态维度。
+            rb_lstm_layers: 每块内频域 RB-BiLSTM 层数。
+            max_num_rbs: 最大支持 RB 数（5G NR 上限 275）。
+            supported_qm: 支持的调制阶数集合，默认 ``(2, 4, 6, 8, 10)``。
+            use_num_rbs_condition: 是否将 ``num_rbs / max_num_rbs`` 纳入条件 MLP。
+                默认关闭，避免对离散训练 RB 档位过拟合而影响未见 RB 外推。
+            gradient_checkpointing: 训练时是否对双轴块启用梯度检查点以节省大带宽显存。
+
+        Raises:
+            ValueError: MIMO 规模非 2x2、调制阶数越界或块数非正时抛出。
+        """
+        super().__init__()
+        if num_rx_antennas != 2 or num_layers != 2:
+            raise ValueError("This implementation is intentionally scoped to 2x2 MIMO.")
+        if max(supported_qm) > max_bits_per_symbol:
+            raise ValueError("supported_qm exceeds max_bits_per_symbol.")
+        if num_blocks <= 0:
+            raise ValueError("num_blocks must be positive.")
+
+        self.num_rx_antennas = num_rx_antennas
+        self.num_layers = num_layers
+        self.max_bits_per_symbol = max_bits_per_symbol
+        self.max_num_rbs = max_num_rbs
+        self.supported_qm = tuple(int(value) for value in supported_qm)
+        self.use_num_rbs_condition = bool(use_num_rbs_condition)
+        self.gradient_checkpointing = bool(gradient_checkpointing)
+
+        cond_in_dim = 3 if self.use_num_rbs_condition else 2
+        self.condition = nn.Sequential(
+            nn.Linear(cond_in_dim, condition_channels),
+            nn.SiLU(),
+            nn.Linear(condition_channels, condition_channels),
+            nn.SiLU(),
+        )
+
+        # 逐 RE 原始证据：RX(4) + DMRS(2) + DMRS掩码(1) + 共轭匹配(4)
+        # + 固定尺度时频距离(2) + RB内周期位置(2) + 数据掩码(1) + log(N0)(1) + 条件嵌入。
+        raw_evidence_channels = (
+            2 * num_rx_antennas
+            + 2
+            + 1
+            + 2 * num_rx_antennas
+            + 2
+            + 2
+            + 1
+            + 1
+            + condition_channels
+        )
+        self.input_encoder = nn.Sequential(
+            nn.Linear(raw_evidence_channels, hidden_channels),
+            nn.LayerNorm(hidden_channels),
+            nn.SiLU(),
+            nn.Linear(hidden_channels, hidden_channels),
+            nn.LayerNorm(hidden_channels),
+            nn.SiLU(),
+        )
+
+        self.blocks = nn.ModuleList(
+            AxialRBLSTMBlock(
+                hidden_channels=hidden_channels,
+                raw_evidence_channels=raw_evidence_channels,
+                time_lstm_hidden=time_lstm_hidden,
+                rb_subcarrier_dim=rb_subcarrier_dim,
+                rb_lstm_hidden=rb_lstm_hidden,
+                rb_lstm_layers=rb_lstm_layers,
+            )
+            for _ in range(num_blocks)
+        )
+
+        self.symbol_head = PointwiseHead(hidden_channels, 3)
+        self.channel_head = PointwiseHead(hidden_channels, 2 * num_rx_antennas)
+        self.bit_heads = nn.ModuleDict(
+            {
+                str(order): PointwiseHead(hidden_channels, order)
+                for order in self.supported_qm
+            }
+        )
+
+    @classmethod
+    def from_config(cls, config: dict[str, Any]) -> "AxialRBLSTMReceiver":
+        """从模型配置字典构建双轴纯 BiLSTM 接收机。
+
+        Args:
+            config: 模型配置字典（若含 ``architecture`` 字段将自动忽略）。
+
+        Returns:
+            初始化完成的 ``AxialRBLSTMReceiver`` 实例。
+        """
+        filtered = {key: value for key, value in config.items() if key != "architecture"}
+        return cls(**filtered)
+
+    def forward(
+        self,
+        rx_grid: Tensor,
+        dmrs_grid: Tensor,
+        dmrs_mask: Tensor,
+        noise_var: Tensor,
+        data_mask: Tensor,
+        qm: Tensor,
+        code_rate: Tensor,
+        num_rbs: Tensor,
+    ) -> dict[str, Tensor]:
+        """执行端到端双轴 BiLSTM 联合信道估计、MIMO 均衡与软比特预测。
+
+        Args:
+            rx_grid: 接收频域资源网格，形状 ``[B, S, K, 2, 2]``（末维为 I/Q）。
+            dmrs_grid: 已知每层发送 DM-RS，形状 ``[B, S, K, 2, 2]``。
+            dmrs_mask: 每层 DM-RS 掩码，形状 ``[B, S, K, 2]``。
+            noise_var: 每样本复噪声方差 ``E[|n|^2]``，形状 ``[B]``。
+            data_mask: 每层有效数据 RE 掩码，形状 ``[B, S, K, 2]``。
+            qm: 每样本调制阶数，形状 ``[B]``。
+            code_rate: 每样本目标码率，形状 ``[B]``。
+            num_rbs: 每样本真实分配 RB 数，形状 ``[B]``（有效子载波为 ``12 * num_rbs``）。
+
+        Returns:
+            包含以下四项张量的字典：
+            - ``equalized_symbols``: 均衡复数符号 ``[B, S, K, 2, 2]``；
+            - ``bit_logits``: 软比特 logits ``[B, S, K, 2, Qmax]``（正值表示 bit 1）；
+            - ``log_symbol_var``: 符号对数不确定度 ``[B, S, K, 2]``；
+            - ``refined_channel``: 恢复 RMS 尺度后的有效信道估计 ``[B, S, K, 2, 2, 2]``。
+
+        Raises:
+            ValueError: 输入维度、掩码重叠、子载波非 12 倍数、RB 越界或调制非法时抛出。
+        """
+        if rx_grid.ndim != 5 or rx_grid.shape[-2:] != (self.num_rx_antennas, 2):
+            raise ValueError("rx_grid must have shape [B,S,K,2,2].")
+        if data_mask.shape[-1] != self.num_layers:
+            raise ValueError("data_mask must have one plane per layer.")
+        if dmrs_grid.shape[:-1] != dmrs_mask.shape or dmrs_grid.shape[-1] != 2:
+            raise ValueError("dmrs_grid and dmrs_mask dimensions are inconsistent.")
+        if data_mask.shape != dmrs_mask.shape:
+            raise ValueError("data_mask and dmrs_mask dimensions are inconsistent.")
+
+        batch, symbols, subcarriers, _, _ = rx_grid.shape
+        if subcarriers % SUBCARRIERS_PER_RB != 0:
+            raise ValueError(
+                f"Subcarrier dimension K={subcarriers} must be a multiple of {SUBCARRIERS_PER_RB}."
+            )
+        max_rbs = subcarriers // SUBCARRIERS_PER_RB
+        num_rbs_long = num_rbs.to(dtype=torch.long)
+        if bool((num_rbs_long <= 0).any()) or bool((num_rbs_long > max_rbs).any()):
+            raise ValueError(
+                f"num_rbs must be within [1, {max_rbs}], got range "
+                f"[{int(num_rbs_long.min())}, {int(num_rbs_long.max())}]."
+            )
+
+        data_bool = data_mask.bool()
+        dmrs_bool = dmrs_mask.bool()
+        if torch.any(data_bool & dmrs_bool):
+            raise ValueError("data_mask and dmrs_mask must not overlap.")
+        if not bool(dmrs_bool.any(dim=(1, 2)).all()):
+            raise ValueError("Every sample and spatial layer must contain DM-RS pilots.")
+        unsupported = set(qm.detach().cpu().tolist()).difference(self.supported_qm)
+        if unsupported:
+            raise ValueError(f"Unsupported modulation orders: {sorted(unsupported)}")
+
+        # 构造严格的有效 RB、子载波与符号掩码，彻底隔离批次补零区域。
+        valid_rb_mask = (
+            torch.arange(max_rbs, device=rx_grid.device)[None, :] < num_rbs_long[:, None]
+        )
+        valid_sc_mask = valid_rb_mask.repeat_interleave(SUBCARRIERS_PER_RB, dim=1)
+        occupied = (data_bool.any(dim=-1) | dmrs_bool.any(dim=-1)) & valid_sc_mask[:, None, :]
+        valid_sym_mask = occupied.any(dim=2)
+        active_grid_mask = valid_sym_mask[:, :, None] & valid_sc_mask[:, None, :]
+
+        rb_lengths_cpu = num_rbs_long.detach().to(device="cpu", dtype=torch.int64)
+        valid_sym_lengths = (
+            valid_sym_mask.sum(dim=1).clamp_min(1).detach().to(device="cpu", dtype=torch.int64)
+        )
+
+        # 在 float32 精度下完成 RMS 归一化与复数共轭匹配，避免 AMP 半精度下复数运算不兼容。
+        rx_f32 = rx_grid.float()
+        power = rx_f32.square().sum(dim=-1).mean(dim=-1)
+        denominator = occupied.sum(dim=(1, 2)).clamp_min(1).to(torch.float32)
+        rms = ((power * occupied).sum(dim=(1, 2)) / denominator).clamp_min(1e-8).sqrt()
+        normalized_rx = rx_f32 / rms[:, None, None, None, None]
+        normalized_n0 = noise_var.float() / rms.square()
+
+        rx_complex = _as_complex(normalized_rx)
+        dmrs_complex = _as_complex(dmrs_grid.float())
+        matched = rx_complex[:, :, :, :, None] * dmrs_complex.conj()[:, :, :, None, :]
+        matched = matched * (dmrs_bool & active_grid_mask[..., None])[:, :, :, None, :].to(
+            matched.dtype
+        )
+
+        compute_dtype = rx_grid.dtype
+        # 统一采用通道末维布局 [B, L, S, K, C]，契合 LayerNorm、Linear 与 BiLSTM。
+        rx_features = (
+            normalized_rx.to(compute_dtype)
+            .reshape(batch, symbols, subcarriers, 2 * self.num_rx_antennas)[:, None]
+            .expand(-1, self.num_layers, -1, -1, -1)
+        )
+        dmrs_features = dmrs_grid.to(compute_dtype).permute(0, 3, 1, 2, 4)
+        dmrs_mask_features = (
+            (dmrs_bool & active_grid_mask[..., None])
+            .permute(0, 3, 1, 2)[..., None]
+            .to(compute_dtype)
+        )
+        matched_features = (
+            _as_real(matched)
+            .to(compute_dtype)
+            .permute(0, 4, 1, 2, 3, 5)
+            .reshape(batch, self.num_layers, symbols, subcarriers, 2 * self.num_rx_antennas)
+        )
+
+        time_distance, frequency_distance = _fixed_scale_pilot_distance(
+            dmrs_bool, active_grid_mask
+        )
+        position_features = (
+            torch.stack((time_distance, frequency_distance), dim=-1)
+            .to(compute_dtype)
+            .permute(0, 3, 1, 2, 4)
+        )
+        intra_rb_pos = _intra_rb_position_encoding(
+            subcarriers, rx_grid.device, compute_dtype
+        ).expand(batch, self.num_layers, symbols, -1, -1)
+        data_features = (
+            (data_bool & active_grid_mask[..., None])
+            .permute(0, 3, 1, 2)[..., None]
+            .to(compute_dtype)
+        )
+        log_n0 = normalized_n0.clamp_min(1e-8).log().clamp(-20.0, 10.0).to(compute_dtype)
+        log_n0 = log_n0[:, None, None, None, None].expand(
+            -1, self.num_layers, symbols, subcarriers, -1
+        )
+
+        if self.use_num_rbs_condition:
+            cond_inputs = torch.stack(
+                (
+                    qm.to(compute_dtype) / self.max_bits_per_symbol,
+                    code_rate.to(compute_dtype),
+                    num_rbs.to(compute_dtype) / self.max_num_rbs,
+                ),
+                dim=-1,
+            )
+        else:
+            cond_inputs = torch.stack(
+                (
+                    qm.to(compute_dtype) / self.max_bits_per_symbol,
+                    code_rate.to(compute_dtype),
+                ),
+                dim=-1,
+            )
+        conditions = self.condition(cond_inputs)[:, None, None, None, :].expand(
+            -1, self.num_layers, symbols, subcarriers, -1
+        )
+
+        active_mask_5d = active_grid_mask[:, None, :, :, None].to(compute_dtype)
+        raw_evidence = (
+            torch.cat(
+                (
+                    rx_features,
+                    dmrs_features,
+                    dmrs_mask_features,
+                    matched_features,
+                    position_features,
+                    intra_rb_pos,
+                    data_features,
+                    log_n0,
+                    conditions,
+                ),
+                dim=-1,
+            )
+            * active_mask_5d
+        )
+
+        state = self.input_encoder(raw_evidence) * active_mask_5d
+
+        for block in self.blocks:
+            if self.gradient_checkpointing and self.training and state.requires_grad:
+                state = grad_checkpoint(
+                    block,
+                    state,
+                    raw_evidence,
+                    active_mask_5d,
+                    valid_sym_lengths,
+                    rb_lengths_cpu,
+                    valid_rb_mask,
+                    use_reentrant=False,
+                )
+            else:
+                state = block(
+                    state,
+                    raw_evidence,
+                    active_mask_5d,
+                    valid_sym_lengths,
+                    rb_lengths_cpu,
+                    valid_rb_mask,
+                )
+
+        valid_data_mask = (data_bool & active_grid_mask[..., None]).to(state.dtype)
+
+        # 均衡符号与不确定度输出头。
+        symbol_output = self.symbol_head(state)
+        equalized = symbol_output[..., :2].permute(0, 2, 3, 1, 4) * valid_data_mask[..., None]
+        log_symbol_var = (
+            symbol_output[..., 2].permute(0, 2, 3, 1).clamp(-10.0, 6.0) * valid_data_mask
+        )
+
+        # 调制专属软比特头：仅对当前批次实际出现的 qm 子集执行前向，降低 273 RB 显存开销。
+        bit_logits = torch.zeros(
+            batch,
+            symbols,
+            subcarriers,
+            self.num_layers,
+            self.max_bits_per_symbol,
+            dtype=state.dtype,
+            device=state.device,
+        )
+        unused_touch = state.new_zeros(())
+        for order in self.supported_qm:
+            key = str(order)
+            selected = qm == order
+            if bool(selected.any()):
+                logits = self.bit_heads[key](state[selected]).permute(0, 2, 3, 1, 4)
+                padded = F.pad(logits, (0, self.max_bits_per_symbol - order))
+                bit_logits[selected] = padded.to(dtype=bit_logits.dtype)
+            elif self.training:
+                # 为未命中的调制头保留零权计算图连接，兼容多卡分布式梯度同步。
+                for parameter in self.bit_heads[key].parameters():
+                    unused_touch = unused_touch + parameter.sum() * 0.0
+        bit_logits = (bit_logits + unused_touch) * valid_data_mask[..., None]
+
+        # 有效信道输出头：乘回每样本 RMS 恢复物理幅度，与 ideal_channel 对齐。
+        channel = (
+            self.channel_head(state)
+            .reshape(batch, self.num_layers, symbols, subcarriers, self.num_rx_antennas, 2)
+            .permute(0, 2, 3, 4, 1, 5)
+        )
+        channel = (
+            channel
+            * rms.to(channel.dtype)[:, None, None, None, None, None]
+            * active_grid_mask[:, :, :, None, None, None].to(channel.dtype)
+        )
+
+        return {
+            "equalized_symbols": equalized,
+            "bit_logits": bit_logits,
+            "log_symbol_var": log_symbol_var,
+            "refined_channel": channel,
+        }

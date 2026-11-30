@@ -16,8 +16,13 @@ from torch.utils.data import DataLoader
 
 from neural_rx_pytorch.data import MatlabH5Dataset, padded_collate
 from neural_rx_pytorch.losses import ReceiverLoss
+from neural_rx_pytorch.lstm_receiver import (
+    AXIAL_RBLSTM_ARCHITECTURE,
+    AxialRBLSTMReceiver,
+)
 from neural_rx_pytorch.metrics import masked_ber
 from neural_rx_pytorch.model import NeuralPDSCHReceiver
+from neural_rx_pytorch.receivers import build_receiver
 from neural_rx_pytorch.splits import load_splits, make_stratified_splits, save_splits
 
 
@@ -239,6 +244,291 @@ class ReceiverSmokeTest(unittest.TestCase):
             with patch.object(sys, "argv", infer_args):
                 infer.main()
             self.assertTrue(inference_path.is_file())
+
+    def test_axial_rblstm_mixed_lengths_modulation_and_padding(self) -> None:
+        """验证路线 B 纯 BiLSTM 在变 RB/变符号/全调制下的无卷积约束、零补零污染与梯度隔离。"""
+        torch.manual_seed(123)
+        model = build_receiver(
+            {
+                "architecture": AXIAL_RBLSTM_ARCHITECTURE,
+                "max_bits_per_symbol": 10,
+                "hidden_channels": 16,
+                "condition_channels": 8,
+                "num_blocks": 2,
+                "time_lstm_hidden": 8,
+                "rb_subcarrier_dim": 4,
+                "rb_lstm_hidden": 16,
+                "rb_lstm_layers": 1,
+                "max_num_rbs": 275,
+                "supported_qm": [2, 4, 6, 8, 10],
+                "use_num_rbs_condition": False,
+                "gradient_checkpointing": False,
+            }
+        )
+        self.assertIsInstance(model, AxialRBLSTMReceiver)
+        # 确认路线 B 全程不含任何 Conv2d 模块。
+        self.assertFalse(
+            any(isinstance(module, torch.nn.Conv2d) for module in model.modules())
+        )
+        model.eval()
+
+        # 构造 5 个样本，同时覆盖全部 5 种调制阶数与不同 (符号数, RB数) 组合。
+        specs = [(4, 1, 2), (6, 2, 4), (4, 3, 6), (6, 2, 8), (6, 4, 10)]
+        max_s = max(s for s, _, _ in specs)
+        max_rbs = max(r for _, r, _ in specs)
+        max_k = max_rbs * 12
+        batch_size = len(specs)
+
+        rx = torch.zeros(batch_size, max_s, max_k, 2, 2)
+        dmrs = torch.zeros(batch_size, max_s, max_k, 2, 2)
+        dmrs_mask = torch.zeros(batch_size, max_s, max_k, 2, dtype=torch.bool)
+        data_mask = torch.zeros(batch_size, max_s, max_k, 2, dtype=torch.bool)
+        tx = torch.zeros(batch_size, max_s, max_k, 2, 2)
+        ideal_h = torch.zeros(batch_size, max_s, max_k, 2, 2, 2)
+        coded_bits = torch.zeros(batch_size, max_s, max_k, 2, 10)
+        qm = torch.tensor([q for _, _, q in specs], dtype=torch.long)
+        code_rate = torch.full((batch_size,), 0.5)
+        num_rbs = torch.tensor([r for _, r, _ in specs], dtype=torch.long)
+        noise_var = torch.full((batch_size,), 0.1)
+
+        for idx, (sym, rbs, order) in enumerate(specs):
+            k_len = rbs * 12
+            rx[idx, :sym, :k_len] = torch.randn(sym, k_len, 2, 2)
+            dmrs_mask[idx, 1, 0:k_len:2, 0] = True
+            dmrs_mask[idx, 1, 1:k_len:2, 1] = True
+            dmrs[idx, :sym, :k_len, :, 0][dmrs_mask[idx, :sym, :k_len]] = 1.0
+            data_mask[idx, :sym, :k_len] = ~dmrs_mask[idx, :sym, :k_len]
+            tx[idx, :sym, :k_len] = torch.randn(sym, k_len, 2, 2)
+            ideal_h[idx, :sym, :k_len, 0, 0, 0] = 1.0
+            ideal_h[idx, :sym, :k_len, 1, 1, 0] = 1.0
+            coded_bits[idx, :sym, :k_len, :, :order] = torch.randint(
+                0, 2, (sym, k_len, 2, order), dtype=torch.float32
+            )
+
+        with torch.no_grad():
+            padded_out = model(
+                rx, dmrs, dmrs_mask, noise_var, data_mask, qm, code_rate, num_rbs
+            )
+            s0, r0, _ = specs[0]
+            k0 = r0 * 12
+            single_out = model(
+                rx[0:1, :s0, :k0],
+                dmrs[0:1, :s0, :k0],
+                dmrs_mask[0:1, :s0, :k0],
+                noise_var[0:1],
+                data_mask[0:1, :s0, :k0],
+                qm[0:1],
+                code_rate[0:1],
+                num_rbs[0:1],
+            )
+
+        for key in ("equalized_symbols", "bit_logits", "log_symbol_var", "refined_channel"):
+            torch.testing.assert_close(
+                padded_out[key][0:1, :s0, :k0],
+                single_out[key],
+                atol=1e-5,
+                rtol=1e-5,
+            )
+            self.assertEqual(float(padded_out[key][0, :, k0:].abs().max()), 0.0)
+            self.assertEqual(float(padded_out[key][0, s0:, :].abs().max()), 0.0)
+
+        model.train()
+        model.gradient_checkpointing = True
+        rx_grad = rx.clone()
+        rx_grad[0, :, k0:] = 1e4
+        rx_grad[0, s0:, :] = -1e4
+        rx_grad.requires_grad_(True)
+        outputs = model(
+            rx_grad, dmrs, dmrs_mask, noise_var, data_mask, qm, code_rate, num_rbs
+        )
+        batch = {
+            "rx_grid": rx_grad,
+            "dmrs_grid": dmrs,
+            "dmrs_mask": dmrs_mask,
+            "data_mask": data_mask,
+            "tx_symbols": tx,
+            "coded_bits": coded_bits,
+            "ideal_channel": ideal_h,
+            "qm": qm,
+            "code_rate": code_rate,
+            "num_rbs": num_rbs,
+            "noise_var": noise_var,
+        }
+        losses = ReceiverLoss()(outputs, batch)
+        self.assertTrue(torch.isfinite(losses["loss"]))
+        self.assertGreater(float(losses["channel_loss"].detach()), 0.0)
+        losses["loss"].backward()
+        self.assertEqual(float(rx_grad.grad[0, :, k0:].abs().max()), 0.0)
+        self.assertEqual(float(rx_grad.grad[0, s0:, :].abs().max()), 0.0)
+        self.assertTrue(
+            all(
+                parameter.grad is not None and torch.isfinite(parameter.grad).all()
+                for parameter in model.parameters()
+            )
+        )
+
+    def test_axial_rblstm_train_resume_validate_export_infer(self) -> None:
+        """验证路线 B 在 train(--resume)/validate/export/infer 全链路上的端到端运行。"""
+        import export_constellation
+        import infer
+        import train
+        import validate
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data_path = root / "synthetic.h5"
+            inference_data_path = root / "synthetic_inference.h5"
+            config_path = root / "config.json"
+            run_dir = root / "run"
+            create_dataset(data_path)
+            create_dataset(inference_data_path, include_channel_est=False)
+            config = {
+                "model": {
+                    "architecture": AXIAL_RBLSTM_ARCHITECTURE,
+                    "num_rx_antennas": 2,
+                    "num_layers": 2,
+                    "max_bits_per_symbol": 4,
+                    "hidden_channels": 8,
+                    "condition_channels": 4,
+                    "num_blocks": 1,
+                    "time_lstm_hidden": 4,
+                    "rb_subcarrier_dim": 4,
+                    "rb_lstm_hidden": 8,
+                    "rb_lstm_layers": 1,
+                    "max_num_rbs": 275,
+                    "supported_qm": [2, 4],
+                    "use_num_rbs_condition": False,
+                    "gradient_checkpointing": False,
+                },
+                "training": {
+                    "epochs": 1,
+                    "batch_size": 4,
+                    "num_workers": 0,
+                    "learning_rate": 0.001,
+                    "weight_decay": 0.0,
+                    "gradient_clip_norm": 1.0,
+                    "early_stop_patience": 2,
+                    "amp": False,
+                    "seed": 42,
+                },
+                "split": {"train": 0.5, "validation": 0.25, "test": 0.25},
+                "loss": {
+                    "bit_weight": 1.0, "symbol_weight": 0.2,
+                    "channel_weight": 0.05, "pilot_weight": 0.05,
+                },
+            }
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+
+            train_args = [
+                "train.py", "--data", str(data_path), "--config", str(config_path),
+                "--output-dir", str(run_dir), "--device", "cpu",
+            ]
+            with patch.object(sys, "argv", train_args):
+                train.main()
+            self.assertTrue((run_dir / "best.pt").is_file())
+
+            resume_args = [
+                "train.py", "--data", str(data_path), "--config", str(run_dir / "config.json"),
+                "--output-dir", str(run_dir), "--resume", str(run_dir / "last.pt"),
+                "--epochs", "2", "--device", "cpu",
+            ]
+            with patch.object(sys, "argv", resume_args):
+                train.main()
+
+            validation_dir = root / "validation"
+            validation_args = [
+                "validate.py", "--data", str(data_path), "--checkpoint",
+                str(run_dir / "best.pt"), "--splits", str(run_dir / "splits.npz"),
+                "--config", str(run_dir / "config.json"), "--output-dir",
+                str(validation_dir), "--device", "cpu", "--num-workers", "0",
+            ]
+            with patch.object(sys, "argv", validation_args):
+                validate.main()
+            summary = json.loads((validation_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["architecture"], AXIAL_RBLSTM_ARCHITECTURE)
+
+            constellation_path = root / "constellation.mat"
+            export_args = [
+                "export_constellation.py", "--data", str(data_path), "--checkpoint",
+                str(run_dir / "best.pt"), "--splits", str(run_dir / "splits.npz"),
+                "--config", str(run_dir / "config.json"), "--output",
+                str(constellation_path), "--device", "cpu", "--max-samples", "2",
+            ]
+            with patch.object(sys, "argv", export_args):
+                export_constellation.main()
+            self.assertTrue(constellation_path.is_file())
+
+            inference_path = root / "inference.mat"
+            infer_args = [
+                "infer.py", "--input", str(inference_data_path), "--checkpoint",
+                str(run_dir / "best.pt"), "--config", str(run_dir / "config.json"),
+                "--output", str(inference_path), "--device", "cpu",
+            ]
+            with patch.object(sys, "argv", infer_args):
+                infer.main()
+            self.assertTrue(inference_path.is_file())
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable for AMP test")
+    def test_axial_rblstm_cuda_amp_forward_backward(self) -> None:
+        """验证路线 B 在 CUDA FP16 AMP 混合精度下的前向与反向传播数值稳定性。"""
+        device = torch.device("cuda")
+        model = build_receiver(
+            {
+                "architecture": AXIAL_RBLSTM_ARCHITECTURE,
+                "max_bits_per_symbol": 10,
+                "hidden_channels": 16,
+                "condition_channels": 8,
+                "num_blocks": 2,
+                "time_lstm_hidden": 8,
+                "rb_subcarrier_dim": 4,
+                "rb_lstm_hidden": 16,
+                "rb_lstm_layers": 1,
+                "max_num_rbs": 275,
+                "supported_qm": [2, 4, 6, 8, 10],
+                "use_num_rbs_condition": False,
+                "gradient_checkpointing": True,
+            }
+        ).to(device)
+        batch_size, symbols, rbs = 2, 14, 10
+        subcarriers = rbs * 12
+        rx = torch.randn(batch_size, symbols, subcarriers, 2, 2, device=device)
+        dmrs = torch.zeros(batch_size, symbols, subcarriers, 2, 2, device=device)
+        dmrs_mask = torch.zeros(batch_size, symbols, subcarriers, 2, dtype=torch.bool, device=device)
+        dmrs_mask[:, [2, 11], 0::2, 0] = True
+        dmrs_mask[:, [2, 11], 1::2, 1] = True
+        dmrs[..., 0][dmrs_mask] = 1.0
+        data_mask = ~dmrs_mask
+        tx = torch.randn(batch_size, symbols, subcarriers, 2, 2, device=device)
+        bits = torch.randint(0, 2, (batch_size, symbols, subcarriers, 2, 10), device=device).float()
+        ideal_h = torch.randn(batch_size, symbols, subcarriers, 2, 2, 2, device=device)
+        qm = torch.tensor([4, 10], dtype=torch.long, device=device)
+        code_rate = torch.full((batch_size,), 0.6, device=device)
+        num_rbs = torch.tensor([6, 10], dtype=torch.long, device=device)
+        noise_var = torch.full((batch_size,), 0.05, device=device)
+        batch = {
+            "rx_grid": rx,
+            "dmrs_grid": dmrs,
+            "dmrs_mask": dmrs_mask,
+            "data_mask": data_mask,
+            "tx_symbols": tx,
+            "coded_bits": bits,
+            "ideal_channel": ideal_h,
+            "qm": qm,
+            "code_rate": code_rate,
+            "num_rbs": num_rbs,
+            "noise_var": noise_var,
+        }
+        with torch.amp.autocast("cuda", dtype=torch.float16):
+            outputs = model(rx, dmrs, dmrs_mask, noise_var, data_mask, qm, code_rate, num_rbs)
+            loss = ReceiverLoss()(outputs, batch)["loss"]
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+        self.assertTrue(
+            all(
+                parameter.grad is not None and torch.isfinite(parameter.grad).all()
+                for parameter in model.parameters()
+            )
+        )
 
 
 if __name__ == "__main__":
