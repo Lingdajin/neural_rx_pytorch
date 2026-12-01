@@ -1,4 +1,9 @@
-"""Pilot-aware joint channel estimation and detection for 2x2 PDSCH."""
+"""面向 2x2 MIMO 5G NR PDSCH 的导频感知联合信道估计与信号检测模型。
+
+包含核心神经接收机 ``NeuralPDSCHReceiver``（仅以原始接收网格 ``rx_grid``、
+已知 ``dmrs_grid``/``dmrs_mask``、``noise_var`` 及调制编码参数为输入，联合输出
+均衡符号、编码比特 logits 与精细化信道）及诊断性传统基线 ``lmmse_equalize``。
+"""
 
 from __future__ import annotations
 
@@ -10,12 +15,14 @@ from torch.nn import functional as F
 
 
 def _as_complex(value: Tensor) -> Tensor:
+    """将末维为 ``[real, imag]`` 的实数张量转换为 PyTorch 复数视图。"""
     if value.shape[-1] != 2:
         raise ValueError("Complex tensors must use a final [real, imag] dimension.")
     return torch.view_as_complex(value.contiguous())
 
 
 def _as_real(value: Tensor) -> Tensor:
+    """将复数张量转换为末维为 ``[real, imag]`` 的实数视图。"""
     return torch.view_as_real(value)
 
 
@@ -25,8 +32,20 @@ def lmmse_equalize(
     noise_var: Tensor,
     valid_re_mask: Tensor | None = None,
 ) -> Tensor:
-    """Diagnostic LMMSE baseline; never used by the joint neural model."""
+    """用于基线对比的逐 RE 诊断性 LMMSE 均衡器；绝不作为神经接收机输入。
 
+    Args:
+        rx_grid: 接收资源网格，形状 ``[B, S, K, R, 2]``。
+        channel_est: 外部信道估计矩阵，形状 ``[B, S, K, R, L, 2]``。
+        noise_var: 复噪声方差，形状 ``[B]``。
+        valid_re_mask: 可选有效 RE 掩码，形状 ``[B, S, K]``，用于清零非数据位置。
+
+    Returns:
+        LMMSE 均衡后的发送符号估计张量，形状 ``[B, S, K, L, 2]``。
+
+    Raises:
+        ValueError: 当 ``rx_grid`` 与 ``channel_est`` 的时空或接收天线维度不一致时抛出。
+    """
     y = _as_complex(rx_grid.float())
     h = _as_complex(channel_est.float())
     batch, symbols, subcarriers, num_rx, num_layers = h.shape
@@ -37,6 +56,7 @@ def lmmse_equalize(
     n0 = noise_var.clamp_min(1e-8)[:, None, None].expand(
         batch, symbols, subcarriers
     ).reshape(-1)
+    # 求解逐 RE 正规方程 (H^H H + N0 * I) x = H^H y，比显式矩阵求逆更稳健。
     gram = h_flat.mH @ h_flat
     eye = torch.eye(num_layers, dtype=gram.dtype, device=gram.device)
     estimate = torch.linalg.solve(
@@ -50,7 +70,16 @@ def lmmse_equalize(
 
 
 class SeparableConv2d(nn.Module):
+    """带空洞卷积的深度可分离二维卷积（Depthwise + 1x1 Pointwise）。"""
+
     def __init__(self, in_channels: int, out_channels: int, dilation: int = 1):
+        """初始化 3x3 深度卷积与 1x1 逐点卷积。
+
+        Args:
+            in_channels: 输入特征通道数。
+            out_channels: 输出特征通道数。
+            dilation: 3x3 深度卷积空洞率，同时作为同尺度填充量以保持时频尺寸不变。
+        """
         super().__init__()
         self.depthwise = nn.Conv2d(
             in_channels,
@@ -64,10 +93,12 @@ class SeparableConv2d(nn.Module):
         self.pointwise = nn.Conv2d(in_channels, out_channels, 1)
 
     def forward(self, inputs: Tensor) -> Tensor:
+        """执行深度卷积与逐点线性投影。"""
         return self.pointwise(self.depthwise(inputs))
 
 
 def _group_count(channels: int) -> int:
+    """选取不超过 8 且能整除通道数的最大 GroupNorm 分组数。"""
     groups = min(8, channels)
     while channels % groups:
         groups -= 1
@@ -75,7 +106,16 @@ def _group_count(channels: int) -> int:
 
 
 class ConvBlock(nn.Module):
+    """由两层可分离卷积、GroupNorm 与 SiLU 激活组成的基础时频特征块。"""
+
     def __init__(self, in_channels: int, out_channels: int, dilation: int = 1):
+        """构造两段串联的可分离卷积归一化激活块。
+
+        Args:
+            in_channels: 输入通道数。
+            out_channels: 输出通道数。
+            dilation: 卷积空洞率。
+        """
         super().__init__()
         groups = _group_count(out_channels)
         self.layers = nn.Sequential(
@@ -88,15 +128,23 @@ class ConvBlock(nn.Module):
         )
 
     def forward(self, inputs: Tensor) -> Tensor:
+        """对输入时频特征图执行两层可分离卷积变换。"""
         return self.layers(inputs)
 
 
 class PilotEncoder(nn.Module):
-    """Spread sparse DM-RS observations over the full time-frequency grid."""
+    """将稀疏 DM-RS 导频观测扩散并插值到整个二维时频资源网格的编码器。"""
 
     def __init__(self, in_channels: int, hidden_channels: int):
+        """初始化多尺度空洞卷积残差导频编码器。
+
+        Args:
+            in_channels: 原始局部证据特征通道数。
+            hidden_channels: 导频特征隐藏通道数。
+        """
         super().__init__()
         self.input = ConvBlock(in_channels, hidden_channels)
+        # 通过 1、2、4 递增空洞率覆盖符号间与子载波间的多尺度导频间隔。
         self.dilated = nn.ModuleList(
             ConvBlock(hidden_channels, hidden_channels, dilation)
             for dilation in (1, 2, 4)
@@ -106,6 +154,7 @@ class PilotEncoder(nn.Module):
         )
 
     def forward(self, inputs: Tensor) -> Tensor:
+        """提取并向周围数据 RE 传播多尺度导频信道线索。"""
         state = self.input(inputs)
         for block in self.dilated:
             state = state + block(state)
@@ -113,7 +162,16 @@ class PilotEncoder(nn.Module):
 
 
 class ReceiverIteration(nn.Module):
+    """面向层间干扰消除与状态更新的迭代图/消息传递模块。"""
+
     def __init__(self, hidden_channels: int, evidence_channels: int, dilation: int):
+        """初始化单步迭代的层间消息映射、状态更新卷积块与门控单元。
+
+        Args:
+            hidden_channels: 各空间层隐状态通道数。
+            evidence_channels: 固定拼接的局部与导频证据特征通道数。
+            dilation: 状态更新卷积块的空洞率。
+        """
         super().__init__()
         self.message = nn.Sequential(
             nn.Conv2d(hidden_channels, hidden_channels, 1), nn.SiLU()
@@ -128,10 +186,20 @@ class ReceiverIteration(nn.Module):
         )
 
     def forward(self, state: Tensor, evidence: Tensor) -> Tensor:
+        """聚合其余空间层的干扰消息并执行门控残差状态更新。
+
+        Args:
+            state: 当前各层隐状态，形状 ``[B, L, C_h, S, K]``。
+            evidence: 时频证据张量，形状 ``[B, L, C_e, S, K]``。
+
+        Returns:
+            更新后的各层隐状态，形状与 ``state`` 相同。
+        """
         batch, layers, channels, symbols, subcarriers = state.shape
         message = self.message(
             state.reshape(batch * layers, channels, symbols, subcarriers)
         ).reshape(batch, layers, channels, symbols, subcarriers)
+        # 剔除本层自身消息后对其余空间层求均值，实现显式的层间联合检测与干扰交互。
         if layers > 1:
             message = (message.sum(dim=1, keepdim=True) - message) / (layers - 1)
         else:
@@ -147,14 +215,23 @@ class ReceiverIteration(nn.Module):
 
 
 def _nearest_distance(mask: Tensor) -> tuple[Tensor, Tensor]:
-    """Separable normalized distance to the nearest pilot in time/frequency."""
+    """计算每个 RE 到时域和频域最近导频位置的可分离归一化距离。
 
+    Args:
+        mask: 各层 DM-RS 掩码张量，形状 ``[B, S, K, L]``。
+
+    Returns:
+        二元组 ``(time_distance, frequency_distance)``，形状均为 ``[B, S, K, L]``，
+        数值经轴长归一化到 ``[0, 1]``。
+    """
     batch, symbols, subcarriers, layers = mask.shape
 
     def distance_1d(has_pilot: Tensor) -> Tensor:
+        """沿第 1 维计算每个位置到最近 True 元素的归一化一维距离。"""
         length = has_pilot.shape[1]
         index = torch.arange(length, device=mask.device).view(1, length, 1)
         index = index.expand(has_pilot.shape[0], -1, has_pilot.shape[2])
+        # 分别用前向 cummax 与反向 cummin 定位左右两侧最近的导频坐标。
         left = torch.cummax(
             torch.where(has_pilot, index, torch.full_like(index, -length)), dim=1
         ).values
@@ -181,7 +258,12 @@ def _nearest_distance(mask: Tensor) -> tuple[Tensor, Tensor]:
 
 
 class NeuralPDSCHReceiver(nn.Module):
-    """Joint receiver using raw RX samples and known DM-RS only."""
+    """仅依赖原始接收网格与已知 DM-RS 的 2x2 MIMO PDSCH 联合神经接收机。
+
+    禁止接收 ``channel_est``、``ideal_channel`` 或传统均衡输出作为输入；网络内部
+    通过导频匹配滤波、时频导频距离编码、多尺度导频扩散及迭代层间消息传递，
+    联合输出均衡符号、各调制阶数对应的编码比特 logits（正值表示 bit 1）和精细化信道。
+    """
 
     def __init__(
         self,
@@ -195,6 +277,22 @@ class NeuralPDSCHReceiver(nn.Module):
         max_num_rbs: int = 275,
         supported_qm: list[int] | tuple[int, ...] = (2, 4, 6, 8, 10),
     ) -> None:
+        """初始化联合导频感知接收机各子模块与多调制阶数解映射头。
+
+        Args:
+            num_rx_antennas: 接收天线数，当前限定为 2。
+            num_layers: MIMO 空间层数，当前限定为 2。
+            max_bits_per_symbol: 输出 ``bit_logits`` 的最大比特维度，须覆盖 ``supported_qm``。
+            hidden_channels: 迭代隐状态通道数。
+            condition_channels: 调制阶数、码率与 RB 数条件嵌入维度。
+            pilot_channels: 导频编码器输出通道数。
+            num_iterations: 层间迭代交互更新步数。
+            max_num_rbs: 最大 RB 数，用于条件特征归一化（5G NR 常见上限 275）。
+            supported_qm: 支持的调制阶数集合（默认支持 QPSK 至 1024-QAM）。
+
+        Raises:
+            ValueError: 当天线/层数非 2x2 或 ``supported_qm`` 超出 ``max_bits_per_symbol`` 时抛出。
+        """
         super().__init__()
         if num_rx_antennas != 2 or num_layers != 2:
             raise ValueError("This implementation is intentionally scoped to 2x2 MIMO.")
@@ -212,6 +310,8 @@ class NeuralPDSCHReceiver(nn.Module):
             nn.Linear(condition_channels, condition_channels),
             nn.SiLU(),
         )
+        # 逐通道拼接：归一化 RX(2*R) + DM-RS(2) + DM-RS 掩码(1) + 导频匹配观测(2*R)
+        # + 时/频导频距离(2) + 数据掩码(1) + 对数噪声方差(1) + 全局条件嵌入。
         raw_evidence_channels = (
             2 * num_rx_antennas
             + 2
@@ -254,6 +354,7 @@ class NeuralPDSCHReceiver(nn.Module):
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "NeuralPDSCHReceiver":
+        """根据配置字典中的 ``model`` 字段构建 ``NeuralPDSCHReceiver`` 实例。"""
         return cls(**config)
 
     def forward(
@@ -267,6 +368,30 @@ class NeuralPDSCHReceiver(nn.Module):
         code_rate: Tensor,
         num_rbs: Tensor,
     ) -> dict[str, Tensor]:
+        """执行联合信道特征提取、MIMO 均衡与软比特 LLR 预测。
+
+        Args:
+            rx_grid: 接收资源网格，形状 ``[B, S, K, 2, 2]``。
+            dmrs_grid: 已知各层发送 DM-RS 网格，形状 ``[B, S, K, 2, 2]``。
+            dmrs_mask: DM-RS 位置掩码，形状 ``[B, S, K, 2]``。
+            noise_var: 与 ``rx_grid`` 同尺度的复噪声方差，形状 ``[B]``。
+            data_mask: PDSCH 数据 RE 掩码，形状 ``[B, S, K, 2]``，不得与 ``dmrs_mask`` 重叠。
+            qm: 每样本调制阶数，形状 ``[B]``。
+            code_rate: 目标编码码率，形状 ``[B]``。
+            num_rbs: 分配的 RB 数量，形状 ``[B]``。
+
+        Returns:
+            包含以下输出张量的字典：
+                - ``equalized_symbols``: 均衡星座符号估计，形状 ``[B, S, K, 2, 2]``。
+                - ``bit_logits``: 编码比特 logits（正值表示 bit 1），形状
+                  ``[B, S, K, 2, max_bits_per_symbol]``，非数据位已置零。
+                - ``log_symbol_var``: 符号对数方差预测，形状 ``[B, S, K, 2]``。
+                - ``refined_channel``: 恢复原始幅度的信道估计，形状 ``[B, S, K, 2, 2, 2]``。
+
+        Raises:
+            ValueError: 当输入维度不匹配、数据与导频掩码重叠、样本缺少 DM-RS 或包含
+                未配置的调制阶数时抛出。
+        """
         if rx_grid.ndim != 5 or rx_grid.shape[-2:] != (self.num_rx_antennas, 2):
             raise ValueError("rx_grid must have shape [B,S,K,2,2].")
         if data_mask.shape[-1] != self.num_layers:
@@ -283,6 +408,7 @@ class NeuralPDSCHReceiver(nn.Module):
         if unsupported:
             raise ValueError(f"Unsupported modulation orders: {sorted(unsupported)}")
 
+        # 仅在有效占用 RE（数据或导频）上计算接收信号 RMS，避免批内零填充拉低幅度基准。
         occupied = data_mask.any(dim=-1) | dmrs_mask.any(dim=-1)
         power = rx_grid.square().sum(dim=-1).mean(dim=-1)
         denominator = occupied.sum(dim=(1, 2)).clamp_min(1).to(rx_grid.dtype)
@@ -297,6 +423,7 @@ class NeuralPDSCHReceiver(nn.Module):
         dmrs_features = dmrs_grid.permute(0, 3, 4, 1, 2)
         dmrs_mask_features = dmrs_mask.permute(0, 3, 1, 2)[:, :, None].to(rx_grid.dtype)
 
+        # 用共轭导频对归一化接收信号做匹配滤波（y * d^*），直接提供带相位的导频信道观测。
         rx_complex = _as_complex(normalized_rx.float())
         dmrs_complex = _as_complex(dmrs_grid.float())
         matched = rx_complex[:, :, :, :, None] * dmrs_complex.conj()[:, :, :, None, :]
@@ -362,6 +489,7 @@ class NeuralPDSCHReceiver(nn.Module):
         equalized = equalized * data_mask[..., None].to(equalized.dtype)
         log_symbol_var = symbol_output[:, :, 2].permute(0, 2, 3, 1).clamp(-10.0, 6.0)
 
+        # 按样本实际调制阶数 qm 路由各独立比特头，保持异构调制批处理可并行前向与反向传播。
         bit_logits = torch.zeros(
             batch,
             symbols,
@@ -388,6 +516,7 @@ class NeuralPDSCHReceiver(nn.Module):
             symbols,
             subcarriers,
         ).permute(0, 4, 5, 2, 1, 3)
+        # 乘回输入归一化时提取的 RMS 因子，使信道估计恢复至与 rx_grid 一致的物理量纲。
         channel = channel * rms[:, None, None, None, None, None]
         return {
             "equalized_symbols": equalized,

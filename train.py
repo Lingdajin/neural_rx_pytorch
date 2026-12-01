@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Train the PyTorch 2x2 MIMO PDSCH neural receiver."""
+"""2x2 MIMO 5G NR PDSCH 神经接收机训练入口脚本。
+
+加载 HDF5 训练数据集与配置文件，执行分层数据集划分、分桶批采样、AdamW 混合精度训练、
+断点续训与早停控制，并在输出目录保存最佳/最新检查点（``best.pt``、``last.pt``）、
+划分报告（``splits.npz`` / ``split_report.json``）、训练曲线（``loss.png``）及历史记录
+（``history.csv``）。
+"""
 
 from __future__ import annotations
 
@@ -11,6 +17,7 @@ from pathlib import Path
 
 import matplotlib
 
+# 使用无界面 Agg 后端绘制训练曲线，避免无图形显示环境时阻塞或报错。
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
@@ -35,6 +42,11 @@ ROOT = Path(__file__).resolve().parent
 
 
 def parse_args() -> argparse.Namespace:
+    """解析命令行参数。
+
+    Returns:
+        包含数据路径、配置文件、输出目录、续训检查点、计算设备及可选超参覆盖值的命名空间。
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", nargs="+", required=True, help="HDF5 files, glob, or directory")
     parser.add_argument("--config", default=str(ROOT / "config" / "default_2x2.json"))
@@ -48,6 +60,11 @@ def parse_args() -> argparse.Namespace:
 
 
 def seed_everything(seed: int) -> None:
+    """为 Python、NumPy 及 PyTorch CPU/CUDA 设置一致的随机种子。
+
+    Args:
+        seed: 固定随机种子值。
+    """
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -56,6 +73,14 @@ def seed_everything(seed: int) -> None:
 
 
 def plot_history(history: list[dict[str, float]], path: Path) -> None:
+    """绘制训练/验证损失曲线及验证 BER/EVM 演化图并保存为 PNG。
+
+    Args:
+        history: 按 epoch 顺序排列的指标字典列表，至少包含 ``epoch``、``train_loss``、
+            ``validation_loss``、``validation_ber``、``validation_ber_upper_95`` 与
+            ``validation_neural_evm``。
+        path: 输出图像文件路径。
+    """
     epochs = [int(row["epoch"]) for row in history]
     figure, axes = plt.subplots(1, 2, figsize=(11, 4.5))
     axes[0].plot(epochs, [row["train_loss"] for row in history], label="train")
@@ -63,6 +88,7 @@ def plot_history(history: list[dict[str, float]], path: Path) -> None:
     axes[0].set(xlabel="Epoch", ylabel="Loss", title="Training loss")
     axes[0].grid(alpha=0.3)
     axes[0].legend()
+    # 当某一轮验证集零误码时，用 95% 置信上界代替 0 值，避免对数坐标轴无法绘制零点。
     plotted_ber = [
         row["validation_ber"]
         if row["validation_ber"] > 0.0
@@ -84,6 +110,14 @@ def plot_history(history: list[dict[str, float]], path: Path) -> None:
 
 
 def main() -> None:
+    """执行完整训练流程：校验数据、划分数据集、恢复状态并循环迭代至结束或早停。
+
+    Raises:
+        RuntimeError: 请求使用 CUDA 但当前 PyTorch 环境不可用时抛出。
+        ValueError: 训练数据集缺少 ``ideal_channel``、划分出现空集合或续训检查点
+            架构/参数不匹配时抛出。
+        FileNotFoundError: 指定 ``--resume`` 但输出目录缺少原始 ``splits.npz`` 时抛出。
+    """
     args = parse_args()
     config = load_config(args.config)
     training = config["training"]
@@ -110,6 +144,7 @@ def main() -> None:
     split = config["split"]
     split_path = output_dir / "splits.npz"
     if args.resume:
+        # 续训必须严格沿用原始划分与指纹，防止验证集/测试集样本混入后续训练轮次。
         if not split_path.is_file():
             raise FileNotFoundError(
                 f"Resume requires the original split file: {split_path}"

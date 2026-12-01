@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Evaluate a checkpoint on the saved validation or test split."""
+"""在已保存的验证集或测试集划分上评估神经接收机检查点。
+
+按全局及 ``(mcs_index, qm, num_rbs, snr_db)`` 场景分组统计损失、编码比特 BER
+（含 95% 零误码置信上界）和神经/传统均衡 EVM，并输出 ``metrics_by_scenario.csv``
+与 ``summary.json`` 到目标输出目录。
+"""
 
 from __future__ import annotations
 
@@ -27,6 +32,11 @@ ROOT = Path(__file__).resolve().parent
 
 
 def parse_args() -> argparse.Namespace:
+    """解析验证与测试评估命令行参数。
+
+    Returns:
+        包含数据路径、检查点、划分文件、配置、目标划分名、输出目录及加载器参数的命名空间。
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", nargs="+", required=True)
     parser.add_argument("--checkpoint", required=True)
@@ -41,6 +51,12 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    """加载模型与指定划分样本并生成全局及分场景评估报告。
+
+    Raises:
+        RuntimeError: 请求使用 CUDA 但当前环境不可用时抛出。
+        ValueError: 检查点架构/参数不匹配或 ``splits.npz`` 与当前数据集不一致时抛出。
+    """
     args = parse_args()
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA unavailable; use --device cpu.")
@@ -72,10 +88,12 @@ def main() -> None:
             batch = move_to_device(batch, device)
             outputs = model(*(batch[name] for name in MODEL_INPUTS))
             losses = criterion(outputs, batch)
+            # 按批完成前向后逐样本拆包统计，从而按 (mcs_index, qm, num_rbs, snr_db) 精确分组。
             for sample in range(batch["rx_grid"].shape[0]):
                 selection = slice(sample, sample + 1)
                 sample_batch = {name: value[selection] for name, value in batch.items()}
                 sample_output = {name: value[selection] for name, value in outputs.items()}
+                # 优先使用数据集中记录的传统接收机均衡输出，缺失时按 channel_est 现算 LMMSE 基线。
                 baseline = sample_batch.get("traditional_eq")
                 if baseline is None and "channel_est" in sample_batch:
                     baseline = lmmse_equalize(
