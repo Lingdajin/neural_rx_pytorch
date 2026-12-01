@@ -1,4 +1,9 @@
-"""Streaming HDF5 dataset written by MATLAB or Python."""
+"""面向 MATLAB 与 Python 导出的流式 HDF5 数据集及变长资源网格批处理工具。
+
+提供 ``resolve_h5_paths``、``MatlabH5Dataset``、``padded_collate`` 与
+``ResourceGridBatchSampler``。支持多文件分片读取、按 ``axis_order`` 属性自动
+转换逻辑样本首维、按 ``num_rbs`` 裁剪有效子载波以及同 RB 分桶采样。
+"""
 
 from __future__ import annotations
 
@@ -15,6 +20,7 @@ from torch import Tensor
 from torch.utils.data import Dataset, Sampler
 
 
+# 逻辑张量秩定义（样本维在第一维），用于加载期校验 HDF5 数组维度是否符合 DATA_FORMAT.md 约定。
 ARRAY_FIELDS = {
     "rx_grid": 5,
     "dmrs_grid": 5,
@@ -32,6 +38,16 @@ OPTIONAL_METADATA_FIELDS = ("snr_db",)
 
 @dataclass(frozen=True)
 class ShardInfo:
+    """单个 HDF5 数据分片的只读元信息。
+
+    Attributes:
+        path: 分片文件的绝对路径。
+        count: 该分片包含的样本数量。
+        axis_order: 文件存储轴序标识（``"matlab"`` 或 ``"python"``）。
+        num_symbols: 该分片的 OFDM 符号数 ``S``。
+        max_subcarriers: 该分片存储的最大子载波数 ``K``。
+    """
+
     path: Path
     count: int
     axis_order: str
@@ -40,6 +56,17 @@ class ShardInfo:
 
 
 def resolve_h5_paths(paths: str | Path | Iterable[str | Path]) -> list[Path]:
+    """将文件路径、目录或通配符模式展开为去重排序后的 HDF5 分片路径列表。
+
+    Args:
+        paths: 单个路径/通配符字符串，或由路径/通配符/目录组成的可迭代对象。
+
+    Returns:
+        按字典序去重排序后的已解析分片绝对路径列表。
+
+    Raises:
+        FileNotFoundError: 当未匹配到任何文件，或显式指定的某个文件不存在时抛出。
+    """
     if isinstance(paths, (str, Path)):
         paths = [paths]
     resolved: list[Path] = []
@@ -62,6 +89,7 @@ def resolve_h5_paths(paths: str | Path | Iterable[str | Path]) -> list[Path]:
 
 
 def _text_attr(value: object) -> str:
+    """将 HDF5 字符串/字节/单元素数组属性统一解码为 Python 字符串。"""
     if isinstance(value, bytes):
         return value.decode("utf-8")
     if isinstance(value, np.ndarray) and value.size == 1:
@@ -70,15 +98,16 @@ def _text_attr(value: object) -> str:
 
 
 def _logical_shape(dataset: h5py.Dataset, axis_order: str) -> tuple[int, ...]:
+    """根据 ``axis_order`` 返回样本维在前的逻辑形状。"""
     return tuple(reversed(dataset.shape)) if axis_order == "matlab" else dataset.shape
 
 
 class MatlabH5Dataset(Dataset[dict[str, Tensor]]):
-    """Map-style dataset with lazy per-worker HDF5 handles.
+    """支持多工作进程惰性打开 HDF5 句柄的映射式（Map-style）数据集。
 
-    Files with ``axis_order=matlab`` store the sample dimension physically last;
-    files with ``axis_order=python`` store it first. Returned arrays always use
-    the logical sample-first convention documented in ``DATA_FORMAT.md``.
+    带有 ``axis_order="matlab"`` 属性的文件在物理存储上将样本维放在最后一维；
+    带有 ``axis_order="python"`` 属性的文件则将样本维放在第一维。本数据集在读取时
+    自动对齐为 ``DATA_FORMAT.md`` 约定的样本首维逻辑形状。
     """
 
     def __init__(
@@ -87,6 +116,19 @@ class MatlabH5Dataset(Dataset[dict[str, Tensor]]):
         max_bits_per_symbol: int = 10,
         require_targets: bool = True,
     ) -> None:
+        """扫描分片文件结构、校验物理层与形状约束并缓存标量元数据。
+
+        Args:
+            paths: HDF5 文件、目录、通配符或路径列表。
+            max_bits_per_symbol: 模型支持的最大每符号比特数（默认 10，即 1024-QAM）。
+            require_targets: 为 True 时要求分片必须包含 ``tx_symbols`` 与 ``coded_bits``；
+                纯前向推理场景（如 ``infer.py``）可设为 False。
+
+        Raises:
+            ValueError: 当 ``axis_order`` 非法、张量形状不满足 2x2 MIMO 约定、可选字段
+                跨分片不一致或元数据数值越界时抛出。
+            KeyError: 当分片缺少必需数据集字段时抛出。
+        """
         self.paths = resolve_h5_paths(paths)
         self.max_bits_per_symbol = max_bits_per_symbol
         self.require_targets = require_targets
@@ -107,6 +149,7 @@ class MatlabH5Dataset(Dataset[dict[str, Tensor]]):
 
         for path in self.paths:
             with h5py.File(path, "r") as handle:
+                # 历史 MATLAB 导出脚本若未显式写 axis_order，默认按 MATLAB 列优先（样本维在末）处理。
                 axis_order = _text_attr(handle.attrs.get("axis_order", "matlab")).lower()
                 if axis_order not in {"matlab", "python"}:
                     raise ValueError(f"{path}: axis_order must be 'matlab' or 'python'.")
@@ -191,6 +234,7 @@ class MatlabH5Dataset(Dataset[dict[str, Tensor]]):
                         )
                 for name in METADATA_FIELDS:
                     values = np.asarray(handle[name][()]).reshape(-1)
+                    # 允许单标量配置广播到该分片的全部样本（常见于固定参数导出文件）。
                     if len(values) == 1:
                         values = np.repeat(values, count)
                     if len(values) != count:
@@ -212,6 +256,7 @@ class MatlabH5Dataset(Dataset[dict[str, Tensor]]):
                     ShardInfo(path, count, axis_order, num_symbols, max_subcarriers)
                 )
 
+        # 可选数组必须在所有分片中同时出现或同时缺失，否则批整理时部分样本会缺少字段。
         for name, flags in optional_array_flags.items():
             if any(flags) and not all(flags):
                 raise ValueError(
@@ -256,19 +301,23 @@ class MatlabH5Dataset(Dataset[dict[str, Tensor]]):
             raise ValueError("num_rbs exceeds the stored subcarrier dimension.")
 
     def __len__(self) -> int:
+        """返回所有 HDF5 分片累计的总样本数。"""
         return int(self.offsets[-1])
 
     def __getstate__(self):
+        """在多进程 DataLoader fork/spawn 序列化前清空 HDF5 句柄，确保每个工作进程独立打开文件。"""
         state = self.__dict__.copy()
         state["_handles"] = {}
         return state
 
     def close(self) -> None:
+        """关闭当前进程内缓存的所有 HDF5 文件句柄。"""
         for handle in self._handles.values():
             handle.close()
         self._handles.clear()
 
     def _handle(self, path: Path) -> h5py.File:
+        """按分片路径惰性获取或打开只读 SWMR HDF5 文件句柄。"""
         if path not in self._handles:
             self._handles[path] = h5py.File(path, "r", swmr=True)
         return self._handles[path]
@@ -277,12 +326,25 @@ class MatlabH5Dataset(Dataset[dict[str, Tensor]]):
     def _read_array(
         dataset: h5py.Dataset, sample_index: int, axis_order: str
     ) -> np.ndarray:
+        """按存储轴序切片读取单个样本，并将其轴顺序转置为逻辑维序。"""
         if axis_order == "python":
             return np.asarray(dataset[sample_index])
+        # MATLAB 导出的数据在存储上将样本维放在最后；切片后整体反转轴序即可恢复逻辑维序。
         stored = np.asarray(dataset[..., sample_index])
         return stored.transpose(tuple(reversed(range(stored.ndim))))
 
     def __getitem__(self, index: int) -> dict[str, Tensor]:
+        """按全局索引读取单个样本，裁剪至有效子载波并补齐比特维度。
+
+        Args:
+            index: 全局样本索引（支持负索引）。
+
+        Returns:
+            包含网格输入张量、可选目标/基线张量、标量元数据及 ``sample_index`` 的字典。
+
+        Raises:
+            IndexError: 当索引超出 ``[0, len(self))`` 范围时抛出。
+        """
         if index < 0:
             index += len(self)
         if index < 0 or index >= len(self):
@@ -305,6 +367,7 @@ class MatlabH5Dataset(Dataset[dict[str, Tensor]]):
             names.append("traditional_eq")
         for name in names:
             value = self._read_array(handle[name], local_index, shard.axis_order)
+            # 先裁剪到该样本真实分配的 12 * num_rbs 个子载波，避免分片内无效零填充混入距离/功率计算。
             value = np.ascontiguousarray(value[:, :num_subcarriers])
             if name in {"data_mask", "dmrs_mask"}:
                 result[name] = torch.from_numpy(value.astype(np.bool_))
@@ -313,6 +376,7 @@ class MatlabH5Dataset(Dataset[dict[str, Tensor]]):
 
         bit_width = result.get("coded_bits", torch.empty(0)).shape[-1]
         if self.require_targets and bit_width < self.max_bits_per_symbol:
+            # 将不同 Qm 的编码比特张量统一右侧补零到 max_bits_per_symbol，以便任意批次拼接。
             padding = self.max_bits_per_symbol - bit_width
             result["coded_bits"] = torch.nn.functional.pad(
                 result["coded_bits"], (0, padding)
@@ -328,8 +392,17 @@ class MatlabH5Dataset(Dataset[dict[str, Tensor]]):
 
 
 def padded_collate(samples: Sequence[dict[str, Tensor]]) -> dict[str, Tensor]:
-    """Pad the OFDM-symbol/subcarrier axes and stack a variable-RB batch."""
+    """按批内最大 OFDM 符号数与子载波数零填充并堆叠成批张量字典。
 
+    Args:
+        samples: 由 ``MatlabH5Dataset.__getitem__`` 返回的样本字典序列。
+
+    Returns:
+        已沿第 0 维堆叠的批张量字典；各网格数组在符号轴与子载波轴上对齐到批内最大值。
+
+    Raises:
+        ValueError: 当传入空样本列表时抛出。
+    """
     if not samples:
         raise ValueError("Cannot collate an empty batch.")
     max_symbols = max(int(sample["rx_grid"].shape[0]) for sample in samples)
@@ -353,7 +426,7 @@ def padded_collate(samples: Sequence[dict[str, Tensor]]) -> dict[str, Tensor]:
 
 
 class ResourceGridBatchSampler(Sampler[list[int]]):
-    """Batch equal-RB samples together to avoid excessive zero-padding."""
+    """按 ``num_rbs`` 分桶组批的采样器，避免不同带宽样本混批导致过多零填充。"""
 
     def __init__(
         self,
@@ -364,6 +437,19 @@ class ResourceGridBatchSampler(Sampler[list[int]]):
         seed: int = 0,
         drop_last: bool = False,
     ) -> None:
+        """按给定索引子集构造 RB 分桶采样器。
+
+        Args:
+            dataset: 源数据集实例，从中读取 ``num_rbs`` 元数据用于分桶。
+            indices: 允许采样的样本索引列表（如训练集或验证集索引）。
+            batch_size: 每个小批次的样本上限。
+            shuffle: 是否在每轮内打乱桶内样本顺序及最终批顺序。
+            seed: 基础随机种子，结合 ``epoch`` 保证训练可复现。
+            drop_last: 为 True 时丢弃每个 RB 桶末尾不足 ``batch_size`` 的余批。
+
+        Raises:
+            ValueError: 当 ``batch_size <= 0`` 时抛出。
+        """
         if batch_size <= 0:
             raise ValueError("batch_size must be positive.")
         self.batch_size = int(batch_size)
@@ -378,9 +464,15 @@ class ResourceGridBatchSampler(Sampler[list[int]]):
             self.buckets[int(num_rbs)] = selected
 
     def set_epoch(self, epoch: int) -> None:
+        """更新当前轮次编号，使各 epoch 产生确定但不同的乱序批序列。"""
         self.epoch = int(epoch)
 
     def __iter__(self):
+        """生成每批仅包含相同 ``num_rbs`` 样本的索引列表迭代器。
+
+        Yields:
+            长度为 ``batch_size``（或尾批不足时更短）的样本索引列表。
+        """
         rng = np.random.default_rng(self.seed + self.epoch)
         batches: list[list[int]] = []
         for num_rbs in sorted(self.buckets):
@@ -397,6 +489,7 @@ class ResourceGridBatchSampler(Sampler[list[int]]):
         yield from batches
 
     def __len__(self) -> int:
+        """返回单个 epoch 产出的总批次数。"""
         if self.drop_last:
             return sum(len(values) // self.batch_size for values in self.buckets.values())
         return sum(

@@ -1,8 +1,9 @@
-"""模型检查点读写与架构兼容性校验。
+"""模型检查点原子写入与多架构兼容性校验工具。
 
-本模块支持保存和加载受支持的神经接收机架构（包括默认路线 B 双轴纯 BiLSTM 架构
-``rb_axial_bilstm_v1`` 与历史卷积接收机 ``joint_dmrs_cgnn_v1``），并在加载时严格
-校验检查点与目标模型的架构一致性。
+提供 ``save_checkpoint`` 与 ``load_model_checkpoint``，支持保存和加载受支持的
+神经接收机架构（包括默认路线 B 双轴纯 BiLSTM 架构 ``rb_axial_bilstm_v1`` 与
+历史卷积接收机 ``joint_dmrs_cgnn_v1``），在写入时确保文件完整，并在加载时严格
+校验检查点架构及参数结构是否与目标模型一致。
 """
 
 from __future__ import annotations
@@ -25,14 +26,16 @@ EXPECTED_ARCHITECTURE = DEFAULT_ARCHITECTURE
 
 
 def save_checkpoint(state: dict[str, Any], path: str | Path) -> None:
-    """以原子替换方式保存训练检查点，避免中断写入损坏旧文件。
+    """以原子替换方式将训练或模型状态字典保存到磁盘，避免中断写入损坏旧文件。
 
     Args:
-        state: 待保存的检查点字典。
-        path: 目标检查点路径。
+        state: 待序列化的检查点字典，通常包含 ``architecture``、``model_state``、
+            优化器状态及训练历史等字段。
+        path: 目标检查点路径，父目录不存在时会自动创建。
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    # 先写入同目录临时文件再原子替换，避免中断保存时损坏已有 best.pt / last.pt。
     temporary = path.with_suffix(path.suffix + ".tmp")
     torch.save(state, temporary)
     os.replace(temporary, path)
@@ -41,19 +44,21 @@ def save_checkpoint(state: dict[str, Any], path: str | Path) -> None:
 def load_model_checkpoint(
     path: str | Path, model: nn.Module, device: torch.device
 ) -> dict[str, Any]:
-    """加载检查点权重到接收机模型并校验架构一致性。
+    """加载检查点权重到接收机模型，并校验架构标识及参数形状是否与目标模型一致。
 
     Args:
         path: 检查点文件路径。
-        model: 已按配置初始化的接收机模型实例。
-        device: 映射权重的目标设备。
+        model: 已按对应配置实例化完成的接收机模型。
+        device: 张量反序列化目标设备，用于通过 ``map_location`` 映射到指定设备。
 
     Returns:
-        反序列化后的完整检查点字典。
+        反序列化后的完整检查点字典，便于调用方继续读取 ``epoch``、``config`` 等元数据。
 
     Raises:
-        ValueError: 检查点架构不受支持、与目标模型不一致，或权重维度不匹配时抛出。
+        ValueError: 当检查点架构不受支持、与目标模型架构不一致，或权重键与形状
+            无法匹配 ``model`` 时抛出。
     """
+    # 检查点包含 Python 元数据列表与配置字典，因此使用 weights_only=False 读取完整字典。
     checkpoint = torch.load(path, map_location=device, weights_only=False)
     architecture = checkpoint.get("architecture")
     expected_architecture = get_model_architecture(model)
