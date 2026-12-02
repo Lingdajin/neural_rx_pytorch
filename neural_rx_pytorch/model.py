@@ -261,8 +261,9 @@ class NeuralPDSCHReceiver(nn.Module):
     """仅依赖原始接收网格与已知 DM-RS 的 2x2 MIMO PDSCH 联合神经接收机。
 
     禁止接收 ``channel_est``、``ideal_channel`` 或传统均衡输出作为输入；网络内部
-    通过导频匹配滤波、时频导频距离编码、多尺度导频扩散及迭代层间消息传递，
-    联合输出均衡符号、各调制阶数对应的编码比特 logits（正值表示 bit 1）和精细化信道。
+    通过导频匹配滤波、时频导频距离编码、多尺度导频扩散、按调制阶数路由的独立状态
+    初始化及迭代层间消息传递，并由按调制阶数路由的符号头与比特头以及共享信道头
+    联合输出均衡符号、编码比特 logits（正值表示 bit 1）和精细化信道。
     """
 
     def __init__(
@@ -277,7 +278,7 @@ class NeuralPDSCHReceiver(nn.Module):
         max_num_rbs: int = 275,
         supported_qm: list[int] | tuple[int, ...] = (2, 4, 6, 8, 10),
     ) -> None:
-        """初始化联合导频感知接收机各子模块与多调制阶数解映射头。
+        """初始化联合导频感知接收机各子模块及按调制阶数路由的初始化/输出分支。
 
         Args:
             num_rx_antennas: 接收天线数，当前限定为 2。
@@ -324,7 +325,13 @@ class NeuralPDSCHReceiver(nn.Module):
         )
         self.pilot_encoder = PilotEncoder(raw_evidence_channels, pilot_channels)
         evidence_channels = raw_evidence_channels + pilot_channels
-        self.state_init = ConvBlock(evidence_channels, hidden_channels)
+        # 为每种支持的调制阶数分配结构相同但参数独立的状态初始化模块，前向按 qm 稀疏路由。
+        self.state_inits = nn.ModuleDict(
+            {
+                str(order): ConvBlock(evidence_channels, hidden_channels)
+                for order in self.supported_qm
+            }
+        )
         dilations = (1, 2, 4)
         self.iterations = nn.ModuleList(
             ReceiverIteration(
@@ -334,9 +341,15 @@ class NeuralPDSCHReceiver(nn.Module):
             )
             for index in range(num_iterations)
         )
-        self.symbol_head = nn.Sequential(
-            ConvBlock(hidden_channels, hidden_channels),
-            nn.Conv2d(hidden_channels, 3, 1),
+        # 符号头与比特头均按调制阶数独立建枝并稀疏路由，通道头跨调制共享。
+        self.symbol_heads = nn.ModuleDict(
+            {
+                str(order): nn.Sequential(
+                    ConvBlock(hidden_channels, hidden_channels),
+                    nn.Conv2d(hidden_channels, 3, 1),
+                )
+                for order in self.supported_qm
+            }
         )
         self.bit_heads = nn.ModuleDict(
             {
@@ -356,6 +369,133 @@ class NeuralPDSCHReceiver(nn.Module):
     def from_config(cls, config: dict[str, Any]) -> "NeuralPDSCHReceiver":
         """根据配置字典中的 ``model`` 字段构建 ``NeuralPDSCHReceiver`` 实例。"""
         return cls(**config)
+
+    def _build_qm_routing(
+        self, qm: Tensor, device: torch.device
+    ) -> tuple[list[tuple[int, Tensor]], Tensor | None]:
+        """按批次内实际出现的调制阶数构造稀疏路由索引组与批顺序还原索引。
+
+        Args:
+            qm: 每样本调制阶数张量，形状 ``[B]``。
+            device: 目标计算设备。
+
+        Returns:
+            二元组 ``(active_groups, inv_indices)``。``active_groups`` 仅包含当前
+            批次中存在的 ``(order, sample_indices)``，用于跳过未命中的分支；当批次
+            包含多种调制阶数时，``inv_indices`` 用于将拼接后的子批输出还原至原批顺序，
+            单调制批次返回 ``None`` 以走零拷贝快路径。
+
+        Raises:
+            ValueError: 当 ``qm`` 维度非法或包含未配置的调制阶数时抛出。
+        """
+        if qm.ndim != 1:
+            raise ValueError("qm must be a 1D tensor of shape [B].")
+        qm_values = [int(value) for value in qm.detach().cpu().tolist()]
+        unsupported = set(qm_values).difference(self.supported_qm)
+        if unsupported:
+            raise ValueError(f"Unsupported modulation orders: {sorted(unsupported)}")
+
+        order_positions: dict[int, list[int]] = {}
+        for batch_index, order in enumerate(qm_values):
+            order_positions.setdefault(order, []).append(batch_index)
+
+        active_groups = [
+            (
+                order,
+                torch.tensor(order_positions[order], dtype=torch.long, device=device),
+            )
+            for order in self.supported_qm
+            if order in order_positions
+        ]
+        if len(active_groups) <= 1:
+            return active_groups, None
+        all_indices = torch.cat([indices for _, indices in active_groups], dim=0)
+        inv_indices = torch.argsort(all_indices)
+        return active_groups, inv_indices
+
+    def _route_layer_modules(
+        self,
+        modules: nn.ModuleDict,
+        inputs: Tensor,
+        active_groups: list[tuple[int, Tensor]],
+        inv_indices: Tensor | None,
+    ) -> Tensor:
+        """按调制阶数稀疏路由作用于 ``[B, L, C, S, K]`` 的同输出通道子模块。
+
+        仅激活当前批次实际出现的调制分支：训练时各分支只接收对应调制样本的梯度，
+        推理时完全跳过未路由到的分支计算。
+
+        Args:
+            modules: 以调制阶数字符串为键的模块字典（如 ``state_inits``、``symbol_heads``）。
+            inputs: 待处理张量，形状 ``[B, L, C_in, S, K]``。
+            active_groups: 由 ``_build_qm_routing`` 生成的活跃 ``(order, indices)`` 列表。
+            inv_indices: 多调制批次的批顺序还原索引；单调制批次为 ``None``。
+
+        Returns:
+            按原批次样本顺序排列的输出张量，形状 ``[B, L, C_out, S, K]``。
+        """
+        batch, layers, channels, symbols, subcarriers = inputs.shape
+        if len(active_groups) == 1:
+            order = active_groups[0][0]
+            flat = inputs.reshape(batch * layers, channels, symbols, subcarriers)
+            output = modules[str(order)](flat)
+            return output.reshape(batch, layers, output.shape[1], symbols, subcarriers)
+
+        chunks: list[Tensor] = []
+        for order, indices in active_groups:
+            sub_inputs = inputs.index_select(0, indices)
+            sub_batch = int(indices.numel())
+            sub_flat = sub_inputs.reshape(
+                sub_batch * layers, channels, symbols, subcarriers
+            )
+            sub_output = modules[str(order)](sub_flat)
+            chunks.append(
+                sub_output.reshape(
+                    sub_batch, layers, sub_output.shape[1], symbols, subcarriers
+                )
+            )
+        # 采用非原地拼接 + 逆置换还原原始批顺序，确保异构调制训练下自动求导安全。
+        assert inv_indices is not None
+        return torch.cat(chunks, dim=0).index_select(0, inv_indices)
+
+    def _route_bit_heads(
+        self,
+        state: Tensor,
+        active_groups: list[tuple[int, Tensor]],
+        inv_indices: Tensor | None,
+    ) -> Tensor:
+        """按调制阶数稀疏路由比特头并将不同位宽输出右侧补零至 ``max_bits_per_symbol``。
+
+        Args:
+            state: 迭代后的隐状态张量，形状 ``[B, L, C_h, S, K]``。
+            active_groups: 由 ``_build_qm_routing`` 生成的活跃 ``(order, indices)`` 列表。
+            inv_indices: 多调制批次的批顺序还原索引；单调制批次为 ``None``。
+
+        Returns:
+            按原批次样本顺序排列的比特 logits 张量，形状 ``[B, S, K, L, max_bits_per_symbol]``。
+        """
+        batch, layers, channels, symbols, subcarriers = state.shape
+        if len(active_groups) == 1:
+            order = active_groups[0][0]
+            flat = state.reshape(batch * layers, channels, symbols, subcarriers)
+            logits = self.bit_heads[str(order)](flat).reshape(
+                batch, layers, order, symbols, subcarriers
+            ).permute(0, 3, 4, 1, 2)
+            return F.pad(logits, (0, self.max_bits_per_symbol - order))
+
+        chunks: list[Tensor] = []
+        for order, indices in active_groups:
+            sub_state = state.index_select(0, indices)
+            sub_batch = int(indices.numel())
+            sub_flat = sub_state.reshape(
+                sub_batch * layers, channels, symbols, subcarriers
+            )
+            sub_logits = self.bit_heads[str(order)](sub_flat).reshape(
+                sub_batch, layers, order, symbols, subcarriers
+            ).permute(0, 3, 4, 1, 2)
+            chunks.append(F.pad(sub_logits, (0, self.max_bits_per_symbol - order)))
+        assert inv_indices is not None
+        return torch.cat(chunks, dim=0).index_select(0, inv_indices)
 
     def forward(
         self,
@@ -394,6 +534,8 @@ class NeuralPDSCHReceiver(nn.Module):
         """
         if rx_grid.ndim != 5 or rx_grid.shape[-2:] != (self.num_rx_antennas, 2):
             raise ValueError("rx_grid must have shape [B,S,K,2,2].")
+        if rx_grid.shape[0] <= 0:
+            raise ValueError("rx_grid batch size must be positive.")
         if data_mask.shape[-1] != self.num_layers:
             raise ValueError("data_mask must have one plane per layer.")
         if dmrs_grid.shape[:-1] != dmrs_mask.shape or dmrs_grid.shape[-1] != 2:
@@ -404,9 +546,9 @@ class NeuralPDSCHReceiver(nn.Module):
             raise ValueError("data_mask and dmrs_mask must not overlap.")
         if not bool(dmrs_mask.bool().any(dim=(1, 2)).all()):
             raise ValueError("Every sample and spatial layer must contain DM-RS pilots.")
-        unsupported = set(qm.detach().cpu().tolist()).difference(self.supported_qm)
-        if unsupported:
-            raise ValueError(f"Unsupported modulation orders: {sorted(unsupported)}")
+        if qm.ndim != 1 or qm.shape[0] != rx_grid.shape[0]:
+            raise ValueError("qm must have shape [B].")
+        active_groups, inv_indices = self._build_qm_routing(qm, rx_grid.device)
 
         # 仅在有效占用 RE（数据或导频）上计算接收信号 RMS，避免批内零填充拉低幅度基准。
         occupied = data_mask.any(dim=-1) | dmrs_mask.any(dim=-1)
@@ -475,39 +617,25 @@ class NeuralPDSCHReceiver(nn.Module):
             batch, self.num_layers, -1, symbols, subcarriers
         )
         evidence = torch.cat((raw_evidence, pilot_features), dim=2)
-        state = self.state_init(
-            evidence.reshape(batch * self.num_layers, -1, symbols, subcarriers)
-        ).reshape(batch, self.num_layers, -1, symbols, subcarriers)
+        # 按样本调制阶数稀疏路由状态初始化模块，仅激活当前批次存在的调制分支。
+        state = self._route_layer_modules(
+            self.state_inits, evidence, active_groups, inv_indices
+        )
         for iteration in self.iterations:
             state = iteration(state, evidence)
 
-        flat_state = state.reshape(batch * self.num_layers, -1, symbols, subcarriers)
-        symbol_output = self.symbol_head(flat_state).reshape(
-            batch, self.num_layers, 3, symbols, subcarriers
+        # 符号头与比特头均按样本调制阶数稀疏路由；通道头保持跨调制共享。
+        symbol_output = self._route_layer_modules(
+            self.symbol_heads, state, active_groups, inv_indices
         )
         equalized = symbol_output[:, :, :2].permute(0, 3, 4, 1, 2)
         equalized = equalized * data_mask[..., None].to(equalized.dtype)
         log_symbol_var = symbol_output[:, :, 2].permute(0, 2, 3, 1).clamp(-10.0, 6.0)
 
-        # 按样本实际调制阶数 qm 路由各独立比特头，保持异构调制批处理可并行前向与反向传播。
-        bit_logits = torch.zeros(
-            batch,
-            symbols,
-            subcarriers,
-            self.num_layers,
-            self.max_bits_per_symbol,
-            dtype=state.dtype,
-            device=state.device,
-        )
-        for order in self.supported_qm:
-            logits = self.bit_heads[str(order)](flat_state).reshape(
-                batch, self.num_layers, order, symbols, subcarriers
-            ).permute(0, 3, 4, 1, 2)
-            padded = F.pad(logits, (0, self.max_bits_per_symbol - order))
-            selected = (qm == order)[:, None, None, None, None].to(padded.dtype)
-            bit_logits = bit_logits + padded * selected
+        bit_logits = self._route_bit_heads(state, active_groups, inv_indices)
         bit_logits = bit_logits * data_mask[..., None].to(bit_logits.dtype)
 
+        flat_state = state.reshape(batch * self.num_layers, -1, symbols, subcarriers)
         channel = self.channel_head(flat_state).reshape(
             batch,
             self.num_layers,
