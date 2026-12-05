@@ -1,10 +1,11 @@
 """面向 2x2 MIMO 5G NR PDSCH 的双轴解耦纯 BiLSTM 神经接收机（路线 B）。
 
 本模块实现 ``AxialRBLSTMReceiver``（架构标识 ``rb_axial_bilstm_v1``），全程不使用
-2D 卷积，由稀疏导频双向传播模块（``AxialPilotPropagator``）、证据拼接、状态初始化
-模块（``StateInitializer``）、双轴纯 BiLSTM 堆叠块（时间轴 BiLSTM + 频域 RB 级
-BiLSTM + 逐 RE 跨层线性融合）以及纯 MLP 多任务输出头组成，通过将多 RB 拆分后按序列
-送入双向 LSTM 实现任意 RB 带宽自适应（支持 ``1..275`` RB）。
+2D 卷积，由稀疏导频双向传播模块（``AxialPilotPropagator``）、证据拼接、按调制阶数
+稀疏路由的状态初始化模块字典（``state_inits``）、双轴纯 BiLSTM 堆叠块（时间轴 BiLSTM
++ 频域 RB 级 BiLSTM + 逐 RE 跨层线性融合）以及纯 MLP 多任务输出头（按调制阶数稀疏
+路由的 ``symbol_heads`` 与 ``bit_heads``，加跨调制共享的 ``channel_head``）组成，
+通过将多 RB 拆分后按序列送入双向 LSTM 实现任意 RB 带宽自适应（支持 ``1..275`` RB）。
 
 设计约束与物理约定：
 1. 严禁输入 ``channel_est``、``ideal_channel`` 或 ``traditional_eq``，仅使用接收
@@ -12,7 +13,9 @@ BiLSTM + 逐 RE 跨层线性融合）以及纯 MLP 多任务输出头组成，�
 2. 全程采用逐 RE ``LayerNorm``、固定尺度导频距离、RB 内周期位置编码与
    ``pack_padded_sequence``，确保混合 RB 批次中的补零区域不污染有效 RE 的前向输出
    与反向梯度；
-3. ``bit_logits`` 遵循正值表示 bit 1 的符号约定；``refined_channel`` 输出恢复 RMS
+3. 状态初始化、符号头与比特头均按样本 ``qm`` 稀疏路由：训练时各调制分支仅接收对应
+   调制样本的梯度（未命中分支梯度保持 ``None``），推理时仅激活路由到的模块；
+4. ``bit_logits`` 遵循正值表示 bit 1 的符号约定；``refined_channel`` 输出恢复 RMS
    尺度后的有效信道，用于与 ``ideal_channel`` 及导频重构损失联合监督训练。
 """
 
@@ -590,8 +593,9 @@ class AxialRBLSTMReceiver(nn.Module):
     """基于路线 B 的 2x2 MIMO PDSCH 双轴解耦纯 BiLSTM 神经接收机。
 
     该接收机全程不含任何 2D 卷积层，依次由“稀疏导频双轴 BiLSTM 传播 + 增强证据拼接
-    + 状态初始化 + 堆叠双轴 BiLSTM 跨层迭代块 + 纯 MLP 多任务输出头”构成，并严格
-    兼容仓库既有的 8 项前向输入与 4 项输出字典契约（含 ``ideal_channel`` 信道标签监督）。
+    + 按调制阶数稀疏路由的独立状态初始化 (``state_inits``) + 堆叠双轴 BiLSTM 跨层迭代块
+    + 按调制阶数稀疏路由的符号头/比特头与跨调制共享信道头”构成，并严格兼容仓库既有的
+    8 项前向输入与 4 项输出字典契约（含 ``ideal_channel`` 信道标签监督）。
     """
 
     architecture = AXIAL_RBLSTM_ARCHITECTURE
@@ -682,7 +686,7 @@ class AxialRBLSTMReceiver(nn.Module):
             + 1
             + condition_channels
         )
-        # 稀疏导频传播 -> 增强证据拼接 -> 状态初始化。
+        # 稀疏导频传播 -> 增强证据拼接 -> 按调制阶数独立建枝并稀疏路由的状态初始化模块。
         self.pilot_encoder = AxialPilotPropagator(
             in_channels=raw_evidence_channels,
             pilot_channels=pilot_channels,
@@ -691,7 +695,12 @@ class AxialRBLSTMReceiver(nn.Module):
             time_lstm_hidden=pilot_time_lstm_hidden,
         )
         evidence_channels = raw_evidence_channels + pilot_channels
-        self.state_init = StateInitializer(evidence_channels, hidden_channels)
+        self.state_inits = nn.ModuleDict(
+            {
+                str(order): StateInitializer(evidence_channels, hidden_channels)
+                for order in self.supported_qm
+            }
+        )
 
         self.blocks = nn.ModuleList(
             AxialRBLSTMBlock(
@@ -705,14 +714,20 @@ class AxialRBLSTMReceiver(nn.Module):
             for _ in range(num_blocks)
         )
 
-        self.symbol_head = PointwiseHead(hidden_channels, 3)
-        self.channel_head = PointwiseHead(hidden_channels, 2 * num_rx_antennas)
+        # 符号头与比特头均按调制阶数独立建枝并稀疏路由；信道头跨调制共享。
+        self.symbol_heads = nn.ModuleDict(
+            {
+                str(order): PointwiseHead(hidden_channels, 3)
+                for order in self.supported_qm
+            }
+        )
         self.bit_heads = nn.ModuleDict(
             {
                 str(order): PointwiseHead(hidden_channels, order)
                 for order in self.supported_qm
             }
         )
+        self.channel_head = PointwiseHead(hidden_channels, 2 * num_rx_antennas)
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "AxialRBLSTMReceiver":
@@ -726,6 +741,138 @@ class AxialRBLSTMReceiver(nn.Module):
         """
         filtered = {key: value for key, value in config.items() if key != "architecture"}
         return cls(**filtered)
+
+    def _build_qm_routing(
+        self, qm: Tensor, device: torch.device
+    ) -> tuple[list[tuple[int, Tensor]], Tensor | None]:
+        """按批次内实际出现的调制阶数构造稀疏路由索引组与批顺序还原索引。
+
+        Args:
+            qm: 每样本调制阶数张量，形状 ``[B]``。
+            device: 目标计算设备。
+
+        Returns:
+            二元组 ``(active_groups, inv_indices)``。``active_groups`` 仅包含当前
+            批次中实际出现的 ``(order, sample_indices)``，使未命中分支在训练与推理时
+            均不参与前向/反向计算；当批次包含多种调制阶数时，``inv_indices`` 用于将
+            拼接后的子批结果无原地修改地还原为原批顺序，单调制批次返回 ``None``。
+
+        Raises:
+            ValueError: 当 ``qm`` 维度非法或包含不支持的调制阶数时抛出。
+        """
+        if qm.ndim != 1:
+            raise ValueError("qm must be a 1D tensor of shape [B].")
+        qm_values = [int(value) for value in qm.detach().cpu().tolist()]
+        unsupported = set(qm_values).difference(self.supported_qm)
+        if unsupported:
+            raise ValueError(f"Unsupported modulation orders: {sorted(unsupported)}")
+
+        order_positions: dict[int, list[int]] = {}
+        for batch_index, order in enumerate(qm_values):
+            order_positions.setdefault(order, []).append(batch_index)
+
+        active_groups = [
+            (
+                order,
+                torch.tensor(order_positions[order], dtype=torch.long, device=device),
+            )
+            for order in self.supported_qm
+            if order in order_positions
+        ]
+        if len(active_groups) <= 1:
+            return active_groups, None
+        all_indices = torch.cat([indices for _, indices in active_groups], dim=0)
+        inv_indices = torch.argsort(all_indices)
+        return active_groups, inv_indices
+
+    def _route_state_inits(
+        self,
+        evidence: Tensor,
+        active_mask: Tensor,
+        active_groups: list[tuple[int, Tensor]],
+        inv_indices: Tensor | None,
+    ) -> Tensor:
+        """按样本调制阶数稀疏路由状态初始化模块，仅激活批次内存在的调制分支。
+
+        Args:
+            evidence: 增强证据张量，形状 ``[B, L, S, K, C_e]``。
+            active_mask: 有效 RE 浮点掩码，形状 ``[B, 1, S, K, 1]``。
+            active_groups: 由 ``_build_qm_routing`` 生成的活跃 ``(order, indices)`` 列表。
+            inv_indices: 多调制批次的批顺序还原索引；单调制批次为 ``None``。
+
+        Returns:
+            按原批次顺序排列的初始隐状态 ``State0``，形状 ``[B, L, S, K, d]``。
+        """
+        if len(active_groups) == 1:
+            order = active_groups[0][0]
+            return self.state_inits[str(order)](evidence, active_mask)
+
+        chunks: list[Tensor] = []
+        for order, indices in active_groups:
+            sub_evidence = evidence.index_select(0, indices)
+            sub_mask = active_mask.index_select(0, indices)
+            chunks.append(self.state_inits[str(order)](sub_evidence, sub_mask))
+        # 采用非原地拼接 + 逆置换还原原始批顺序，确保异构调制与 AMP 下自动求导安全。
+        assert inv_indices is not None
+        return torch.cat(chunks, dim=0).index_select(0, inv_indices)
+
+    def _route_symbol_heads(
+        self,
+        state: Tensor,
+        active_groups: list[tuple[int, Tensor]],
+        inv_indices: Tensor | None,
+    ) -> Tensor:
+        """按样本调制阶数稀疏路由符号输出头，仅激活批次内存在的调制分支。
+
+        Args:
+            state: 主干输出的逐层隐状态，形状 ``[B, L, S, K, d]``。
+            active_groups: 由 ``_build_qm_routing`` 生成的活跃 ``(order, indices)`` 列表。
+            inv_indices: 多调制批次的批顺序还原索引；单调制批次为 ``None``。
+
+        Returns:
+            按原批次顺序排列的符号头原始输出，形状 ``[B, L, S, K, 3]``。
+        """
+        if len(active_groups) == 1:
+            order = active_groups[0][0]
+            return self.symbol_heads[str(order)](state)
+
+        chunks: list[Tensor] = []
+        for order, indices in active_groups:
+            chunks.append(
+                self.symbol_heads[str(order)](state.index_select(0, indices))
+            )
+        assert inv_indices is not None
+        return torch.cat(chunks, dim=0).index_select(0, inv_indices)
+
+    def _route_bit_heads(
+        self,
+        state: Tensor,
+        active_groups: list[tuple[int, Tensor]],
+        inv_indices: Tensor | None,
+    ) -> Tensor:
+        """按样本调制阶数稀疏路由比特输出头并将不同位宽右侧补零至 ``max_bits_per_symbol``。
+
+        Args:
+            state: 主干输出的逐层隐状态，形状 ``[B, L, S, K, d]``。
+            active_groups: 由 ``_build_qm_routing`` 生成的活跃 ``(order, indices)`` 列表。
+            inv_indices: 多调制批次的批顺序还原索引；单调制批次为 ``None``。
+
+        Returns:
+            按原批次顺序排列的软比特 logits，形状 ``[B, S, K, L, max_bits_per_symbol]``。
+        """
+        if len(active_groups) == 1:
+            order = active_groups[0][0]
+            logits = self.bit_heads[str(order)](state).permute(0, 2, 3, 1, 4)
+            return F.pad(logits, (0, self.max_bits_per_symbol - order))
+
+        chunks: list[Tensor] = []
+        for order, indices in active_groups:
+            sub_logits = self.bit_heads[str(order)](
+                state.index_select(0, indices)
+            ).permute(0, 2, 3, 1, 4)
+            chunks.append(F.pad(sub_logits, (0, self.max_bits_per_symbol - order)))
+        assert inv_indices is not None
+        return torch.cat(chunks, dim=0).index_select(0, inv_indices)
 
     def forward(
         self,
@@ -762,6 +909,8 @@ class AxialRBLSTMReceiver(nn.Module):
         """
         if rx_grid.ndim != 5 or rx_grid.shape[-2:] != (self.num_rx_antennas, 2):
             raise ValueError("rx_grid must have shape [B,S,K,2,2].")
+        if rx_grid.shape[0] <= 0:
+            raise ValueError("rx_grid batch size must be positive.")
         if data_mask.shape[-1] != self.num_layers:
             raise ValueError("data_mask must have one plane per layer.")
         if dmrs_grid.shape[:-1] != dmrs_mask.shape or dmrs_grid.shape[-1] != 2:
@@ -788,9 +937,9 @@ class AxialRBLSTMReceiver(nn.Module):
             raise ValueError("data_mask and dmrs_mask must not overlap.")
         if not bool(dmrs_bool.any(dim=(1, 2)).all()):
             raise ValueError("Every sample and spatial layer must contain DM-RS pilots.")
-        unsupported = set(qm.detach().cpu().tolist()).difference(self.supported_qm)
-        if unsupported:
-            raise ValueError(f"Unsupported modulation orders: {sorted(unsupported)}")
+        if qm.ndim != 1 or qm.shape[0] != batch:
+            raise ValueError("qm must have shape [B].")
+        active_groups, inv_indices = self._build_qm_routing(qm, rx_grid.device)
 
         # 构造严格的有效 RB、子载波与符号掩码，彻底隔离批次补零区域。
         valid_rb_mask = (
@@ -925,8 +1074,10 @@ class AxialRBLSTMReceiver(nn.Module):
         # 2) 证据拼接：将原始物理证据与稀疏导频传播特征沿通道维拼接为固定增强证据。
         evidence = torch.cat((raw_evidence, pilot_features), dim=-1) * active_mask_5d
 
-        # 3) 状态初始化：由增强证据生成初始逐层隐状态 State0。
-        state = self.state_init(evidence, active_mask_5d)
+        # 3) 状态初始化：按样本调制阶数 qm 稀疏路由对应的 StateInitializer 生成 State0。
+        state = self._route_state_inits(
+            evidence, active_mask_5d, active_groups, inv_indices
+        )
 
         for block in self.blocks:
             if self.gradient_checkpointing and self.training and state.requires_grad:
@@ -950,38 +1101,18 @@ class AxialRBLSTMReceiver(nn.Module):
                     valid_rb_mask,
                 )
 
-        valid_data_mask = (data_bool & active_grid_mask[..., None]).to(state.dtype)
+        valid_data_mask = data_bool & active_grid_mask[..., None]
 
-        # 均衡符号与不确定度输出头。
-        symbol_output = self.symbol_head(state)
-        equalized = symbol_output[..., :2].permute(0, 2, 3, 1, 4) * valid_data_mask[..., None]
+        # 符号头与比特头均按样本调制阶数 qm 稀疏路由；信道头跨调制共享。
+        symbol_output = self._route_symbol_heads(state, active_groups, inv_indices)
+        symbol_mask = valid_data_mask.to(symbol_output.dtype)
+        equalized = symbol_output[..., :2].permute(0, 2, 3, 1, 4) * symbol_mask[..., None]
         log_symbol_var = (
-            symbol_output[..., 2].permute(0, 2, 3, 1).clamp(-10.0, 6.0) * valid_data_mask
+            symbol_output[..., 2].permute(0, 2, 3, 1).clamp(-10.0, 6.0) * symbol_mask
         )
 
-        # 调制专属软比特头：仅对当前批次实际出现的 qm 子集执行前向，降低 273 RB 显存开销。
-        bit_logits = torch.zeros(
-            batch,
-            symbols,
-            subcarriers,
-            self.num_layers,
-            self.max_bits_per_symbol,
-            dtype=state.dtype,
-            device=state.device,
-        )
-        unused_touch = state.new_zeros(())
-        for order in self.supported_qm:
-            key = str(order)
-            selected = qm == order
-            if bool(selected.any()):
-                logits = self.bit_heads[key](state[selected]).permute(0, 2, 3, 1, 4)
-                padded = F.pad(logits, (0, self.max_bits_per_symbol - order))
-                bit_logits[selected] = padded.to(dtype=bit_logits.dtype)
-            elif self.training:
-                # 为未命中的调制头保留零权计算图连接，兼容多卡分布式梯度同步。
-                for parameter in self.bit_heads[key].parameters():
-                    unused_touch = unused_touch + parameter.sum() * 0.0
-        bit_logits = (bit_logits + unused_touch) * valid_data_mask[..., None]
+        bit_logits = self._route_bit_heads(state, active_groups, inv_indices)
+        bit_logits = bit_logits * valid_data_mask.to(bit_logits.dtype)[..., None]
 
         # 有效信道输出头：乘回每样本 RMS 恢复物理幅度，与 ideal_channel 对齐。
         channel = (

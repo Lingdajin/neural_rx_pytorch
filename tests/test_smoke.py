@@ -270,9 +270,13 @@ class ReceiverSmokeTest(unittest.TestCase):
             }
         )
         self.assertIsInstance(model, AxialRBLSTMReceiver)
-        # 确认路线 B 包含稀疏导频传播与状态初始化模块，且全程不含任何 Conv2d 模块。
+        # 确认路线 B 包含稀疏导频传播与按调制路由的 state_inits/symbol_heads/bit_heads，且无任何 Conv2d。
         self.assertTrue(hasattr(model, "pilot_encoder"))
-        self.assertTrue(hasattr(model, "state_init"))
+        self.assertTrue(hasattr(model, "state_inits"))
+        self.assertTrue(hasattr(model, "symbol_heads"))
+        self.assertTrue(hasattr(model, "bit_heads"))
+        self.assertFalse(hasattr(model, "state_init"))
+        self.assertFalse(hasattr(model, "symbol_head"))
         self.assertFalse(hasattr(model, "input_encoder"))
         self.assertFalse(
             any(isinstance(module, torch.nn.Conv2d) for module in model.modules())
@@ -538,12 +542,217 @@ class ReceiverSmokeTest(unittest.TestCase):
             loss = ReceiverLoss()(outputs, batch)["loss"]
         self.assertTrue(torch.isfinite(loss))
         loss.backward()
+        unrouted_params: set[int] = set()
+        for group_name in ("state_inits", "symbol_heads", "bit_heads"):
+            module_dict = getattr(model, group_name)
+            for routed_key in ("4", "10"):
+                self.assertTrue(
+                    all(
+                        param.grad is not None and torch.isfinite(param.grad).all()
+                        for param in module_dict[routed_key].parameters()
+                    )
+                )
+            for skipped_key in ("2", "6", "8"):
+                for param in module_dict[skipped_key].parameters():
+                    unrouted_params.add(id(param))
+                    self.assertIsNone(param.grad)
         self.assertTrue(
             all(
                 parameter.grad is not None and torch.isfinite(parameter.grad).all()
                 for parameter in model.parameters()
+                if id(parameter) not in unrouted_params
             )
         )
+
+    def test_axial_rblstm_modulation_routing_sparse_activation_and_separate_training(self) -> None:
+        """验证路线 B 的 state_inits、symbol_heads 与 bit_heads 稀疏路由、单独激活及分开训练隔离性。"""
+        torch.manual_seed(456)
+        supported_qm = (2, 4, 6, 8, 10)
+        model = AxialRBLSTMReceiver(
+            max_bits_per_symbol=10,
+            hidden_channels=8,
+            condition_channels=4,
+            pilot_channels=4,
+            pilot_rb_subcarrier_dim=2,
+            pilot_rb_lstm_hidden=4,
+            pilot_time_lstm_hidden=4,
+            num_blocks=1,
+            time_lstm_hidden=4,
+            rb_subcarrier_dim=2,
+            rb_lstm_hidden=8,
+            rb_lstm_layers=1,
+            max_num_rbs=2,
+            supported_qm=supported_qm,
+        )
+
+        def make_batch(qm_list: list[int]) -> dict[str, torch.Tensor]:
+            """构造指定调制阶数列表的最小合法前向批张量。"""
+            batch_size = len(qm_list)
+            symbols, subcarriers = 4, 12
+            rx_grid = torch.randn(batch_size, symbols, subcarriers, 2, 2)
+            dmrs_mask = torch.zeros(batch_size, symbols, subcarriers, 2, dtype=torch.bool)
+            dmrs_mask[:, 1, 0::2, 0] = True
+            dmrs_mask[:, 1, 1::2, 1] = True
+            dmrs_grid = torch.zeros(batch_size, symbols, subcarriers, 2, 2)
+            dmrs_grid[..., 0][dmrs_mask] = 1.0
+            data_mask = ~dmrs_mask
+            return {
+                "rx_grid": rx_grid,
+                "dmrs_grid": dmrs_grid,
+                "dmrs_mask": dmrs_mask,
+                "noise_var": torch.full((batch_size,), 0.1),
+                "data_mask": data_mask,
+                "qm": torch.tensor(qm_list, dtype=torch.long),
+                "code_rate": torch.full((batch_size,), 0.5),
+                "num_rbs": torch.full((batch_size,), 1, dtype=torch.long),
+            }
+
+        def run_with_hooks(
+            batch: dict[str, torch.Tensor]
+        ) -> tuple[dict[str, torch.Tensor], dict[str, dict[str, int]]]:
+            """记录本次前向中各调制分支的实际调用次数与前向输出。"""
+            counts: dict[str, dict[str, int]] = {
+                "state_inits": {str(order): 0 for order in supported_qm},
+                "symbol_heads": {str(order): 0 for order in supported_qm},
+                "bit_heads": {str(order): 0 for order in supported_qm},
+            }
+            handles = []
+            for group_name in ("state_inits", "symbol_heads", "bit_heads"):
+                module_dict = getattr(model, group_name)
+                for key, submodule in module_dict.items():
+                    handles.append(
+                        submodule.register_forward_hook(
+                            lambda _mod, _inp, _out, g=group_name, k=key: counts[g].__setitem__(
+                                k, counts[g][k] + 1
+                            )
+                        )
+                    )
+            try:
+                outputs = model(
+                    batch["rx_grid"],
+                    batch["dmrs_grid"],
+                    batch["dmrs_mask"],
+                    batch["noise_var"],
+                    batch["data_mask"],
+                    batch["qm"],
+                    batch["code_rate"],
+                    batch["num_rbs"],
+                )
+            finally:
+                for handle in handles:
+                    handle.remove()
+            return outputs, counts
+
+        # 1. 推理阶段单调制批次：只激活对应调制分支，其余分支调用次数必须为 0。
+        model.eval()
+        single_batch = make_batch([4, 4])
+        with torch.no_grad():
+            _, single_counts = run_with_hooks(single_batch)
+        for group_name in ("state_inits", "symbol_heads", "bit_heads"):
+            self.assertEqual(single_counts[group_name]["4"], 1)
+            for other in ("2", "6", "8", "10"):
+                self.assertEqual(single_counts[group_name][other], 0)
+
+        # 2. 推理阶段异构调制批次：只激活批次内出现的分支，且输出与逐样本推理严格一致。
+        mixed_batch = make_batch([6, 2, 6])
+        with torch.no_grad():
+            mixed_outputs, mixed_counts = run_with_hooks(mixed_batch)
+            for group_name in ("state_inits", "symbol_heads", "bit_heads"):
+                self.assertEqual(mixed_counts[group_name]["2"], 1)
+                self.assertEqual(mixed_counts[group_name]["6"], 1)
+                for other in ("4", "8", "10"):
+                    self.assertEqual(mixed_counts[group_name][other], 0)
+
+            for sample_idx in range(3):
+                single_sample = {
+                    name: value[sample_idx : sample_idx + 1]
+                    for name, value in mixed_batch.items()
+                }
+                single_out = model(
+                    single_sample["rx_grid"],
+                    single_sample["dmrs_grid"],
+                    single_sample["dmrs_mask"],
+                    single_sample["noise_var"],
+                    single_sample["data_mask"],
+                    single_sample["qm"],
+                    single_sample["code_rate"],
+                    single_sample["num_rbs"],
+                )
+                for key in mixed_outputs:
+                    torch.testing.assert_close(
+                        mixed_outputs[key][sample_idx : sample_idx + 1],
+                        single_out[key],
+                        atol=1e-5,
+                        rtol=1e-5,
+                    )
+
+        # 3. 训练阶段单调制批次：未命中的分支参数梯度必须为 None，避免跨调制污染或无效衰减。
+        model.train()
+        model.zero_grad(set_to_none=True)
+        train_single = make_batch([2, 2])
+        out_single = model(
+            train_single["rx_grid"],
+            train_single["dmrs_grid"],
+            train_single["dmrs_mask"],
+            train_single["noise_var"],
+            train_single["data_mask"],
+            train_single["qm"],
+            train_single["code_rate"],
+            train_single["num_rbs"],
+        )
+        loss_single = (
+            out_single["equalized_symbols"].square().mean()
+            + out_single["bit_logits"].square().mean()
+            + out_single["log_symbol_var"].square().mean()
+        )
+        loss_single.backward()
+        for group_name in ("state_inits", "symbol_heads", "bit_heads"):
+            module_dict = getattr(model, group_name)
+            self.assertTrue(
+                all(param.grad is not None for param in module_dict["2"].parameters())
+            )
+            for other in ("4", "6", "8", "10"):
+                self.assertTrue(
+                    all(param.grad is None for param in module_dict[other].parameters())
+                )
+
+        # 4. 训练阶段异构调制批次：仅对 qm=2 样本反传时，qm=6 分支的梯度必须严格为零。
+        model.zero_grad(set_to_none=True)
+        train_mixed = make_batch([2, 6])
+        out_mixed = model(
+            train_mixed["rx_grid"],
+            train_mixed["dmrs_grid"],
+            train_mixed["dmrs_mask"],
+            train_mixed["noise_var"],
+            train_mixed["data_mask"],
+            train_mixed["qm"],
+            train_mixed["code_rate"],
+            train_mixed["num_rbs"],
+        )
+        loss_only_qm2 = (
+            out_mixed["equalized_symbols"][0].square().mean()
+            + out_mixed["bit_logits"][0].square().mean()
+            + out_mixed["log_symbol_var"][0].square().mean()
+        )
+        loss_only_qm2.backward()
+        for group_name in ("state_inits", "symbol_heads", "bit_heads"):
+            module_dict = getattr(model, group_name)
+            self.assertTrue(
+                any(
+                    param.grad is not None and param.grad.abs().sum().item() > 0.0
+                    for param in module_dict["2"].parameters()
+                )
+            )
+            self.assertTrue(
+                all(
+                    param.grad is None or param.grad.abs().sum().item() == 0.0
+                    for param in module_dict["6"].parameters()
+                )
+            )
+            for other in ("4", "8", "10"):
+                self.assertTrue(
+                    all(param.grad is None for param in module_dict[other].parameters())
+                )
     def test_modulation_routing_sparse_activation_and_separate_training(self) -> None:
         """验证 state_inits、symbol_heads 与 bit_heads 的稀疏路由、单独激活及分开训练隔离性。"""
         torch.manual_seed(123)

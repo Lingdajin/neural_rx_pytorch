@@ -1,0 +1,790 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AxialRBLSTMReceiver 模型结构图</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f8fafc;
+    --surface: #ffffff;
+    --surface-subtle: #f1f5f9;
+    --fg: #0f172a;
+    --fg-sub: #1e293b;
+    --fg-muted: #475569;
+    --border: #cbd5e1;
+
+    --cyan-fill: #cef4fc;
+    --cyan-edge: #67bfd3;
+    --green-fill: #9ec980;
+    --green-edge: #6f9e52;
+    --container-fill: #dfecf8;
+    --container-edge: #84a3c0;
+    --subcontainer-fill: #eef5fc;
+    --subcontainer-edge: #9eb9d4;
+    --pill-fill: #e5f6fd;
+    --pill-edge: #68acc4;
+    --arrow: #4b6b8a;
+    --accent-blue: #1e4b85;
+    --evidence-arrow: #1d5fa3;
+    --badge-bg: #e2e8f0;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0b111b;
+      --surface: #111827;
+      --surface-subtle: #182234;
+      --fg: #f1f5f9;
+      --fg-sub: #e2e8f0;
+      --fg-muted: #94a3b8;
+      --border: #334155;
+
+      --cyan-fill: #133b4d;
+      --cyan-edge: #38bdf8;
+      --green-fill: #21472c;
+      --green-edge: #4ade80;
+      --container-fill: #152236;
+      --container-edge: #60a5fa;
+      --subcontainer-fill: #1a2a42;
+      --subcontainer-edge: #7dd3fc;
+      --pill-fill: #123347;
+      --pill-edge: #38bdf8;
+      --arrow: #94a3b8;
+      --accent-blue: #93c5fd;
+      --evidence-arrow: #38bdf8;
+      --badge-bg: #1e293b;
+    }
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    line-height: 1.5;
+  }
+
+  .page {
+    max-width: 1500px;
+    margin: 0 auto;
+    padding: 20px 24px 36px;
+    display: grid;
+    gap: 16px;
+  }
+
+  .header {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 16px 20px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+  }
+
+  .title-block h1 {
+    margin: 0 0 4px;
+    font-size: 1.25rem;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+
+  .title-block p {
+    margin: 0;
+    font-size: 0.86rem;
+    color: var(--fg-muted);
+  }
+
+  .badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 8px;
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 10px;
+    border-radius: 999px;
+    background: var(--badge-bg);
+    color: var(--fg-sub);
+    font-size: 0.76rem;
+    font-weight: 600;
+  }
+
+  .mono {
+    font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace;
+  }
+
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+
+  .btn {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--surface-subtle);
+    color: var(--fg);
+    border-radius: 8px;
+    padding: 6px 12px;
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: border-color 0.15s ease, transform 0.1s ease;
+  }
+
+  .btn:hover { border-color: var(--accent-blue); }
+  .btn:active { transform: translateY(1px); }
+
+  .diagram-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 12px;
+    overflow: auto;
+  }
+
+  .diagram-stage {
+    transform-origin: top left;
+    transition: width 0.15s ease;
+    width: 100%;
+    min-width: 960px;
+  }
+
+  svg#arch-svg {
+    width: 100%;
+    height: auto;
+    display: block;
+    user-select: text;
+  }
+
+  .box-cyan { fill: var(--cyan-fill); stroke: var(--cyan-edge); stroke-width: 1.4; }
+  .box-green { fill: var(--green-fill); stroke: var(--green-edge); stroke-width: 1.4; }
+  .box-container { fill: var(--container-fill); stroke: var(--container-edge); stroke-width: 1.5; stroke-dasharray: 7 5; }
+  .box-subcontainer { fill: var(--subcontainer-fill); stroke: var(--subcontainer-edge); stroke-width: 1.25; stroke-dasharray: 5 4; }
+  .box-pill { fill: var(--pill-fill); stroke: var(--pill-edge); stroke-width: 1.3; }
+
+  .wire { fill: none; stroke: var(--arrow); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+  .wire-evi { fill: none; stroke: var(--evidence-arrow); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+  .dot { fill: var(--arrow); }
+  .dot-evi { fill: var(--evidence-arrow); }
+
+  .t-title { fill: var(--fg); font-size: 13.5px; font-weight: 700; }
+  .t-subtitle { fill: var(--accent-blue); font-size: 12.2px; font-weight: 700; }
+  .t-node { fill: var(--fg); font-size: 12.2px; font-weight: 700; }
+  .t-sub { fill: var(--fg-sub); font-size: 10.9px; font-weight: 500; }
+  .t-mono { fill: var(--fg-sub); font-size: 10.8px; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .t-pill { fill: var(--evidence-arrow); font-size: 11px; font-weight: 700; }
+  .t-note { fill: var(--fg-muted); font-size: 11px; font-weight: 500; }
+
+  .meta-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: 14px;
+  }
+
+  .meta-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+  }
+
+  .meta-card h2 {
+    margin: 0 0 10px;
+    font-size: 0.96rem;
+    font-weight: 700;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.82rem;
+  }
+
+  th, td {
+    text-align: left;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+
+  th {
+    color: var(--fg-muted);
+    font-weight: 600;
+    font-size: 0.78rem;
+  }
+
+  tr:last-child td { border-bottom: none; }
+</style>
+</head>
+<body>
+<main class="page">
+  <section class="header">
+    <div class="title-block">
+      <h1>AxialRBLSTMReceiver (<span class="mono">rb_axial_bilstm_v1</span>) 网络结构图</h1>
+      <p>2×2 MIMO 5G NR PDSCH 双轴解耦纯 BiLSTM 联合接收机 — 稀疏导频双轴传播 · 增强证据拼接 · 按调制阶数稀疏路由初始化与解码</p>
+      <div class="badges">
+        <span class="badge">总参数量 1,018,737 (1.019 M)</span>
+        <span class="badge">零 2D 卷积 (0 Conv2d)</span>
+        <span class="badge">自适应带宽 1..275 RB</span>
+        <span class="badge">调制路由 Q<sub>m</sub> ∈ {2, 4, 6, 8, 10}</span>
+        <span class="badge">无 CSI 输入泄露</span>
+      </div>
+    </div>
+    <div class="actions">
+      <button class="btn" type="button" id="zoom-out">缩小</button>
+      <button class="btn" type="button" id="zoom-reset">100%</button>
+      <button class="btn" type="button" id="zoom-in">放大</button>
+      <button class="btn" type="button" id="download-svg">导出 SVG</button>
+    </div>
+  </section>
+
+  <section class="diagram-card">
+    <div class="diagram-stage" id="diagram-stage">
+      <svg id="arch-svg" viewBox="0 0 1440 1636" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="AxialRBLSTMReceiver 网络结构图">
+        <defs>
+          <marker id="arrow" viewBox="0 0 10 10" refX="9.2" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="var(--arrow)" />
+          </marker>
+          <marker id="arrow-evi" viewBox="0 0 10 10" refX="9.2" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="var(--evidence-arrow)" />
+          </marker>
+        </defs>
+
+        <!-- ================= Row 1: 7 Inputs ================= -->
+        <g id="inputs">
+          <rect class="box-cyan" x="36" y="22" width="166" height="54" rx="10" />
+          <text class="t-node" x="119" y="44" text-anchor="middle">rx_grid</text>
+          <text class="t-mono" x="119" y="63" text-anchor="middle">[B, S, K, 2, 2]</text>
+
+          <rect class="box-cyan" x="218" y="22" width="130" height="54" rx="10" />
+          <text class="t-node" x="283" y="44" text-anchor="middle">noise_var</text>
+          <text class="t-mono" x="283" y="63" text-anchor="middle">[B]</text>
+
+          <rect class="box-cyan" x="364" y="22" width="130" height="54" rx="10" />
+          <text class="t-node" x="429" y="44" text-anchor="middle">num_rbs</text>
+          <text class="t-mono" x="429" y="63" text-anchor="middle">[B]</text>
+
+          <rect class="box-cyan" x="556" y="22" width="174" height="54" rx="10" />
+          <text class="t-node" x="643" y="44" text-anchor="middle">dmrs_grid</text>
+          <text class="t-mono" x="643" y="63" text-anchor="middle">[B, S, K, 2, 2]</text>
+
+          <rect class="box-cyan" x="748" y="22" width="166" height="54" rx="10" />
+          <text class="t-node" x="831" y="44" text-anchor="middle">dmrs_mask</text>
+          <text class="t-mono" x="831" y="63" text-anchor="middle">[B, S, K, 2]</text>
+
+          <rect class="box-cyan" x="932" y="22" width="166" height="54" rx="10" />
+          <text class="t-node" x="1015" y="44" text-anchor="middle">data_mask</text>
+          <text class="t-mono" x="1015" y="63" text-anchor="middle">[B, S, K, 2]</text>
+
+          <rect class="box-cyan" x="1124" y="22" width="280" height="54" rx="10" />
+          <text class="t-node" x="1264" y="44" text-anchor="middle">qm / code_rate</text>
+          <text class="t-sub" x="1264" y="63" text-anchor="middle">各 [B]（条件嵌入与稀疏路由键）</text>
+        </g>
+
+        <!-- ================= Row 2: Norm & Condition MLP ================= -->
+        <g id="preprocess">
+          <rect class="box-green" x="36" y="122" width="504" height="96" rx="11" />
+          <text class="t-title" x="288" y="146" text-anchor="middle">(1) 有效掩码与 RMS 归一化 (FP32)</text>
+          <text class="t-mono" x="288" y="166" text-anchor="middle">valid_rb_mask (k &lt; num_rbs) → active_grid_mask [B, S, K]</text>
+          <text class="t-mono" x="288" y="184" text-anchor="middle">occupied = (any(data_mask) | any(dmrs_mask)) &amp; valid_sc_mask</text>
+          <text class="t-sub" x="288" y="203" text-anchor="middle">rx_norm = rx_grid / rms,   n<tspan baseline-shift="sub" font-size="78%">0,norm</tspan> = noise_var / rms<tspan baseline-shift="super" font-size="78%">2</tspan></text>
+
+          <rect class="box-green" x="1124" y="122" width="280" height="96" rx="11" />
+          <text class="t-title" x="1264" y="148" text-anchor="middle">(2) 条件编码 MLP (self.condition)</text>
+          <text class="t-sub" x="1264" y="170" text-anchor="middle">[qm / 10, code_rate] （默认不含 num_rbs）</text>
+          <text class="t-mono" x="1264" y="191" text-anchor="middle">Linear(2→16) → SiLU → Linear(16→16) → SiLU</text>
+        </g>
+
+        <!-- Row 1 -> Row 2 -->
+        <path class="wire" d="M 119 76 L 119 122" marker-end="url(#arrow)" />
+        <path class="wire" d="M 283 76 L 283 122" marker-end="url(#arrow)" />
+        <path class="wire" d="M 429 76 L 429 122" marker-end="url(#arrow)" />
+        <path class="wire" d="M 1264 76 L 1264 122" marker-end="url(#arrow)" />
+
+        <!-- dmrs_mask & data_mask routing to (1) and (3) -->
+        <path class="wire" d="M 831 76 L 831 94" />
+        <circle class="dot" cx="831" cy="94" r="3.2" />
+        <path class="wire" d="M 831 94 L 486 94 L 486 122" marker-end="url(#arrow)" />
+
+        <path class="wire" d="M 1015 76 L 1015 107" />
+        <circle class="dot" cx="1015" cy="107" r="3.2" />
+        <path class="wire" d="M 1015 107 L 514 107 L 514 122" marker-end="url(#arrow)" />
+
+        <!-- ================= Row 3: (3) Raw Evidence ================= -->
+        <g id="raw-evidence">
+          <rect class="box-container" x="36" y="250" width="1368" height="196" rx="13" />
+          <text class="t-title" x="58" y="275" text-anchor="start">(3) 原始证据构造  <tspan class="t-mono">raw_evidence  [B, 2, S, K, 33]</tspan></text>
+
+          <!-- 9 feature capsules y=318..376 -->
+          <rect class="box-cyan" x="54" y="318" width="118" height="58" rx="9" />
+          <text class="t-node" x="113" y="342" text-anchor="middle">接收信号</text>
+          <text class="t-sub" x="113" y="361" text-anchor="middle">4ch</text>
+
+          <rect class="box-cyan" x="184" y="318" width="122" height="58" rx="9" />
+          <text class="t-node" x="245" y="342" text-anchor="middle">DMRS数据</text>
+          <text class="t-sub" x="245" y="361" text-anchor="middle">2ch</text>
+
+          <rect class="box-cyan" x="318" y="318" width="122" height="58" rx="9" />
+          <text class="t-node" x="379" y="342" text-anchor="middle">DMRS掩码</text>
+          <text class="t-sub" x="379" y="361" text-anchor="middle">1ch</text>
+
+          <rect class="box-cyan" x="452" y="318" width="154" height="58" rx="9" />
+          <text class="t-node" x="529" y="342" text-anchor="middle">接收×共轭导频</text>
+          <text class="t-sub" x="529" y="361" text-anchor="middle">4ch</text>
+
+          <rect class="box-cyan" x="618" y="318" width="184" height="58" rx="9" />
+          <text class="t-node" x="710" y="342" text-anchor="middle">固定尺度导频距离</text>
+          <text class="t-sub" x="710" y="361" text-anchor="middle">2ch (Δt/14, Δf/12)</text>
+
+          <rect class="box-cyan" x="814" y="318" width="156" height="58" rx="9" />
+          <text class="t-node" x="892" y="342" text-anchor="middle">RB内周期位置</text>
+          <text class="t-sub" x="892" y="361" text-anchor="middle">2ch (sin/cos)</text>
+
+          <rect class="box-cyan" x="982" y="318" width="112" height="58" rx="9" />
+          <text class="t-node" x="1038" y="342" text-anchor="middle">数据掩码</text>
+          <text class="t-sub" x="1038" y="361" text-anchor="middle">1ch</text>
+
+          <rect class="box-cyan" x="1106" y="318" width="114" height="58" rx="9" />
+          <text class="t-node" x="1163" y="342" text-anchor="middle">log n<tspan baseline-shift="sub" font-size="78%">0</tspan></text>
+          <text class="t-sub" x="1163" y="361" text-anchor="middle">1ch</text>
+
+          <rect class="box-cyan" x="1232" y="318" width="152" height="58" rx="9" />
+          <text class="t-node" x="1308" y="342" text-anchor="middle">条件编码</text>
+          <text class="t-sub" x="1308" y="361" text-anchor="middle">16ch</text>
+
+          <!-- Concat bar y=394..432 -->
+          <rect class="box-green" x="392" y="394" width="656" height="38" rx="9" />
+          <text class="t-node" x="720" y="417" text-anchor="middle">通道拼接 33ch（通道末维） ⊙ active_grid_mask → [B, 2, S, K, 33]</text>
+        </g>
+
+        <!-- Entering (3) cleanly to the right of title (x >= 470) -->
+        <path class="wire" d="M 480 218 L 480 286" />
+        <circle class="dot" cx="480" cy="286" r="3.2" />
+        <path class="wire" d="M 480 286 L 113 286 L 113 318" marker-end="url(#arrow)" />
+        <path class="wire" d="M 480 286 L 512 286 L 512 318" marker-end="url(#arrow)" />
+        <circle class="dot" cx="512" cy="286" r="3.2" />
+        <path class="wire" d="M 512 286 L 1163 286 L 1163 318" marker-end="url(#arrow)" />
+
+        <path class="wire" d="M 643 76 L 643 297" />
+        <circle class="dot" cx="643" cy="297" r="3.2" />
+        <path class="wire" d="M 643 297 L 245 297 L 245 318" marker-end="url(#arrow)" />
+        <path class="wire" d="M 643 297 L 548 297 L 548 318" marker-end="url(#arrow)" />
+
+        <path class="wire" d="M 831 94 L 831 308" />
+        <circle class="dot" cx="831" cy="308" r="3.2" />
+        <path class="wire" d="M 831 308 L 379 308 L 379 318" marker-end="url(#arrow)" />
+        <path class="wire" d="M 831 308 L 710 308 L 710 318" marker-end="url(#arrow)" />
+        <circle class="dot" cx="710" cy="308" r="3.2" />
+
+        <path class="wire" d="M 1015 107 L 1015 318" marker-end="url(#arrow)" />
+        <path class="wire" d="M 1308 218 L 1308 318" marker-end="url(#arrow)" />
+
+        <!-- Merge 9 items into concat bar -->
+        <path class="wire" d="M 113 376 L 113 385 L 1308 385 L 1308 376" />
+        <path class="wire" d="M 245 376 L 245 385" /><circle class="dot" cx="245" cy="385" r="3.0" />
+        <path class="wire" d="M 379 376 L 379 385" /><circle class="dot" cx="379" cy="385" r="3.0" />
+        <path class="wire" d="M 529 376 L 529 385" /><circle class="dot" cx="529" cy="385" r="3.0" />
+        <path class="wire" d="M 710 376 L 710 385" /><circle class="dot" cx="710" cy="385" r="3.0" />
+        <path class="wire" d="M 892 376 L 892 385" /><circle class="dot" cx="892" cy="385" r="3.0" />
+        <path class="wire" d="M 1038 376 L 1038 385" /><circle class="dot" cx="1038" cy="385" r="3.0" />
+        <path class="wire" d="M 1163 376 L 1163 385" /><circle class="dot" cx="1163" cy="385" r="3.0" />
+        <circle class="dot" cx="720" cy="385" r="3.2" />
+        <path class="wire" d="M 720 385 L 720 394" marker-end="url(#arrow)" />
+
+        <!-- ================= Row 4: (4) Pilot Propagation & Evidence Concat ================= -->
+        <g id="pilot-propagation">
+          <rect class="box-container" x="36" y="472" width="1368" height="184" rx="13" />
+          <text class="t-title" x="92" y="497" text-anchor="start">(4) 稀疏导频双轴传播与增强证据拼接 (<tspan class="t-mono">self.pilot_encoder</tspan>，纯 BiLSTM + MLP，无卷积；支持梯度检查点)</text>
+
+          <rect class="box-green" x="108" y="516" width="248" height="64" rx="10" />
+          <text class="t-node" x="232" y="536" text-anchor="middle">逐 RE 导频投影</text>
+          <text class="t-mono" x="232" y="553" text-anchor="middle">Linear(33→32)→LN(32)→SiLU</text>
+          <text class="t-mono" x="232" y="569" text-anchor="middle">⊙ active_mask [B,2,S,K,32]</text>
+
+          <rect class="box-green" x="388" y="516" width="372" height="64" rx="10" />
+          <text class="t-node" x="574" y="536" text-anchor="middle">频域 RB 级导频 BiLSTM</text>
+          <text class="t-sub" x="574" y="553" text-anchor="middle">LN(32)→Linear(32→8)→SiLU，RB Token=12×8=96</text>
+          <text class="t-sub" x="574" y="569" text-anchor="middle">pack BiLSTM(96→48×2=96) → 上投影 × γ<tspan baseline-shift="sub" font-size="78%">f</tspan> 残差</text>
+
+          <rect class="box-green" x="792" y="516" width="336" height="64" rx="10" />
+          <text class="t-node" x="960" y="536" text-anchor="middle">时间轴导频 BiLSTM</text>
+          <text class="t-mono" x="960" y="553" text-anchor="middle">[B·2·K, S, 32] → LN(32)→Linear(32→24)</text>
+          <text class="t-sub" x="960" y="569" text-anchor="middle">1层 BiLSTM(24→24×2=48) → 投影 × γ<tspan baseline-shift="sub" font-size="78%">t</tspan> 残差</text>
+
+          <rect class="box-green" x="1160" y="516" width="224" height="64" rx="10" />
+          <text class="t-node" x="1272" y="536" text-anchor="middle">导频特征输出</text>
+          <text class="t-mono" x="1272" y="553" text-anchor="middle">LN(32) → SiLU ⊙ mask</text>
+          <text class="t-mono" x="1272" y="569" text-anchor="middle">pilot_features [B,2,S,K,32]</text>
+
+          <path class="wire" d="M 356 548 L 388 548" marker-end="url(#arrow)" />
+          <path class="wire" d="M 760 548 L 792 548" marker-end="url(#arrow)" />
+          <path class="wire" d="M 1128 548 L 1160 548" marker-end="url(#arrow)" />
+
+          <!-- Evidence Concat -->
+          <rect class="box-cyan" x="280" y="598" width="880" height="46" rx="10" />
+          <text class="t-node" x="720" y="617" text-anchor="middle">增强固定证据拼接 (Evidence Concat)</text>
+          <text class="t-mono" x="720" y="635" text-anchor="middle">concat[raw_evidence(33) || pilot_features(32)] ⊙ active_mask → evidence [B, 2, S, K, 65]</text>
+        </g>
+
+        <!-- (3) -> (4) bypass along left corridor x=62 -->
+        <path class="wire" d="M 720 432 L 720 459 L 62 459 L 62 548" />
+        <circle class="dot" cx="62" cy="548" r="3.2" />
+        <path class="wire" d="M 62 548 L 108 548" marker-end="url(#arrow)" />
+        <path class="wire-evi" d="M 62 548 L 62 621 L 280 621" marker-end="url(#arrow-evi)" />
+        <text class="t-pill" x="172" y="613" text-anchor="middle">raw_evidence 33ch</text>
+
+        <path class="wire" d="M 1272 580 L 1272 621 L 1160 621" marker-end="url(#arrow)" />
+        <text class="t-subtitle" x="1216" y="613" text-anchor="middle">32ch</text>
+
+        <!-- ================= Row 5: (5) Modulation-Routed StateInit ================= -->
+        <g id="state-inits">
+          <rect class="box-container" x="36" y="682" width="1368" height="126" rx="13" />
+          <text class="t-title" x="72" y="707" text-anchor="start">(5) 调制阶数稀疏路由状态初始化 (<tspan class="t-mono">self.state_inits</tspan>，5 套同构独立 StateInitializer：训练分开更新 / 推理仅激活命中分支)</text>
+
+          <rect class="box-cyan" x="76" y="726" width="194" height="68" rx="10" />
+          <text class="t-node" x="173" y="746" text-anchor="middle">按 qm 稀疏路由器</text>
+          <text class="t-sub" x="173" y="764" text-anchor="middle">仅抽取批内出现的 qm</text>
+          <text class="t-sub" x="173" y="781" text-anchor="middle">未命中分支完全跳过</text>
+
+          <!-- 5 state_inits branches -->
+          <rect class="box-green" x="310" y="726" width="152" height="68" rx="10" />
+          <text class="t-mono" x="386" y="746" text-anchor="middle">state_inits["2"]</text>
+          <text class="t-sub" x="386" y="764" text-anchor="middle">QPSK (Q<tspan baseline-shift="sub" font-size="78%">m</tspan>=2)</text>
+          <text class="t-mono" x="386" y="781" text-anchor="middle">StateInit(65→64)</text>
+
+          <rect class="box-green" x="478" y="726" width="152" height="68" rx="10" />
+          <text class="t-mono" x="554" y="746" text-anchor="middle">state_inits["4"]</text>
+          <text class="t-sub" x="554" y="764" text-anchor="middle">16QAM (Q<tspan baseline-shift="sub" font-size="78%">m</tspan>=4)</text>
+          <text class="t-mono" x="554" y="781" text-anchor="middle">StateInit(65→64)</text>
+
+          <rect class="box-green" x="646" y="726" width="152" height="68" rx="10" />
+          <text class="t-mono" x="722" y="746" text-anchor="middle">state_inits["6"]</text>
+          <text class="t-sub" x="722" y="764" text-anchor="middle">64QAM (Q<tspan baseline-shift="sub" font-size="78%">m</tspan>=6)</text>
+          <text class="t-mono" x="722" y="781" text-anchor="middle">StateInit(65→64)</text>
+
+          <rect class="box-green" x="814" y="726" width="152" height="68" rx="10" />
+          <text class="t-mono" x="890" y="746" text-anchor="middle">state_inits["8"]</text>
+          <text class="t-sub" x="890" y="764" text-anchor="middle">256QAM (Q<tspan baseline-shift="sub" font-size="78%">m</tspan>=8)</text>
+          <text class="t-mono" x="890" y="781" text-anchor="middle">StateInit(65→64)</text>
+
+          <rect class="box-green" x="982" y="726" width="152" height="68" rx="10" />
+          <text class="t-mono" x="1058" y="746" text-anchor="middle">state_inits["10"]</text>
+          <text class="t-sub" x="1058" y="764" text-anchor="middle">1024QAM (Q<tspan baseline-shift="sub" font-size="78%">m</tspan>=10)</text>
+          <text class="t-mono" x="1058" y="781" text-anchor="middle">StateInit(65→64)</text>
+
+          <!-- Inverse permute -->
+          <rect class="box-cyan" x="1176" y="726" width="208" height="68" rx="10" />
+          <text class="t-node" x="1280" y="746" text-anchor="middle">逆置换还原批顺序 → State<tspan baseline-shift="sub" font-size="78%">0</tspan></text>
+          <text class="t-mono" x="1280" y="765" text-anchor="middle">[B, 2, S, K, 64]</text>
+          <text class="t-sub" x="1280" y="782" text-anchor="middle">(单调制批零拷贝直通)</text>
+        </g>
+
+        <!-- Evidence Concat -> (5) router via left corridor x=54 -->
+        <path class="wire" d="M 720 644 L 720 669 L 54 669 L 54 760 L 76 760" marker-end="url(#arrow)" />
+
+        <!-- Fan-out above branches y=717, fan-in below branches y=801 -->
+        <path class="wire" d="M 270 760 L 290 760 L 290 717 L 1058 717" />
+        <circle class="dot" cx="290" cy="760" r="3.2" />
+        <circle class="dot" cx="386" cy="717" r="3.0" /><path class="wire" d="M 386 717 L 386 726" marker-end="url(#arrow)" />
+        <circle class="dot" cx="554" cy="717" r="3.0" /><path class="wire" d="M 554 717 L 554 726" marker-end="url(#arrow)" />
+        <circle class="dot" cx="722" cy="717" r="3.0" /><path class="wire" d="M 722 717 L 722 726" marker-end="url(#arrow)" />
+        <circle class="dot" cx="890" cy="717" r="3.0" /><path class="wire" d="M 890 717 L 890 726" marker-end="url(#arrow)" />
+        <path class="wire" d="M 1058 717 L 1058 726" marker-end="url(#arrow)" />
+
+        <path class="wire" d="M 386 794 L 386 801 L 1154 801 L 1154 760 L 1176 760" marker-end="url(#arrow)" />
+        <path class="wire" d="M 554 794 L 554 801" /><circle class="dot" cx="554" cy="801" r="3.0" />
+        <path class="wire" d="M 722 794 L 722 801" /><circle class="dot" cx="722" cy="801" r="3.0" />
+        <path class="wire" d="M 890 794 L 890 801" /><circle class="dot" cx="890" cy="801" r="3.0" />
+        <path class="wire" d="M 1058 794 L 1058 801" /><circle class="dot" cx="1058" cy="801" r="3.0" />
+
+        <!-- ================= Row 6: (6) AxialRBLSTMBlock x 3 ================= -->
+        <g id="axial-blocks">
+          <rect class="box-container" x="36" y="842" width="1368" height="458" rx="13" />
+          <text class="t-title" x="62" y="867" text-anchor="start">(6) AxialRBLSTMBlock × 3  (<tspan class="t-mono">self.blocks</tspan>，纯 BiLSTM + 逐 RE 跨层 MLP，零 2D 卷积；支持梯度检查点)</text>
+
+          <!-- (6a) TimeAxisBiLSTM y=882..990 -->
+          <rect class="box-subcontainer" x="92" y="882" width="1294" height="108" rx="10" />
+          <text class="t-subtitle" x="108" y="903" text-anchor="start">(6a) 时间轴 BiLSTM (TimeAxisBiLSTM) — 沿 OFDM 符号轴 S 双向扫描，建模多普勒与时域相关</text>
+
+          <rect class="box-green" x="108" y="916" width="268" height="62" rx="9" />
+          <text class="t-node" x="242" y="936" text-anchor="middle">维度重排 &amp; 投影</text>
+          <text class="t-mono" x="242" y="952" text-anchor="middle">[B·2·K, S, 64]</text>
+          <text class="t-mono" x="242" y="968" text-anchor="middle">LN(64) → Linear(64→48) → SiLU</text>
+
+          <rect class="box-green" x="408" y="916" width="336" height="62" rx="9" />
+          <text class="t-node" x="576" y="936" text-anchor="middle">时间轴双向 LSTM</text>
+          <text class="t-mono" x="576" y="952" text-anchor="middle">1层 BiLSTM(48 → 48×2 = 96)</text>
+          <text class="t-sub" x="576" y="968" text-anchor="middle">变长符号 pack / 大带宽分块 ≤ 32768</text>
+
+          <rect class="box-green" x="776" y="916" width="292" height="62" rx="9" />
+          <text class="t-node" x="922" y="936" text-anchor="middle">输出投影 &amp; LayerScale</text>
+          <text class="t-sub" x="922" y="952" text-anchor="middle">Linear(96→64) × γ<tspan baseline-shift="sub" font-size="78%">t</tspan> （初值 0.1）</text>
+          <text class="t-mono" x="922" y="968" text-anchor="middle">重排回 [B, 2, S, K, 64]</text>
+
+          <rect class="box-green" x="1100" y="916" width="268" height="62" rx="9" />
+          <text class="t-node" x="1234" y="936" text-anchor="middle">掩码残差更新</text>
+          <text class="t-mono" x="1234" y="952" text-anchor="middle">state ← (state + Δ<tspan baseline-shift="sub" font-size="78%">t</tspan>) ⊙ mask</text>
+          <text class="t-mono" x="1234" y="968" text-anchor="middle">[B, 2, S, K, 64]</text>
+
+          <path class="wire" d="M 376 947 L 408 947" marker-end="url(#arrow)" />
+          <path class="wire" d="M 744 947 L 776 947" marker-end="url(#arrow)" />
+          <path class="wire" d="M 1068 947 L 1100 947" marker-end="url(#arrow)" />
+
+          <!-- (6b) FrequencyRBBiLSTM y=1012..1130 -->
+          <rect class="box-subcontainer" x="92" y="1012" width="1294" height="118" rx="10" />
+          <text class="t-subtitle" x="108" y="1033" text-anchor="start">(6b) 频域 RB 级 BiLSTM (FrequencyRBBiLSTM) — 12 子载波打包为 RB Token，任意带宽 N<tspan baseline-shift="sub" font-size="78%">RB</tspan> 权重共享</text>
+
+          <rect class="box-green" x="108" y="1046" width="294" height="72" rx="9" />
+          <text class="t-node" x="255" y="1064" text-anchor="middle">逐 RE 降维 &amp; RB 打包</text>
+          <text class="t-mono" x="255" y="1080" text-anchor="middle">LN(64)→Linear(64→16)→SiLU</text>
+          <text class="t-sub" x="255" y="1095" text-anchor="middle">拼接12子载波→LN(192) ⊙ rb_mask</text>
+          <text class="t-mono" x="255" y="1110" text-anchor="middle">[B·2·S, N<tspan baseline-shift="sub" font-size="78%">RB</tspan>, 12×16=192]</text>
+
+          <rect class="box-green" x="434" y="1046" width="320" height="72" rx="9" />
+          <text class="t-node" x="594" y="1064" text-anchor="middle">跨 RB 变长 BiLSTM</text>
+          <text class="t-mono" x="594" y="1080" text-anchor="middle">pack_padded_sequence(num_rbs)</text>
+          <text class="t-mono" x="594" y="1095" text-anchor="middle">1层 BiLSTM(192 → 80×2 = 160)</text>
+          <text class="t-mono" x="594" y="1110" text-anchor="middle">pad_packed → LN(160) ⊙ valid_rb</text>
+
+          <rect class="box-green" x="786" y="1046" width="308" height="72" rx="9" />
+          <text class="t-node" x="940" y="1064" text-anchor="middle">展开 12 子载波 &amp; 上投影</text>
+          <text class="t-mono" x="940" y="1080" text-anchor="middle">Linear(160→192)→SiLU→[...,12,16]</text>
+          <text class="t-sub" x="940" y="1095" text-anchor="middle">Linear(16→64) × γ<tspan baseline-shift="sub" font-size="78%">f</tspan> （初值 0.1）</text>
+          <text class="t-mono" x="940" y="1110" text-anchor="middle">重排回 [B, 2, S, K, 64]</text>
+
+          <rect class="box-green" x="1126" y="1046" width="242" height="72" rx="9" />
+          <text class="t-node" x="1247" y="1066" text-anchor="middle">掩码残差更新</text>
+          <text class="t-mono" x="1247" y="1086" text-anchor="middle">state ← (state + Δ<tspan baseline-shift="sub" font-size="78%">f</tspan>) ⊙ mask</text>
+          <text class="t-mono" x="1247" y="1104" text-anchor="middle">[B, 2, S, K, 64]</text>
+
+          <path class="wire" d="M 402 1082 L 434 1082" marker-end="url(#arrow)" />
+          <path class="wire" d="M 754 1082 L 786 1082" marker-end="url(#arrow)" />
+          <path class="wire" d="M 1094 1082 L 1126 1082" marker-end="url(#arrow)" />
+
+          <!-- (6c) PointwiseInterLayerBlock y=1152..1262 -->
+          <rect class="box-subcontainer" x="92" y="1152" width="1294" height="110" rx="10" />
+          <text class="t-subtitle" x="108" y="1173" text-anchor="start">(6c) 逐 RE 2×2 MIMO 跨层线性融合 (PointwiseInterLayerBlock，无卷积)</text>
+
+          <!-- Evidence Pill above update MLP -->
+          <rect class="box-pill" x="580" y="1158" width="352" height="24" rx="8" />
+          <text class="t-pill" x="756" y="1174" text-anchor="middle">来自 (4) 增强固定证据 evidence [B, 2, S, K, 65]</text>
+
+          <rect class="box-green" x="108" y="1192" width="204" height="60" rx="9" />
+          <text class="t-node" x="210" y="1211" text-anchor="middle">message</text>
+          <text class="t-mono" x="210" y="1227" text-anchor="middle">LN(64)→Linear(64→64)→SiLU</text>
+          <text class="t-sub" x="210" y="1243" text-anchor="middle">⊙ mask（逐层共享）</text>
+
+          <rect class="box-green" x="334" y="1192" width="212" height="60" rx="9" />
+          <text class="t-node" x="440" y="1211" text-anchor="middle">跨层聚合</text>
+          <text class="t-mono" x="440" y="1227" text-anchor="middle">msg = (Σm - m<tspan baseline-shift="sub" font-size="78%">self</tspan>) / (L - 1)</text>
+          <text class="t-mono" x="440" y="1243" text-anchor="middle">[B, 2, S, K, 64]</text>
+
+          <rect class="box-green" x="568" y="1192" width="376" height="60" rx="9" />
+          <text class="t-node" x="756" y="1211" text-anchor="middle">update MLP</text>
+          <text class="t-mono" x="756" y="1227" text-anchor="middle">concat[state || msg || evidence] = 193ch</text>
+          <text class="t-mono" x="756" y="1243" text-anchor="middle">Linear(193→64)→LN→SiLU → Linear(64→64)→LN→SiLU</text>
+
+          <rect class="box-green" x="966" y="1192" width="186" height="60" rx="9" />
+          <text class="t-node" x="1059" y="1211" text-anchor="middle">gate</text>
+          <text class="t-mono" x="1059" y="1227" text-anchor="middle">Linear(64→64) → Sigmoid</text>
+          <text class="t-mono" x="1059" y="1243" text-anchor="middle">g ⊙ Δ</text>
+
+          <rect class="box-green" x="1174" y="1192" width="194" height="60" rx="9" />
+          <text class="t-node" x="1271" y="1211" text-anchor="middle">掩码残差</text>
+          <text class="t-mono" x="1271" y="1227" text-anchor="middle">state ← (state + g⊙Δ) ⊙ mask</text>
+          <text class="t-mono" x="1271" y="1243" text-anchor="middle">[B, 2, S, K, 64]</text>
+
+          <path class="wire" d="M 312 1222 L 334 1222" marker-end="url(#arrow)" />
+          <path class="wire" d="M 546 1222 L 568 1222" marker-end="url(#arrow)" />
+          <path class="wire" d="M 944 1222 L 966 1222" marker-end="url(#arrow)" />
+          <path class="wire" d="M 1152 1222 L 1174 1222" marker-end="url(#arrow)" />
+          <path class="wire-evi" d="M 756 1182 L 756 1192" marker-end="url(#arrow-evi)" />
+
+          <!-- Outer track x=54: State0 in + x3 loop back -->
+          <path class="wire" d="M 1280 794 L 1280 829 L 54 829 L 54 947" />
+          <text class="t-mono" x="340" y="822" text-anchor="middle">State<tspan baseline-shift="sub" font-size="78%">0</tspan> [B, 2, S, K, 64]</text>
+          <circle class="dot" cx="54" cy="947" r="3.4" />
+          <path class="wire" d="M 54 947 L 108 947" marker-end="url(#arrow)" />
+
+          <!-- Inner track x=72: 6a -> 6b, 6b -> 6c -->
+          <path class="wire" d="M 1234 978 L 1234 1001 L 72 1001 L 72 1082 L 108 1082" marker-end="url(#arrow)" />
+          <path class="wire" d="M 1247 1118 L 1247 1141 L 72 1141 L 72 1222 L 108 1222" marker-end="url(#arrow)" />
+
+          <!-- Bottom x3 loop back along outer track x=54 -->
+          <path class="wire" d="M 1271 1252 L 1271 1286 L 54 1286 L 54 947" />
+          <circle class="dot" cx="1271" cy="1286" r="3.4" />
+          <path class="wire" d="M 54 1126 L 54 1076" marker-end="url(#arrow)" />
+          <text class="t-subtitle" x="720" y="1278" text-anchor="middle">×3 循环 （时间轴 BiLSTM → 频域 RB-BiLSTM → 逐 RE 跨层 MLP）</text>
+        </g>
+
+        <!-- ================= Row 7: (7) Output Heads ================= -->
+        <g id="output-heads">
+          <!-- (7a) symbol_heads -->
+          <rect class="box-container" x="36" y="1336" width="430" height="156" rx="12" />
+          <text class="t-title" x="52" y="1358" text-anchor="start">(7a) 调制路由符号头 (<tspan class="t-mono">self.symbol_heads</tspan>)</text>
+          <rect class="box-cyan" x="52" y="1370" width="398" height="44" rx="8" />
+          <text class="t-node" x="251" y="1389" text-anchor="middle">按 qm 稀疏路由 (Q<tspan baseline-shift="sub" font-size="78%">m</tspan> ∈ {2,4,6,8,10}，5 套独立头)</text>
+          <text class="t-sub" x="251" y="1405" text-anchor="middle">训练分开更新 / 推理仅激活批内命中分支</text>
+          <rect class="box-green" x="52" y="1424" width="398" height="56" rx="8" />
+          <text class="t-mono" x="251" y="1442" text-anchor="middle">symbol_heads["Q<tspan baseline-shift="sub" font-size="78%">m</tspan>"]（5 套同构独立参数）</text>
+          <text class="t-mono" x="251" y="1458" text-anchor="middle">LN(64)→Linear(64→64)→SiLU→Linear(64→3)</text>
+          <text class="t-sub" x="251" y="1473" text-anchor="middle">ch 0..1 ⊙ valid_data_mask → I/Q；ch 2 → clamp[-10, 6]</text>
+          <path class="wire" d="M 251 1414 L 251 1424" marker-end="url(#arrow)" />
+
+          <!-- (7b) bit_heads -->
+          <rect class="box-container" x="488" y="1336" width="470" height="156" rx="12" />
+          <text class="t-title" x="504" y="1358" text-anchor="start">(7b) 调制路由比特头 (<tspan class="t-mono">self.bit_heads</tspan>)</text>
+          <rect class="box-cyan" x="504" y="1370" width="438" height="44" rx="8" />
+          <text class="t-node" x="723" y="1389" text-anchor="middle">按 qm 稀疏路由 (Q<tspan baseline-shift="sub" font-size="78%">m</tspan> ∈ {2,4,6,8,10}，5 套独立头)</text>
+          <text class="t-sub" x="723" y="1405" text-anchor="middle">训练分开更新 / 推理仅激活批内命中分支</text>
+          <rect class="box-green" x="504" y="1424" width="438" height="56" rx="8" />
+          <text class="t-mono" x="723" y="1442" text-anchor="middle">bit_heads["Q<tspan baseline-shift="sub" font-size="78%">m</tspan>"]（输出通道 = Q<tspan baseline-shift="sub" font-size="78%">m</tspan>）</text>
+          <text class="t-mono" x="723" y="1458" text-anchor="middle">LN(64)→Linear(64→64)→SiLU→Linear(64→Q<tspan baseline-shift="sub" font-size="78%">m</tspan>)</text>
+          <text class="t-sub" x="723" y="1473" text-anchor="middle">右侧补零至 Q<tspan baseline-shift="sub" font-size="78%">max</tspan>=10，逆置换还原批序 ⊙ valid_data_mask</text>
+          <path class="wire" d="M 723 1414 L 723 1424" marker-end="url(#arrow)" />
+
+          <!-- (7c) channel_head -->
+          <rect class="box-container" x="980" y="1336" width="424" height="156" rx="12" />
+          <text class="t-title" x="996" y="1358" text-anchor="start">(7c) 共享信道头 (<tspan class="t-mono">self.channel_head</tspan>)</text>
+          <rect class="box-cyan" x="996" y="1370" width="392" height="44" rx="8" />
+          <text class="t-node" x="1192" y="1389" text-anchor="middle">跨调制共享（信道物理特性与 QAM 阶数无关）</text>
+          <text class="t-mono" x="1192" y="1405" text-anchor="middle">输入主干最终隐状态 [B, 2, S, K, 64]</text>
+          <rect class="box-green" x="996" y="1424" width="392" height="56" rx="8" />
+          <text class="t-mono" x="1192" y="1442" text-anchor="middle">channel_head（PointwiseHead MLP）</text>
+          <text class="t-mono" x="1192" y="1458" text-anchor="middle">LN(64)→Linear(64→64)→SiLU→Linear(64→4)</text>
+          <text class="t-sub" x="1192" y="1473" text-anchor="middle">重排 [B,S,K,2,2,2] × rms ⊙ mask（监督 ideal_channel）</text>
+          <path class="wire" d="M 1192 1414 L 1192 1424" marker-end="url(#arrow)" />
+        </g>
+
+        <!-- (6) -> Row 7 distribution bus -->
+        <path class="wire" d="M 1271 1286 L 1271 1318 L 251 1318 L 251 1336" marker-end="url(#arrow)" />
+        <circle class="dot" cx="1271" cy="1318" r="3.2" />
+        <circle class="dot" cx="723" cy="1318" r="3.2" />
+        <path class="wire" d="M 723 1318 L 723 1336" marker-end="url(#arrow)" />
+        <circle class="dot" cx="1192" cy="1318" r="3.2" />
+        <path class="wire" d="M 1192 1318 L 1192 1336" marker-end="url(#arrow)" />
+
+        <!-- ================= Row 8: 4 Outputs ================= -->
+        <g id="outputs">
+          <rect class="box-cyan" x="36" y="1524" width="206" height="66" rx="10" />
+          <text class="t-node" x="139" y="1544" text-anchor="middle">equalized_symbols</text>
+          <text class="t-sub" x="139" y="1562" text-anchor="middle">sym_out ⊙ valid_data_mask</text>
+          <text class="t-mono" x="139" y="1579" text-anchor="middle">[B, S, K, 2, 2]</text>
+
+          <rect class="box-cyan" x="260" y="1524" width="206" height="66" rx="10" />
+          <text class="t-node" x="363" y="1544" text-anchor="middle">log_symbol_var</text>
+          <text class="t-sub" x="363" y="1562" text-anchor="middle">clamp[-10, 6] ⊙ valid_data_mask</text>
+          <text class="t-mono" x="363" y="1579" text-anchor="middle">[B, S, K, 2]</text>
+
+          <rect class="box-cyan" x="488" y="1524" width="470" height="66" rx="10" />
+          <text class="t-node" x="723" y="1544" text-anchor="middle">bit_logits（正值表示 bit 1；infer 导出 bit_llr_positive_one）</text>
+          <text class="t-sub" x="723" y="1562" text-anchor="middle">logits ⊙ valid_data_mask（非数据位与超出 Q<tspan baseline-shift="sub" font-size="78%">m</tspan> 槽位已置零）</text>
+          <text class="t-mono" x="723" y="1579" text-anchor="middle">[B, S, K, 2, 10]</text>
+
+          <rect class="box-cyan" x="980" y="1524" width="424" height="66" rx="10" />
+          <text class="t-node" x="1192" y="1544" text-anchor="middle">refined_channel</text>
+          <text class="t-sub" x="1192" y="1562" text-anchor="middle">ch_out × rms ⊙ active_grid_mask</text>
+          <text class="t-mono" x="1192" y="1579" text-anchor="middle">[B, S, K, 2, 2, 2]</text>
+        </g>
+
+        <!-- Row 7 -> Row 8 -->
+        <path class="wire" d="M 251 1480 L 251 1508" />
+        <circle class="dot" cx="251" cy="1508" r="3.2" />
+        <path class="wire" d="M 251 1508 L 139 1508 L 139 1524" marker-end="url(#arrow)" />
+        <path class="wire" d="M 251 1508 L 363 1508 L 363 1524" marker-end="url(#arrow)" />
+        <path class="wire" d="M 723 1480 L 723 1524" marker-end="url(#arrow)" />
+        <path class="wire" d="M 1192 1480 L 1192 1524" marker-end="url(#arrow)" />
+
+        <!-- Footer note -->
+        <text class="t-note" x="720" y="1617" text-anchor="middle">
+          注：全程零 2D 卷积、无 CSI 泄露；StateInitializer = 2×(Linear + LayerNorm + SiLU) ⊙ mask；state_inits / symbol_heads / bit_heads 按 qm 分开训练、推理仅激活命中分支。
+        </text>
+      </svg>
+    </div>
+  </section>
+
+  <section class="meta-grid">
+    <div class="meta-card">
+      <h2>参数量明细（默认配置 <span class="mono">config/default_2x2.json</span>）</h2>
+      <table>
+        <thead>
+          <tr><th>子模块</th><th>参数量</th><th>占比</th><th>说明</th></tr>
+        </thead>
+        <tbody>
+          <tr><td class="mono">blocks</td><td class="mono">845,184</td><td class="mono">83.0%</td><td>3 × AxialRBLSTMBlock (Time + FreqRB + PointwiseInterLayer)</td></tr>
+          <tr><td class="mono">pilot_encoder</td><td class="mono">79,680</td><td class="mono">7.8%</td><td>AxialPilotPropagator (33→32 投影 + RB/时间双轴 BiLSTM)</td></tr>
+          <tr><td class="mono">state_inits</td><td class="mono">43,200</td><td class="mono">4.2%</td><td>5 套同构独立 StateInitializer (65→64，按 qm 稀疏路由)</td></tr>
+          <tr><td class="mono">bit_heads</td><td class="mono">23,390</td><td class="mono">2.3%</td><td>5 套调制专属 PointwiseHead (64→Q<sub>m</sub>，按 qm 稀疏路由)</td></tr>
+          <tr><td class="mono">symbol_heads</td><td class="mono">22,415</td><td class="mono">2.2%</td><td>5 套同构独立 PointwiseHead (64→3，按 qm 稀疏路由)</td></tr>
+          <tr><td class="mono">channel_head</td><td class="mono">4,548</td><td class="mono">0.4%</td><td>跨调制共享 PointwiseHead (64→4，监督 ideal_channel)</td></tr>
+          <tr><td class="mono">condition</td><td class="mono">320</td><td class="mono">0.0%</td><td>条件编码 MLP (2→16→16，默认不含 num_rbs)</td></tr>
+          <tr><td><strong>总计</strong></td><td class="mono"><strong>1,018,737</strong></td><td class="mono"><strong>100.0%</strong></td><td>支持 1..275 RB 自适应与混合补零零污染</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="meta-card">
+      <h2>物理层与路由关键约束</h2>
+      <table>
+        <thead>
+          <tr><th>约束项</th><th>实现约定</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>严禁 CSI 泄露</td><td><span class="mono">channel_est</span>、<span class="mono">ideal_channel</span> 与 <span class="mono">traditional_eq</span> 绝不作为前向输入；<span class="mono">ideal_channel</span> 仅用于训练损失。</td></tr>
+          <tr><td>严格 RB 自适应</td><td>固定尺度导频距离（Δt/14、Δf/12）+ RB 内周期编码 + 逐 RE LayerNorm + <span class="mono">pack_padded_sequence(num_rbs)</span>。</td></tr>
+          <tr><td>调制稀疏路由</td><td><span class="mono">state_inits</span>、<span class="mono">symbol_heads</span> 与 <span class="mono">bit_heads</span> 共用 <span class="mono">_build_qm_routing</span>；未命中分支梯度为 <span class="mono">None</span>，推理完全跳过。</td></tr>
+          <tr><td>LLR 符号约定</td><td><span class="mono">bit_logits</span> 正值表示 bit 1（<span class="mono">infer.py</span> 导出字段名 <span class="mono">bit_llr_positive_one</span>）。</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<script>
+  (function () {
+    const stage = document.getElementById("diagram-stage");
+    let scale = 100;
+    function applyZoom() {
+      stage.style.width = scale + "%";
+    }
+    document.getElementById("zoom-in").addEventListener("click", function () {
+      scale = Math.min(200, scale + 20);
+      applyZoom();
+    });
+    document.getElementById("zoom-out").addEventListener("click", function () {
+      scale = Math.max(60, scale - 20);
+      applyZoom();
+    });
+    document.getElementById("zoom-reset").addEventListener("click", function () {
+      scale = 100;
+      applyZoom();
+    });
+    document.getElementById("download-svg").addEventListener("click", function () {
+      const svg = document.getElementById("arch-svg");
+      const serializer = new XMLSerializer();
+      const source = '<?xml version="1.0" encoding="UTF-8"?>\n' + serializer.serializeToString(svg);
+      const blob = new Blob([source], { type: "image/svg+xml;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "axial_rb_lstm_architecture.svg";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    });
+  })();
+</script>
+</body>
+</html>
