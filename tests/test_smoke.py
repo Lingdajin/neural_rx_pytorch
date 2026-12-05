@@ -254,6 +254,10 @@ class ReceiverSmokeTest(unittest.TestCase):
                 "max_bits_per_symbol": 10,
                 "hidden_channels": 16,
                 "condition_channels": 8,
+                "pilot_channels": 8,
+                "pilot_rb_subcarrier_dim": 4,
+                "pilot_rb_lstm_hidden": 8,
+                "pilot_time_lstm_hidden": 4,
                 "num_blocks": 2,
                 "time_lstm_hidden": 8,
                 "rb_subcarrier_dim": 4,
@@ -266,7 +270,10 @@ class ReceiverSmokeTest(unittest.TestCase):
             }
         )
         self.assertIsInstance(model, AxialRBLSTMReceiver)
-        # 确认路线 B 全程不含任何 Conv2d 模块。
+        # 确认路线 B 包含稀疏导频传播与状态初始化模块，且全程不含任何 Conv2d 模块。
+        self.assertTrue(hasattr(model, "pilot_encoder"))
+        self.assertTrue(hasattr(model, "state_init"))
+        self.assertFalse(hasattr(model, "input_encoder"))
         self.assertFalse(
             any(isinstance(module, torch.nn.Conv2d) for module in model.modules())
         )
@@ -390,6 +397,10 @@ class ReceiverSmokeTest(unittest.TestCase):
                     "max_bits_per_symbol": 4,
                     "hidden_channels": 8,
                     "condition_channels": 4,
+                    "pilot_channels": 4,
+                    "pilot_rb_subcarrier_dim": 2,
+                    "pilot_rb_lstm_hidden": 4,
+                    "pilot_time_lstm_hidden": 4,
                     "num_blocks": 1,
                     "time_lstm_hidden": 4,
                     "rb_subcarrier_dim": 4,
@@ -478,6 +489,10 @@ class ReceiverSmokeTest(unittest.TestCase):
                 "max_bits_per_symbol": 10,
                 "hidden_channels": 16,
                 "condition_channels": 8,
+                "pilot_channels": 8,
+                "pilot_rb_subcarrier_dim": 4,
+                "pilot_rb_lstm_hidden": 8,
+                "pilot_time_lstm_hidden": 4,
                 "num_blocks": 2,
                 "time_lstm_hidden": 8,
                 "rb_subcarrier_dim": 4,

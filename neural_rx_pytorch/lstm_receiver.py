@@ -1,9 +1,10 @@
 """面向 2x2 MIMO 5G NR PDSCH 的双轴解耦纯 BiLSTM 神经接收机（路线 B）。
 
 本模块实现 ``AxialRBLSTMReceiver``（架构标识 ``rb_axial_bilstm_v1``），全程不使用
-2D 卷积，完全由逐 RE 线性映射、时间轴 BiLSTM、频域 RB 级 BiLSTM 与逐 RE 跨层
-消息交互组成，通过将多 RB 拆分后按序列送入双向 LSTM 实现任意 RB 带宽自适应
-（支持 ``1..275`` RB）。
+2D 卷积，由稀疏导频双向传播模块（``AxialPilotPropagator``）、证据拼接、状态初始化
+模块（``StateInitializer``）、双轴纯 BiLSTM 堆叠块（时间轴 BiLSTM + 频域 RB 级
+BiLSTM + 逐 RE 跨层线性融合）以及纯 MLP 多任务输出头组成，通过将多 RB 拆分后按序列
+送入双向 LSTM 实现任意 RB 带宽自适应（支持 ``1..275`` RB）。
 
 设计约束与物理约定：
 1. 严禁输入 ``channel_est``、``ideal_channel`` 或 ``traditional_eq``，仅使用接收
@@ -319,25 +320,138 @@ class FrequencyRBBiLSTM(nn.Module):
         return (state + delta) * active_mask.to(dtype=state.dtype)
 
 
+class AxialPilotPropagator(nn.Module):
+    """基于纯双向 LSTM 的稀疏导频时频传播模块（无卷积）。
+
+    针对 5G NR 稀疏 Comb-2 DM-RS（仅位于少数导频符号的奇偶子载波）采用“先频域 RB
+    双向传播、后时间轴双向传播”的二维可分离顺序：
+    1. 先经逐 RE 线性投影将原始证据映射到 ``pilot_channels`` 维；
+    2. 频域 RB 级 BiLSTM 在导频符号上完成 RB 内 Comb-2 奇偶子载波插值与跨 RB 平滑；
+    3. 时间轴 BiLSTM 将频域稠密化后的导频表征沿 OFDM 符号轴传播至全时隙所有数据符号。
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        pilot_channels: int,
+        rb_subcarrier_dim: int = 8,
+        rb_lstm_hidden: int = 48,
+        time_lstm_hidden: int = 24,
+    ) -> None:
+        """初始化纯 BiLSTM 稀疏导频传播模块。
+
+        Args:
+            in_channels: 原始证据通道数 ``C_raw``。
+            pilot_channels: 导频传播特征输出通道数 ``C_pilot``。
+            rb_subcarrier_dim: 导频频域 RB 打包前单子载波投影维度。
+            rb_lstm_hidden: 导频频域 RB-BiLSTM 单向隐维。
+            time_lstm_hidden: 导频时间轴 BiLSTM 单向隐维。
+        """
+        super().__init__()
+        self.in_proj = nn.Sequential(
+            nn.Linear(in_channels, pilot_channels),
+            nn.LayerNorm(pilot_channels),
+            nn.SiLU(),
+        )
+        self.freq_rb_bilstm = FrequencyRBBiLSTM(
+            hidden_channels=pilot_channels,
+            rb_subcarrier_dim=rb_subcarrier_dim,
+            rb_lstm_hidden=rb_lstm_hidden,
+            rb_lstm_layers=1,
+        )
+        self.time_bilstm = TimeAxisBiLSTM(
+            hidden_channels=pilot_channels,
+            lstm_hidden=time_lstm_hidden,
+        )
+        self.output_norm = nn.LayerNorm(pilot_channels)
+
+    def forward(
+        self,
+        raw_evidence: Tensor,
+        active_mask: Tensor,
+        valid_sym_lengths: Tensor,
+        rb_lengths_cpu: Tensor,
+        valid_rb_mask: Tensor,
+    ) -> Tensor:
+        """将稀疏 DM-RS 观测沿频率轴与时间轴双向传播至整个有效资源网格。
+
+        Args:
+            raw_evidence: 原始物理证据，形状为 ``[B, L, S, K, C_raw]``。
+            active_mask: 有效 RE 浮点掩码，形状为 ``[B, 1, S, K, 1]``。
+            valid_sym_lengths: 每样本有效 OFDM 符号数（CPU int64），形状为 ``[B]``。
+            rb_lengths_cpu: 每样本真实 RB 数（CPU int64），形状为 ``[B]``。
+            valid_rb_mask: 有效 RB 布尔掩码，形状为 ``[B, N_RB]``。
+
+        Returns:
+            稀疏导频传播增强特征，形状为 ``[B, L, S, K, C_pilot]``，补零位置严格为零。
+        """
+        mask = active_mask.to(dtype=raw_evidence.dtype)
+        pilot_state = self.in_proj(raw_evidence) * mask
+        # 先在频域补全 Comb-2 奇偶子载波与跨 RB 导频，再沿时间轴传播至全部 OFDM 符号。
+        pilot_state = self.freq_rb_bilstm(
+            pilot_state, active_mask, rb_lengths_cpu, valid_rb_mask
+        )
+        pilot_state = self.time_bilstm(pilot_state, active_mask, valid_sym_lengths)
+        return F.silu(self.output_norm(pilot_state)) * mask
+
+
+class StateInitializer(nn.Module):
+    """由增强证据初始化主干隐状态的逐 RE 映射模块（无卷积）。
+
+    接收“原始证据 + 稀疏导频传播特征”拼接后的增强证据 ``evidence``，通过两层
+    ``Linear + LayerNorm + SiLU`` 生成进入双轴 BiLSTM 堆叠块的初始状态 ``State0``。
+    """
+
+    def __init__(self, evidence_channels: int, hidden_channels: int) -> None:
+        """初始化状态初始化模块。
+
+        Args:
+            evidence_channels: 拼接后增强证据通道数 ``C_raw + C_pilot``。
+            hidden_channels: 主干隐状态维度 ``d``。
+        """
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(evidence_channels, hidden_channels),
+            nn.LayerNorm(hidden_channels),
+            nn.SiLU(),
+            nn.Linear(hidden_channels, hidden_channels),
+            nn.LayerNorm(hidden_channels),
+            nn.SiLU(),
+        )
+
+    def forward(self, evidence: Tensor, active_mask: Tensor) -> Tensor:
+        """根据增强证据生成初始逐层隐状态并屏蔽补零区域。
+
+        Args:
+            evidence: 增强证据张量，形状为 ``[B, L, S, K, C_e]``。
+            active_mask: 有效 RE 浮点掩码，形状为 ``[B, 1, S, K, 1]``。
+
+        Returns:
+            初始逐层隐状态 ``State0``，形状为 ``[B, L, S, K, d]``，补零位严格为零。
+        """
+        return self.net(evidence) * active_mask.to(dtype=evidence.dtype)
+
+
 class PointwiseInterLayerBlock(nn.Module):
     """纯逐 RE 线性消息交换的 2x2 MIMO 空间层间融合块（无卷积）。
 
-    在同一 RE 上显式聚合另一空间层的隐状态，并与原始物理证据拼接后通过门控 MLP
-    更新当前层隐状态，实现纯非卷积架构下的 2x2 MIMO 层间干扰消除。
+    在同一 RE 上显式聚合另一空间层的隐状态，并与增强固定证据（原始证据 + 导频传播
+    特征）拼接后通过门控 MLP 更新当前层隐状态，实现纯非卷积架构下的 2x2 MIMO 层间
+    干扰消除。
     """
 
-    def __init__(self, hidden_channels: int, raw_evidence_channels: int) -> None:
+    def __init__(self, hidden_channels: int, evidence_channels: int) -> None:
         """初始化逐 RE 跨层线性融合块。
 
         Args:
             hidden_channels: 逐 RE 隐状态通道数 ``d``。
-            raw_evidence_channels: 原始物理证据通道数。
+            evidence_channels: 拼接后的固定增强证据通道数 ``C_e``。
         """
         super().__init__()
         self.msg_norm = nn.LayerNorm(hidden_channels)
         self.msg_proj = nn.Linear(hidden_channels, hidden_channels)
         self.update_fc1 = nn.Linear(
-            hidden_channels * 2 + raw_evidence_channels, hidden_channels
+            hidden_channels * 2 + evidence_channels, hidden_channels
         )
         self.update_norm1 = nn.LayerNorm(hidden_channels)
         self.update_fc2 = nn.Linear(hidden_channels, hidden_channels)
@@ -347,14 +461,14 @@ class PointwiseInterLayerBlock(nn.Module):
     def forward(
         self,
         state: Tensor,
-        raw_evidence: Tensor,
+        evidence: Tensor,
         active_mask: Tensor,
     ) -> Tensor:
         """执行逐 RE 层间消息交换与门控残差更新。
 
         Args:
             state: 当前逐层隐状态，形状为 ``[B, L, S, K, d]``。
-            raw_evidence: 原始物理证据张量，形状为 ``[B, L, S, K, C_in]``。
+            evidence: 增强固定证据张量，形状为 ``[B, L, S, K, C_e]``。
             active_mask: 有效 RE 浮点掩码，形状为 ``[B, 1, S, K, 1]``。
 
         Returns:
@@ -368,7 +482,7 @@ class PointwiseInterLayerBlock(nn.Module):
         else:
             other_message = torch.zeros_like(message)
 
-        update_input = torch.cat((state, other_message, raw_evidence), dim=-1)
+        update_input = torch.cat((state, other_message, evidence), dim=-1)
         delta = F.silu(self.update_norm1(self.update_fc1(update_input)))
         delta = F.silu(self.update_norm2(self.update_fc2(delta)))
         delta = torch.sigmoid(self.gate(delta)) * delta
@@ -385,7 +499,7 @@ class AxialRBLSTMBlock(nn.Module):
     def __init__(
         self,
         hidden_channels: int,
-        raw_evidence_channels: int,
+        evidence_channels: int,
         time_lstm_hidden: int,
         rb_subcarrier_dim: int,
         rb_lstm_hidden: int,
@@ -395,7 +509,7 @@ class AxialRBLSTMBlock(nn.Module):
 
         Args:
             hidden_channels: 主干通道维度 ``d``。
-            raw_evidence_channels: 原始证据通道数。
+            evidence_channels: 拼接后的固定增强证据通道数 ``C_e``。
             time_lstm_hidden: 时间轴单向 BiLSTM 隐维。
             rb_subcarrier_dim: RB 打包前单子载波投影维度 ``d_rb``。
             rb_lstm_hidden: 频域 RB 级单向 BiLSTM 隐维。
@@ -411,13 +525,13 @@ class AxialRBLSTMBlock(nn.Module):
         )
         self.inter_layer = PointwiseInterLayerBlock(
             hidden_channels=hidden_channels,
-            raw_evidence_channels=raw_evidence_channels,
+            evidence_channels=evidence_channels,
         )
 
     def forward(
         self,
         state: Tensor,
-        raw_evidence: Tensor,
+        evidence: Tensor,
         active_mask: Tensor,
         valid_sym_lengths: Tensor,
         rb_lengths_cpu: Tensor,
@@ -427,7 +541,7 @@ class AxialRBLSTMBlock(nn.Module):
 
         Args:
             state: 逐层隐状态，形状为 ``[B, L, S, K, d]``。
-            raw_evidence: 原始物理证据，形状为 ``[B, L, S, K, C_in]``。
+            evidence: 增强固定证据，形状为 ``[B, L, S, K, C_e]``。
             active_mask: 有效 RE 浮点掩码，形状为 ``[B, 1, S, K, 1]``。
             valid_sym_lengths: 每样本有效 OFDM 符号数（CPU int64）。
             rb_lengths_cpu: 每样本真实 RB 数（CPU int64）。
@@ -438,7 +552,7 @@ class AxialRBLSTMBlock(nn.Module):
         """
         state = self.time_bilstm(state, active_mask, valid_sym_lengths)
         state = self.freq_rb_bilstm(state, active_mask, rb_lengths_cpu, valid_rb_mask)
-        state = self.inter_layer(state, raw_evidence, active_mask)
+        state = self.inter_layer(state, evidence, active_mask)
         return state
 
 
@@ -475,9 +589,9 @@ class PointwiseHead(nn.Module):
 class AxialRBLSTMReceiver(nn.Module):
     """基于路线 B 的 2x2 MIMO PDSCH 双轴解耦纯 BiLSTM 神经接收机。
 
-    该接收机全程采用“逐 RE 线性映射 + 时间轴 BiLSTM + 频域 RB 拆分 BiLSTM + 逐 RE
-    跨层线性融合”，不含任何 2D 卷积层，并严格兼容仓库既有的 8 项前向输入与 4 项输出
-    字典契约（含 ``ideal_channel`` 信道标签监督）。
+    该接收机全程不含任何 2D 卷积层，依次由“稀疏导频双轴 BiLSTM 传播 + 增强证据拼接
+    + 状态初始化 + 堆叠双轴 BiLSTM 跨层迭代块 + 纯 MLP 多任务输出头”构成，并严格
+    兼容仓库既有的 8 项前向输入与 4 项输出字典契约（含 ``ideal_channel`` 信道标签监督）。
     """
 
     architecture = AXIAL_RBLSTM_ARCHITECTURE
@@ -489,6 +603,10 @@ class AxialRBLSTMReceiver(nn.Module):
         max_bits_per_symbol: int = 10,
         hidden_channels: int = 64,
         condition_channels: int = 16,
+        pilot_channels: int = 32,
+        pilot_rb_subcarrier_dim: int = 8,
+        pilot_rb_lstm_hidden: int = 48,
+        pilot_time_lstm_hidden: int = 24,
         num_blocks: int = 3,
         time_lstm_hidden: int = 48,
         rb_subcarrier_dim: int = 16,
@@ -507,19 +625,23 @@ class AxialRBLSTMReceiver(nn.Module):
             max_bits_per_symbol: 支持的最大每符号比特数（最高 10 对应 1024-QAM）。
             hidden_channels: 逐 RE 主干隐藏维度 ``d``。
             condition_channels: 调制与码率条件嵌入维度。
+            pilot_channels: 稀疏导频传播模块输出通道数 ``C_pilot``。
+            pilot_rb_subcarrier_dim: 导频传播频域 RB 打包前单子载波投影维度。
+            pilot_rb_lstm_hidden: 导频传播频域 RB-BiLSTM 单向隐维。
+            pilot_time_lstm_hidden: 导频传播时间轴 BiLSTM 单向隐维。
             num_blocks: 双轴 BiLSTM 块的堆叠数量。
-            time_lstm_hidden: 时间轴单向 BiLSTM 隐状态维度。
-            rb_subcarrier_dim: RB 打包前单子载波投影维度 ``d_rb``（RB Token 维为 ``12*d_rb``）。
-            rb_lstm_hidden: 频域 RB 级单向 BiLSTM 隐状态维度。
+            time_lstm_hidden: 主干时间轴单向 BiLSTM 隐状态维度。
+            rb_subcarrier_dim: 主干 RB 打包前单子载波投影维度 ``d_rb``（RB Token 维为 ``12*d_rb``）。
+            rb_lstm_hidden: 主干频域 RB 级单向 BiLSTM 隐状态维度。
             rb_lstm_layers: 每块内频域 RB-BiLSTM 层数。
             max_num_rbs: 最大支持 RB 数（5G NR 上限 275）。
             supported_qm: 支持的调制阶数集合，默认 ``(2, 4, 6, 8, 10)``。
             use_num_rbs_condition: 是否将 ``num_rbs / max_num_rbs`` 纳入条件 MLP。
                 默认关闭，避免对离散训练 RB 档位过拟合而影响未见 RB 外推。
-            gradient_checkpointing: 训练时是否对双轴块启用梯度检查点以节省大带宽显存。
+            gradient_checkpointing: 训练时是否对导频传播模块与双轴块启用梯度检查点以节省大带宽显存。
 
         Raises:
-            ValueError: MIMO 规模非 2x2、调制阶数越界或块数非正时抛出。
+            ValueError: MIMO 规模非 2x2、调制阶数越界或块数/导频通道数非正时抛出。
         """
         super().__init__()
         if num_rx_antennas != 2 or num_layers != 2:
@@ -528,6 +650,8 @@ class AxialRBLSTMReceiver(nn.Module):
             raise ValueError("supported_qm exceeds max_bits_per_symbol.")
         if num_blocks <= 0:
             raise ValueError("num_blocks must be positive.")
+        if pilot_channels <= 0:
+            raise ValueError("pilot_channels must be positive.")
 
         self.num_rx_antennas = num_rx_antennas
         self.num_layers = num_layers
@@ -558,19 +682,21 @@ class AxialRBLSTMReceiver(nn.Module):
             + 1
             + condition_channels
         )
-        self.input_encoder = nn.Sequential(
-            nn.Linear(raw_evidence_channels, hidden_channels),
-            nn.LayerNorm(hidden_channels),
-            nn.SiLU(),
-            nn.Linear(hidden_channels, hidden_channels),
-            nn.LayerNorm(hidden_channels),
-            nn.SiLU(),
+        # 稀疏导频传播 -> 增强证据拼接 -> 状态初始化。
+        self.pilot_encoder = AxialPilotPropagator(
+            in_channels=raw_evidence_channels,
+            pilot_channels=pilot_channels,
+            rb_subcarrier_dim=pilot_rb_subcarrier_dim,
+            rb_lstm_hidden=pilot_rb_lstm_hidden,
+            time_lstm_hidden=pilot_time_lstm_hidden,
         )
+        evidence_channels = raw_evidence_channels + pilot_channels
+        self.state_init = StateInitializer(evidence_channels, hidden_channels)
 
         self.blocks = nn.ModuleList(
             AxialRBLSTMBlock(
                 hidden_channels=hidden_channels,
-                raw_evidence_channels=raw_evidence_channels,
+                evidence_channels=evidence_channels,
                 time_lstm_hidden=time_lstm_hidden,
                 rb_subcarrier_dim=rb_subcarrier_dim,
                 rb_lstm_hidden=rb_lstm_hidden,
@@ -776,14 +902,38 @@ class AxialRBLSTMReceiver(nn.Module):
             * active_mask_5d
         )
 
-        state = self.input_encoder(raw_evidence) * active_mask_5d
+        # 1) 稀疏导频双向传播：沿频域 RB 与时间轴将稀疏 DM-RS 传播至全网格。
+        if self.gradient_checkpointing and self.training and raw_evidence.requires_grad:
+            pilot_features = grad_checkpoint(
+                self.pilot_encoder,
+                raw_evidence,
+                active_mask_5d,
+                valid_sym_lengths,
+                rb_lengths_cpu,
+                valid_rb_mask,
+                use_reentrant=False,
+            )
+        else:
+            pilot_features = self.pilot_encoder(
+                raw_evidence,
+                active_mask_5d,
+                valid_sym_lengths,
+                rb_lengths_cpu,
+                valid_rb_mask,
+            )
+
+        # 2) 证据拼接：将原始物理证据与稀疏导频传播特征沿通道维拼接为固定增强证据。
+        evidence = torch.cat((raw_evidence, pilot_features), dim=-1) * active_mask_5d
+
+        # 3) 状态初始化：由增强证据生成初始逐层隐状态 State0。
+        state = self.state_init(evidence, active_mask_5d)
 
         for block in self.blocks:
             if self.gradient_checkpointing and self.training and state.requires_grad:
                 state = grad_checkpoint(
                     block,
                     state,
-                    raw_evidence,
+                    evidence,
                     active_mask_5d,
                     valid_sym_lengths,
                     rb_lengths_cpu,
@@ -793,7 +943,7 @@ class AxialRBLSTMReceiver(nn.Module):
             else:
                 state = block(
                     state,
-                    raw_evidence,
+                    evidence,
                     active_mask_5d,
                     valid_sym_lengths,
                     rb_lengths_cpu,
