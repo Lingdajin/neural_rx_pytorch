@@ -24,12 +24,16 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from neural_rx_pytorch.checkpoint import save_checkpoint
-from neural_rx_pytorch.config import load_config, save_config
+from neural_rx_pytorch.checkpoint import load_checkpoint_file, save_checkpoint
+from neural_rx_pytorch.config import resolve_runtime_config, save_config
 from neural_rx_pytorch.data import MatlabH5Dataset, ResourceGridBatchSampler, padded_collate
 from neural_rx_pytorch.engine import run_epoch
 from neural_rx_pytorch.losses import ReceiverLoss
-from neural_rx_pytorch.receivers import build_receiver, get_model_architecture
+from neural_rx_pytorch.receivers import (
+    MODEL_CLI_CHOICES,
+    build_receiver,
+    get_model_architecture,
+)
 from neural_rx_pytorch.splits import (
     load_splits,
     make_stratified_splits,
@@ -45,11 +49,26 @@ def parse_args() -> argparse.Namespace:
     """解析命令行参数。
 
     Returns:
-        包含数据路径、配置文件、输出目录、续训检查点、计算设备及可选超参覆盖值的命名空间。
+        包含数据路径、配置文件、模型选择开关、输出目录、续训检查点、计算设备及
+        可选超参覆盖值的命名空间。
     """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", nargs="+", required=True, help="HDF5 files, glob, or directory")
-    parser.add_argument("--config", default=str(ROOT / "config" / "default_2x2.json"))
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Optional JSON config path; defaults to the preset for --model, "
+        "the resumed checkpoint config, or config/default_2x2.json",
+    )
+    parser.add_argument(
+        "--model",
+        "--architecture",
+        dest="model",
+        default=None,
+        choices=MODEL_CLI_CHOICES,
+        help="Model architecture switch: bilstm/lstm (rb_axial_bilstm_v1) or "
+        "cgnn/cnn (joint_dmrs_cgnn_v1)",
+    )
     parser.add_argument("--output-dir", default=str(ROOT / "runs" / "default"))
     parser.add_argument("--resume", default=None, help="Checkpoint to resume, usually last.pt")
     parser.add_argument("--device", default="cuda", choices=("cuda", "cpu"))
@@ -122,7 +141,21 @@ def main() -> None:
         FileNotFoundError: 指定 ``--resume`` 但输出目录缺少原始 ``splits.npz`` 时抛出。
     """
     args = parse_args()
-    config = load_config(args.config)
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA was requested but PyTorch cannot see a CUDA device. Use --device cpu.")
+    device = torch.device(args.device)
+    if device.type == "cuda":
+        # 启用 TF32 矩阵乘与 cuDNN 算子自动寻优，充分释放 RTX 5090 算力。
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cudnn.benchmark = True
+
+    # 续训时先读取检查点，以便未传 --config 时自动沿用原训练配置并在 --model 冲突时提前拦截。
+    resume_checkpoint = (
+        load_checkpoint_file(args.resume, device) if args.resume else None
+    )
+    config = resolve_runtime_config(
+        args.config, model_name=args.model, checkpoint=resume_checkpoint
+    )
     training = config["training"]
     epochs = args.epochs or int(training["epochs"])
     batch_size = args.batch_size or int(training["batch_size"])
@@ -150,13 +183,6 @@ def main() -> None:
     seed = int(training["seed"])
     seed_everything(seed)
 
-    if args.device == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA was requested but PyTorch cannot see a CUDA device. Use --device cpu.")
-    device = torch.device(args.device)
-    if device.type == "cuda":
-        # 启用 TF32 矩阵乘与 cuDNN 算子自动寻优，充分释放 RTX 5090 算力。
-        torch.set_float32_matmul_precision("high")
-        torch.backends.cudnn.benchmark = True
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -241,6 +267,7 @@ def main() -> None:
 
     model = build_receiver(config["model"]).to(device)
     architecture = get_model_architecture(model)
+    print(f"Model: {type(model).__name__} ({architecture})")
     criterion = ReceiverLoss(**config["loss"])
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -257,12 +284,12 @@ def main() -> None:
     best_loss = float("inf")
     stale_epochs = 0
     history: list[dict[str, float]] = []
-    if args.resume:
-        checkpoint = torch.load(args.resume, map_location=device, weights_only=False)
+    if resume_checkpoint is not None:
+        checkpoint = resume_checkpoint
         if checkpoint.get("architecture") != architecture:
             raise ValueError(
                 f"Resume checkpoint architecture is {checkpoint.get('architecture')!r}, "
-                f"expected {architecture!r}. Use the matching config.json or start a new run."
+                f"expected {architecture!r}. Use the matching --model / config.json or start a new run."
             )
         try:
             model.load_state_dict(checkpoint["model_state"])

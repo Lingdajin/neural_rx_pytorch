@@ -14,6 +14,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
+from neural_rx_pytorch.config import get_preset_config_path, load_config
 from neural_rx_pytorch.data import (
     MatlabH5Dataset,
     ResourceGridBatchSampler,
@@ -27,7 +28,13 @@ from neural_rx_pytorch.lstm_receiver import (
 )
 from neural_rx_pytorch.metrics import masked_ber
 from neural_rx_pytorch.model import NeuralPDSCHReceiver
-from neural_rx_pytorch.receivers import build_receiver
+from neural_rx_pytorch.receivers import (
+    LEGACY_CNN_ARCHITECTURE,
+    adapt_model_config,
+    build_receiver,
+    get_model_architecture,
+    normalize_architecture,
+)
 from neural_rx_pytorch.splits import load_splits, make_stratified_splits, save_splits
 
 
@@ -1455,6 +1462,380 @@ class ReceiverSmokeTest(unittest.TestCase):
                 infer.main()
             mat = loadmat(inference_path)
             self.assertEqual(int(mat["num_iterations"].ravel()[0]), 1)
+
+    def test_model_selection_aliases_presets_and_config_adaptation(self) -> None:
+        """验证模型别名归一化、双模型内置预设配置与跨架构配置适配。"""
+        for alias in ("rb_axial_bilstm_v1", "bilstm", "lstm", "BiLSTM", " LSTM "):
+            self.assertEqual(normalize_architecture(alias), AXIAL_RBLSTM_ARCHITECTURE)
+        for alias in ("joint_dmrs_cgnn_v1", "cgnn", "cnn", "CGNN", " CNN "):
+            self.assertEqual(normalize_architecture(alias), LEGACY_CNN_ARCHITECTURE)
+        with self.assertRaises(ValueError):
+            normalize_architecture("unknown_model")
+
+        bilstm_preset_path = get_preset_config_path("bilstm")
+        cgnn_preset_path = get_preset_config_path("cgnn")
+        self.assertTrue(bilstm_preset_path.is_file())
+        self.assertTrue(cgnn_preset_path.is_file())
+
+        bilstm_cfg = load_config(bilstm_preset_path)
+        cgnn_cfg = load_config(cgnn_preset_path)
+        bilstm_model = build_receiver(bilstm_cfg["model"])
+        cgnn_model = build_receiver(cgnn_cfg["model"])
+        self.assertIsInstance(bilstm_model, AxialRBLSTMReceiver)
+        self.assertIsInstance(cgnn_model, NeuralPDSCHReceiver)
+        self.assertEqual(get_model_architecture(bilstm_model), AXIAL_RBLSTM_ARCHITECTURE)
+        self.assertEqual(get_model_architecture(cgnn_model), LEGACY_CNN_ARCHITECTURE)
+
+        # 从 BiLSTM 配置切到 CGNN 时应保留公共超参并剔除 LSTM 专有键。
+        custom_bilstm = {
+            **bilstm_cfg["model"],
+            "max_bits_per_symbol": 4,
+            "supported_qm": [2, 4],
+            "hidden_channels": 8,
+            "condition_channels": 4,
+            "pilot_channels": 4,
+            "deep_supervision": False,
+        }
+        adapted_to_cgnn = adapt_model_config(custom_bilstm, "cgnn")
+        self.assertEqual(adapted_to_cgnn["architecture"], LEGACY_CNN_ARCHITECTURE)
+        self.assertEqual(adapted_to_cgnn["max_bits_per_symbol"], 4)
+        self.assertEqual(adapted_to_cgnn["supported_qm"], [2, 4])
+        self.assertEqual(adapted_to_cgnn["hidden_channels"], 8)
+        self.assertFalse(adapted_to_cgnn["deep_supervision"])
+        self.assertNotIn("num_blocks", adapted_to_cgnn)
+        self.assertIsInstance(build_receiver(adapted_to_cgnn), NeuralPDSCHReceiver)
+
+        # 反向从 CGNN 配置切回 BiLSTM 时应剔除 num_iterations 并补齐 BiLSTM 专有键。
+        adapted_to_bilstm = adapt_model_config(adapted_to_cgnn, "bilstm")
+        self.assertEqual(adapted_to_bilstm["architecture"], AXIAL_RBLSTM_ARCHITECTURE)
+        self.assertEqual(adapted_to_bilstm["max_bits_per_symbol"], 4)
+        self.assertEqual(adapted_to_bilstm["supported_qm"], [2, 4])
+        self.assertEqual(adapted_to_bilstm["hidden_channels"], 8)
+        self.assertFalse(adapted_to_bilstm["deep_supervision"])
+        self.assertNotIn("num_iterations", adapted_to_bilstm)
+        self.assertIsInstance(build_receiver(adapted_to_bilstm), AxialRBLSTMReceiver)
+
+    def test_cli_model_selection_switch_for_train_and_eval(self) -> None:
+        """验证 train/validate/export/infer/count_model_params 的 --model 开关与检查点校验。"""
+        import count_model_params
+        import export_constellation
+        import infer
+        import train
+        import validate
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data_path = root / "synthetic.h5"
+            inference_data_path = root / "synthetic_inference.h5"
+            base_config_path = root / "base_bilstm.json"
+            cgnn_run_dir = root / "run_cgnn"
+            bilstm_run_dir = root / "run_bilstm"
+            create_dataset(data_path)
+            create_dataset(inference_data_path, include_channel_est=False)
+
+            base_config = {
+                "model": {
+                    "architecture": AXIAL_RBLSTM_ARCHITECTURE,
+                    "num_rx_antennas": 2,
+                    "num_layers": 2,
+                    "max_bits_per_symbol": 4,
+                    "hidden_channels": 8,
+                    "condition_channels": 4,
+                    "pilot_channels": 4,
+                    "pilot_rb_subcarrier_dim": 2,
+                    "pilot_rb_lstm_hidden": 4,
+                    "pilot_time_lstm_hidden": 4,
+                    "num_blocks": 1,
+                    "time_lstm_hidden": 4,
+                    "rb_subcarrier_dim": 2,
+                    "rb_lstm_hidden": 6,
+                    "rb_lstm_layers": 1,
+                    "max_num_rbs": 2,
+                    "supported_qm": [2, 4],
+                    "use_num_rbs_condition": False,
+                    "gradient_checkpointing": False,
+                    "deep_supervision": True,
+                },
+                "training": {
+                    "epochs": 1,
+                    "batch_size": 4,
+                    "num_workers": 0,
+                    "learning_rate": 0.001,
+                    "weight_decay": 0.0,
+                    "gradient_clip_norm": 1.0,
+                    "early_stop_patience": 2,
+                    "amp": False,
+                    "seed": 42,
+                },
+                "split": {"train": 0.5, "validation": 0.25, "test": 0.25},
+                "loss": {
+                    "bit_weight": 1.0,
+                    "symbol_weight": 0.2,
+                    "channel_weight": 0.05,
+                    "pilot_weight": 0.05,
+                    "iteration_loss_reduction": "sum",
+                },
+            }
+            base_config_path.write_text(json.dumps(base_config), encoding="utf-8")
+
+            # 1. 基于 BiLSTM 配置通过 --model cgnn 切换并训练 CGNN 模型。
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "train.py",
+                    "--data",
+                    str(data_path),
+                    "--config",
+                    str(base_config_path),
+                    "--model",
+                    "cgnn",
+                    "--output-dir",
+                    str(cgnn_run_dir),
+                    "--device",
+                    "cpu",
+                ],
+            ):
+                train.main()
+            saved_cgnn_cfg = json.loads(
+                (cgnn_run_dir / "config.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(saved_cgnn_cfg["model"]["architecture"], LEGACY_CNN_ARCHITECTURE)
+
+            # 2. 不传 --config 直接续训 CGNN 检查点应自动继承其配置；若指定错误 --model 应拦截。
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "train.py",
+                    "--data",
+                    str(data_path),
+                    "--output-dir",
+                    str(cgnn_run_dir),
+                    "--resume",
+                    str(cgnn_run_dir / "last.pt"),
+                    "--epochs",
+                    "2",
+                    "--device",
+                    "cpu",
+                ],
+            ):
+                train.main()
+
+            with self.assertRaises(ValueError):
+                with patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "train.py",
+                        "--data",
+                        str(data_path),
+                        "--output-dir",
+                        str(cgnn_run_dir),
+                        "--resume",
+                        str(cgnn_run_dir / "last.pt"),
+                        "--model",
+                        "bilstm",
+                        "--epochs",
+                        "3",
+                        "--device",
+                        "cpu",
+                    ],
+                ):
+                    train.main()
+
+            # 3. 评估 CGNN 检查点：仅传 --model cgnn 或省去 --config 均可正常评估，误传 --model bilstm 必报错。
+            val_cgnn_dir = root / "val_cgnn"
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "validate.py",
+                    "--data",
+                    str(data_path),
+                    "--checkpoint",
+                    str(cgnn_run_dir / "best.pt"),
+                    "--splits",
+                    str(cgnn_run_dir / "splits.npz"),
+                    "--model",
+                    "cgnn",
+                    "--output-dir",
+                    str(val_cgnn_dir),
+                    "--device",
+                    "cpu",
+                    "--num-workers",
+                    "0",
+                ],
+            ):
+                validate.main()
+            cgnn_summary = json.loads(
+                (val_cgnn_dir / "summary.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(cgnn_summary["architecture"], LEGACY_CNN_ARCHITECTURE)
+
+            val_auto_dir = root / "val_cgnn_auto"
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "validate.py",
+                    "--data",
+                    str(data_path),
+                    "--checkpoint",
+                    str(cgnn_run_dir / "best.pt"),
+                    "--splits",
+                    str(cgnn_run_dir / "splits.npz"),
+                    "--output-dir",
+                    str(val_auto_dir),
+                    "--device",
+                    "cpu",
+                    "--num-workers",
+                    "0",
+                ],
+            ):
+                validate.main()
+            auto_summary = json.loads(
+                (val_auto_dir / "summary.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(auto_summary["architecture"], LEGACY_CNN_ARCHITECTURE)
+
+            with self.assertRaises(ValueError):
+                with patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "validate.py",
+                        "--data",
+                        str(data_path),
+                        "--checkpoint",
+                        str(cgnn_run_dir / "best.pt"),
+                        "--splits",
+                        str(cgnn_run_dir / "splits.npz"),
+                        "--model",
+                        "bilstm",
+                        "--output-dir",
+                        str(root / "val_mismatch"),
+                        "--device",
+                        "cpu",
+                        "--num-workers",
+                        "0",
+                    ],
+                ):
+                    validate.main()
+
+            # 4. 星座导出与推理脚本在省去 --config 时通过 --model cgnn 正常工作。
+            constellation_path = root / "cgnn_constellation.mat"
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "export_constellation.py",
+                    "--data",
+                    str(data_path),
+                    "--checkpoint",
+                    str(cgnn_run_dir / "best.pt"),
+                    "--splits",
+                    str(cgnn_run_dir / "splits.npz"),
+                    "--model",
+                    "cgnn",
+                    "--output",
+                    str(constellation_path),
+                    "--device",
+                    "cpu",
+                    "--max-samples",
+                    "2",
+                ],
+            ):
+                export_constellation.main()
+            self.assertTrue(constellation_path.is_file())
+
+            infer_path = root / "cgnn_infer.mat"
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "infer.py",
+                    "--input",
+                    str(inference_data_path),
+                    "--checkpoint",
+                    str(cgnn_run_dir / "best.pt"),
+                    "--model",
+                    "cgnn",
+                    "--output",
+                    str(infer_path),
+                    "--device",
+                    "cpu",
+                ],
+            ):
+                infer.main()
+            self.assertTrue(infer_path.is_file())
+
+            # 5. 从 CGNN 配置通过 --model bilstm 切回训练与评估 BiLSTM 模型。
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "train.py",
+                    "--data",
+                    str(data_path),
+                    "--config",
+                    str(cgnn_run_dir / "config.json"),
+                    "--model",
+                    "bilstm",
+                    "--output-dir",
+                    str(bilstm_run_dir),
+                    "--device",
+                    "cpu",
+                ],
+            ):
+                train.main()
+            val_bilstm_dir = root / "val_bilstm"
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "validate.py",
+                    "--data",
+                    str(data_path),
+                    "--checkpoint",
+                    str(bilstm_run_dir / "best.pt"),
+                    "--splits",
+                    str(bilstm_run_dir / "splits.npz"),
+                    "--model",
+                    "bilstm",
+                    "--output-dir",
+                    str(val_bilstm_dir),
+                    "--device",
+                    "cpu",
+                    "--num-workers",
+                    "0",
+                ],
+            ):
+                validate.main()
+            bilstm_summary = json.loads(
+                (val_bilstm_dir / "summary.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(bilstm_summary["architecture"], AXIAL_RBLSTM_ARCHITECTURE)
+
+            # 6. 验证参数统计脚本通过 --model 选择两套预设模型。
+            cgnn_stats = root / "cgnn_params.json"
+            bilstm_stats = root / "bilstm_params.json"
+            with patch.object(
+                sys, "argv", ["count_model_params.py", "--model", "cgnn", "--json", str(cgnn_stats)]
+            ):
+                count_model_params.main()
+            with patch.object(
+                sys, "argv", ["count_model_params.py", "--model", "bilstm", "--json", str(bilstm_stats)]
+            ):
+                count_model_params.main()
+            self.assertEqual(
+                json.loads(cgnn_stats.read_text(encoding="utf-8"))["architecture"],
+                LEGACY_CNN_ARCHITECTURE,
+            )
+            self.assertEqual(
+                json.loads(bilstm_stats.read_text(encoding="utf-8"))["architecture"],
+                AXIAL_RBLSTM_ARCHITECTURE,
+            )
 
 
 if __name__ == "__main__":

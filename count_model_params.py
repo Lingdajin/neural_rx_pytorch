@@ -17,7 +17,13 @@ from typing import Any
 
 from torch import nn
 
-from neural_rx_pytorch.receivers import build_receiver, get_model_architecture
+from neural_rx_pytorch.config import get_preset_config_path
+from neural_rx_pytorch.receivers import (
+    MODEL_CLI_CHOICES,
+    adapt_model_config,
+    build_receiver,
+    get_model_architecture,
+)
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent / "config" / "default_2x2.json"
 
@@ -58,12 +64,22 @@ def human_readable(count: int) -> str:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Count NeuralPDSCHReceiver parameters.")
+    """解析命令行参数并统计目标接收机模型的参数量及子模块占比。"""
+    parser = argparse.ArgumentParser(description="Count neural receiver parameters.")
     parser.add_argument(
         "--config",
         type=Path,
-        default=DEFAULT_CONFIG,
-        help="JSON file holding the 'model' section.",
+        default=None,
+        help="Optional JSON file holding the 'model' section; defaults to the preset for --model.",
+    )
+    parser.add_argument(
+        "--model",
+        "--architecture",
+        dest="model",
+        default=None,
+        choices=MODEL_CLI_CHOICES,
+        help="Model architecture switch: bilstm/lstm (rb_axial_bilstm_v1) or "
+        "cgnn/cnn (joint_dmrs_cgnn_v1).",
     )
     parser.add_argument(
         "--breakdown",
@@ -78,12 +94,17 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    model_config = load_model_config(args.config)
+    config_path = (
+        args.config if args.config is not None else get_preset_config_path(args.model)
+    )
+    model_config = load_model_config(config_path)
+    if args.model is not None:
+        model_config = adapt_model_config(model_config, args.model)
     model = build_receiver(model_config)
     total, trainable = count_parameters(model)
 
     print(f"Model        : {type(model).__name__} ({get_model_architecture(model)})")
-    print(f"Config       : {args.config}")
+    print(f"Config       : {config_path}")
     print("Configuration:")
     for key, value in model_config.items():
         print(f"  {key:<20}: {value}")
@@ -106,7 +127,8 @@ def main() -> None:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "model": type(model).__name__,
-            "config_path": str(args.config),
+            "architecture": get_model_architecture(model),
+            "config_path": str(config_path),
             "model_config": model_config,
             "total_parameters": total,
             "trainable_parameters": trainable,

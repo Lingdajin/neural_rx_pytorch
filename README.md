@@ -32,10 +32,10 @@ branches are skipped at inference and receive `None` gradients during training,
 and support **per-iteration shared readout deep supervision with free
 inference-time depth truncation**.
 
-| Architecture ID | Class & Module | Default Config Params | Core Backbone | Default Iterations | Architecture Diagram |
-| :--- | :--- | ---: | :--- | :---: | :--- |
-| `rb_axial_bilstm_v1` *(default)* | `AxialRBLSTMReceiver` (`neural_rx_pytorch/lstm_receiver.py`) | 1,018,737 (1.019 M) | Zero-Conv2d axial BiLSTM: `AxialPilotPropagator` → 65ch evidence → `TimeAxisBiLSTM` + RB-level `FrequencyRBBiLSTM` (12-SC tokens) + `PointwiseInterLayerBlock` | `num_blocks = 3` (`1..3` truncatable) | [doc/axial_rb_lstm_architecture.html](doc/axial_rb_lstm_architecture.html) |
-| `joint_dmrs_cgnn_v1` *(legacy-compatible)* | `NeuralPDSCHReceiver` (`neural_rx_pytorch/model.py`) | 334,005 (0.334 M) | Depthwise-separable dilated 2D Conv CGNN: `PilotEncoder` (`d=1,2,4`) → 63ch evidence → `ReceiverIteration` (`d=1,2,4,1,2,4`) | `num_iterations = 6` (`1..6` truncatable) | [doc/joint_dmrs_cgnn_architecture.html](doc/joint_dmrs_cgnn_architecture.html) |
+| Architecture ID | CLI `--model` Aliases | Preset Config | Class & Module | Default Config Params | Core Backbone | Default Iterations | Architecture Diagram |
+| :--- | :--- | :--- | :--- | ---: | :--- | :---: | :--- |
+| `rb_axial_bilstm_v1` *(default)* | `bilstm`, `lstm`, `rb_axial_bilstm_v1` | `config/default_2x2.json` | `AxialRBLSTMReceiver` (`neural_rx_pytorch/lstm_receiver.py`) | 1,018,737 (1.019 M) | Zero-Conv2d axial BiLSTM: `AxialPilotPropagator` → 65ch evidence → `TimeAxisBiLSTM` + RB-level `FrequencyRBBiLSTM` (12-SC tokens) + `PointwiseInterLayerBlock` | `num_blocks = 3` (`1..3` truncatable) | [doc/axial_rb_lstm_architecture.html](doc/axial_rb_lstm_architecture.html) |
+| `joint_dmrs_cgnn_v1` *(legacy-compatible)* | `cgnn`, `cnn`, `joint_dmrs_cgnn_v1` | `config/joint_dmrs_cgnn_2x2.json` | `NeuralPDSCHReceiver` (`neural_rx_pytorch/model.py`) | 334,005 (0.334 M) | Depthwise-separable dilated 2D Conv CGNN: `PilotEncoder` (`d=1,2,4`) → 63ch evidence → `ReceiverIteration` (`d=1,2,4,1,2,4`) | `num_iterations = 6` (`1..6` truncatable) | [doc/joint_dmrs_cgnn_architecture.html](doc/joint_dmrs_cgnn_architecture.html) |
 
 Key design highlights of the default `rb_axial_bilstm_v1` model:
 - **Strict arbitrary-bandwidth generalization (`1..275` RBs)**: fixed-scale pilot distances (`Δt/14`, `Δf/12`), periodic intra-RB subcarrier encoding (`k mod 12`), pointwise `LayerNorm`, `use_num_rbs_condition=false` by default, and `pack_padded_sequence` (with a mathematically equivalent contiguous fast path for homogeneous RB/symbol buckets) prevent padding pollution in both forward and backward passes.
@@ -44,9 +44,11 @@ Key design highlights of the default `rb_axial_bilstm_v1` model:
   - `ReceiverLoss` accumulates the multi-task masked loss across all iterations (default `loss.iteration_loss_reduction = "sum"`, also supporting `"mean"` and custom `loss.iteration_loss_weights`) and logs per-iteration losses `iter_1_loss..iter_T_loss` in `history.csv`.
   - At inference or evaluation (`model.eval()`), pass `num_iterations=k` (`1 <= k <= max_iterations`) in Python or `--num-iterations k` on the CLI to execute only the first `k` iterations, skip all subsequent blocks, and invoke the readout heads once at step `k`.
 
-Inspect exact parameter counts for any config:
+Inspect exact parameter counts for either model preset or any custom config:
 
 ```bash
+python count_model_params.py --model bilstm --breakdown
+python count_model_params.py --model cgnn --breakdown
 python count_model_params.py --config config/default_2x2.json --breakdown
 ```
 
@@ -92,12 +94,14 @@ python inspect_dataset.py --data dataset_h5/*.h5 --output dataset_report.json
 
 ## Train & Resume
 
-Default training uses `config/default_2x2.json` (`rb_axial_bilstm_v1`,
-`deep_supervision: true`, `iteration_loss_reduction: "sum"`, and dynamic RB
-bucketing with `max_rbs_per_batch: 2730`, `max_batch_size: 128`):
+Select either model via the `--model` (or `--architecture`) switch (`bilstm`/`lstm`/`rb_axial_bilstm_v1` or `cgnn`/`cnn`/`joint_dmrs_cgnn_v1`), or pass a preset/custom `--config` file directly. When `--config` is omitted, `--model` automatically loads the matching preset (`config/default_2x2.json` for `rb_axial_bilstm_v1`, `config/joint_dmrs_cgnn_2x2.json` for `joint_dmrs_cgnn_v1`, both using `deep_supervision: true`, `iteration_loss_reduction: "sum"`, and dynamic RB bucketing with `max_rbs_per_batch: 2730`, `max_batch_size: 128`). When both `--config` and `--model` are supplied, shared model hyperparameters are preserved while architecture-specific fields are adapted automatically.
 
 ```bash
-python train.py --data dataset_h5/*.h5 --output-dir runs/rb_lstm_2x2 --device cuda
+# Train default Axial RB BiLSTM model (rb_axial_bilstm_v1)
+python train.py --data dataset_h5/*.h5 --model bilstm --output-dir runs/rb_lstm_2x2 --device cuda
+
+# Train Dilated Conv CGNN model (joint_dmrs_cgnn_v1)
+python train.py --data dataset_h5/*.h5 --model cgnn --output-dir runs/cgnn_2x2 --device cuda
 ```
 
 Override dynamic RB budget or fixed batch settings from the CLI without editing
@@ -118,11 +122,10 @@ Outputs include `best.pt`, `last.pt`, `history.csv` (including
 `train_iter_1_loss..train_iter_T_loss` and `validation_iter_1_loss..validation_iter_T_loss`),
 `loss.png`, `config.json`, `splits.npz`, and `split_report.json`.
 
-Resume training from `last.pt`:
+Resume training from `last.pt` (if `--config` is omitted, the training config stored inside the checkpoint is loaded automatically; passing a mismatched `--model` raises an error):
 
 ```bash
 python train.py --data dataset_h5 --output-dir runs/rb_lstm_2x2 \
-  --config runs/rb_lstm_2x2/config.json \
   --resume runs/rb_lstm_2x2/last.pt --device cuda
 ```
 
@@ -131,20 +134,22 @@ Do not add, remove, or reorder dataset shards when resuming or evaluating:
 
 ## Validate and Test (Full Depth & Truncated Depth)
 
-Evaluate on the held-out validation or test split at full depth:
+Evaluate on the held-out validation or test split at full depth. Passing `--model` (`bilstm` or `cgnn`) selects and verifies the target model architecture against the checkpoint; if `--config` is omitted, the exact config saved inside `--checkpoint` is loaded automatically:
 
 ```bash
+# Evaluate BiLSTM checkpoint
 python validate.py --data dataset_h5 \
+  --model bilstm \
   --checkpoint runs/rb_lstm_2x2/best.pt \
   --splits runs/rb_lstm_2x2/splits.npz \
-  --config runs/rb_lstm_2x2/config.json \
-  --split validation --output-dir results/validation
+  --split validation --output-dir results/validation_bilstm
 
+# Evaluate CGNN checkpoint
 python validate.py --data dataset_h5 \
-  --checkpoint runs/rb_lstm_2x2/best.pt \
-  --splits runs/rb_lstm_2x2/splits.npz \
-  --config runs/rb_lstm_2x2/config.json \
-  --split test --output-dir results/test
+  --model cgnn \
+  --checkpoint runs/cgnn_2x2/best.pt \
+  --splits runs/cgnn_2x2/splits.npz \
+  --split test --output-dir results/test_cgnn
 ```
 
 Evaluate the **same checkpoint** at a truncated iteration depth
@@ -167,18 +172,20 @@ by feeding the logits back into the MATLAB decoder.
 
 ## Export Constellation Points
 
+`export_constellation.py` also supports `--model` (`bilstm`/`cgnn`) and automatic config loading from `--checkpoint` when `--config` is omitted:
+
 ```bash
 python export_constellation.py --data dataset_h5 \
+  --model bilstm \
   --checkpoint runs/rb_lstm_2x2/best.pt \
   --splits runs/rb_lstm_2x2/splits.npz \
-  --config runs/rb_lstm_2x2/config.json \
   --split test --output results/constellation.mat
 
 # Optional: truncate iteration depth during constellation export
 python export_constellation.py --data dataset_h5 \
-  --checkpoint runs/rb_lstm_2x2/best.pt \
-  --splits runs/rb_lstm_2x2/splits.npz \
-  --config runs/rb_lstm_2x2/config.json \
+  --model cgnn \
+  --checkpoint runs/cgnn_2x2/best.pt \
+  --splits runs/cgnn_2x2/splits.npz \
   --split test --num-iterations 2 --output results/constellation_iter2.mat
 ```
 
@@ -187,12 +194,12 @@ complex points, EVM percentages, and MCS/RB/layer metadata.
 
 ## Inference & Calling from MATLAB
 
-Run standalone inference from the CLI (full depth or truncated depth):
+Run standalone inference from the CLI (supports `--model` selection/verification, automatic config loading from `--checkpoint`, and `--num-iterations` truncation):
 
 ```bash
 python infer.py --input capture_infer.h5 \
+  --model bilstm \
   --checkpoint runs/rb_lstm_2x2/best.pt \
-  --config runs/rb_lstm_2x2/config.json \
   --output results/infer_out.mat --device cuda --num-iterations 2
 ```
 

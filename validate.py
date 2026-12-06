@@ -17,14 +17,18 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from neural_rx_pytorch.checkpoint import load_model_checkpoint
-from neural_rx_pytorch.config import load_config
+from neural_rx_pytorch.checkpoint import apply_model_checkpoint, load_checkpoint_file
+from neural_rx_pytorch.config import resolve_runtime_config
 from neural_rx_pytorch.data import MatlabH5Dataset, ResourceGridBatchSampler, padded_collate
 from neural_rx_pytorch.engine import MODEL_INPUTS, move_to_device
 from neural_rx_pytorch.losses import ReceiverLoss
 from neural_rx_pytorch.metrics import ReceiverMetricAccumulator
 from neural_rx_pytorch.model import lmmse_equalize
-from neural_rx_pytorch.receivers import build_receiver, get_model_architecture
+from neural_rx_pytorch.receivers import (
+    MODEL_CLI_CHOICES,
+    build_receiver,
+    get_model_architecture,
+)
 from neural_rx_pytorch.splits import load_splits
 
 
@@ -35,13 +39,28 @@ def parse_args() -> argparse.Namespace:
     """解析验证与测试评估命令行参数。
 
     Returns:
-        包含数据路径、检查点、划分文件、配置、目标划分名、输出目录及加载器参数的命名空间。
+        包含数据路径、检查点、划分文件、配置、模型选择开关、目标划分名、输出目录及
+        加载器参数的命名空间。
     """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", nargs="+", required=True)
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--splits", required=True)
-    parser.add_argument("--config", default=str(ROOT / "config" / "default_2x2.json"))
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Optional JSON config path; defaults to the config stored in --checkpoint "
+        "or the preset config for --model",
+    )
+    parser.add_argument(
+        "--model",
+        "--architecture",
+        dest="model",
+        default=None,
+        choices=MODEL_CLI_CHOICES,
+        help="Model architecture switch/verification: bilstm/lstm (rb_axial_bilstm_v1) or "
+        "cgnn/cnn (joint_dmrs_cgnn_v1)",
+    )
     parser.add_argument("--split", choices=("validation", "test"), default="validation")
     parser.add_argument("--output-dir", default=str(ROOT / "results" / "validation"))
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
@@ -67,7 +86,10 @@ def main() -> None:
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA unavailable; use --device cpu.")
     device = torch.device(args.device)
-    config = load_config(args.config)
+    checkpoint = load_checkpoint_file(args.checkpoint, device)
+    config = resolve_runtime_config(
+        args.config, model_name=args.model, checkpoint=checkpoint
+    )
     dataset = MatlabH5Dataset(
         args.data, max_bits_per_symbol=int(config["model"]["max_bits_per_symbol"])
     )
@@ -83,7 +105,7 @@ def main() -> None:
         collate_fn=padded_collate,
     )
     model = build_receiver(config["model"]).to(device)
-    checkpoint = load_model_checkpoint(args.checkpoint, model, device)
+    apply_model_checkpoint(checkpoint, model)
     max_iterations = int(getattr(model, "max_iterations", 1))
     used_iterations = (
         max_iterations if args.num_iterations is None else int(args.num_iterations)

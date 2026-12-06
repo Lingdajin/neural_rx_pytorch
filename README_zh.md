@@ -25,10 +25,10 @@ MATLAB 链路级 PDSCH 接收流程无缝协同。单个检查点即可覆盖多
 （训练时未命中分支梯度保持 `None`，推理时完全跳过未命中分支），并均支持**逐轮共享读出
 深监督与推理阶段自由截断迭代深度**：
 
-| 架构标识 (`architecture`) | 模型类与源码路径 | 默认配置参数量 | 核心骨干与特点 | 默认迭代轮次 | 交互式结构图 |
-| :--- | :--- | ---: | :--- | :---: | :--- |
-| `rb_axial_bilstm_v1`（默认主模型） | `AxialRBLSTMReceiver` (`neural_rx_pytorch/lstm_receiver.py`) | 1,018,737 (1.019 M) | 全程零 2D 卷积：`AxialPilotPropagator` → 65ch 增强证据 → `TimeAxisBiLSTM` + RB 级 `FrequencyRBBiLSTM`（12 子载波打包）+ `PointwiseInterLayerBlock` | `num_blocks = 3`（可截断至 `1..3` 轮） | [doc/axial_rb_lstm_architecture.html](doc/axial_rb_lstm_architecture.html) |
-| `joint_dmrs_cgnn_v1`（向后兼容模型） | `NeuralPDSCHReceiver` (`neural_rx_pytorch/model.py`) | 334,005 (0.334 M) | 深度可分离空洞 2D 卷积 CGNN：`PilotEncoder`（`d=1,2,4`）→ 63ch 增强证据 → `ReceiverIteration`（`d=1,2,4,1,2,4`） | `num_iterations = 6`（可截断至 `1..6` 轮） | [doc/joint_dmrs_cgnn_architecture.html](doc/joint_dmrs_cgnn_architecture.html) |
+| 架构标识 (`architecture`) | CLI `--model` 可选值 | 内置预设配置 | 模型类与源码路径 | 默认配置参数量 | 核心骨干与特点 | 默认迭代轮次 | 交互式结构图 |
+| :--- | :--- | :--- | :--- | ---: | :--- | :---: | :--- |
+| `rb_axial_bilstm_v1`（默认主模型） | `bilstm`、`lstm`、`rb_axial_bilstm_v1` | `config/default_2x2.json` | `AxialRBLSTMReceiver` (`neural_rx_pytorch/lstm_receiver.py`) | 1,018,737 (1.019 M) | 全程零 2D 卷积：`AxialPilotPropagator` → 65ch 增强证据 → `TimeAxisBiLSTM` + RB 级 `FrequencyRBBiLSTM`（12 子载波打包）+ `PointwiseInterLayerBlock` | `num_blocks = 3`（可截断至 `1..3` 轮） | [doc/axial_rb_lstm_architecture.html](doc/axial_rb_lstm_architecture.html) |
+| `joint_dmrs_cgnn_v1`（向后兼容模型） | `cgnn`、`cnn`、`joint_dmrs_cgnn_v1` | `config/joint_dmrs_cgnn_2x2.json` | `NeuralPDSCHReceiver` (`neural_rx_pytorch/model.py`) | 334,005 (0.334 M) | 深度可分离空洞 2D 卷积 CGNN：`PilotEncoder`（`d=1,2,4`）→ 63ch 增强证据 → `ReceiverIteration`（`d=1,2,4,1,2,4`） | `num_iterations = 6`（可截断至 `1..6` 轮） | [doc/joint_dmrs_cgnn_architecture.html](doc/joint_dmrs_cgnn_architecture.html) |
 
 ### 关键结构特性
 
@@ -38,9 +38,11 @@ MATLAB 链路级 PDSCH 接收流程无缝协同。单个检查点即可覆盖多
   - **全轮损失累加**：`ReceiverLoss` 对每一轮读出分别计算四项掩码损失（比特 BCE + 符号归一化 MSE + 理想信道监督 + 导频一致性）并默认等权累加（`loss.iteration_loss_reduction = "sum"`，亦支持 `"mean"` 与自定义 `loss.iteration_loss_weights`），同时在 `history.csv` 中记录每轮独立损失 `iter_1_loss..iter_T_loss`。
   - **推理/评估截断**：单次训练完成的大模型在 `eval()` 阶段可通过 Python 参数 `num_iterations=k`（`1 <= k <= max_iterations`）或命令行 `--num-iterations k` 自由截断迭代深度；截断后跳过所有后续迭代块，且仅在第 `k` 轮执行一次读出，按算力预算灵活权衡延迟与精度。
 
-查看任意配置文件的精确参数量与子模块占比：
+查看任一预设模型或自定义配置文件的精确参数量与子模块占比：
 
 ```bash
+python count_model_params.py --model bilstm --breakdown
+python count_model_params.py --model cgnn --breakdown
 python count_model_params.py --config config/default_2x2.json --breakdown
 ```
 
@@ -89,12 +91,14 @@ pip install -r requirements.txt
 python inspect_dataset.py --data dataset_h5/*.h5 --output dataset_report.json
 ```
 
-使用默认配置 `config/default_2x2.json` 启动训练（默认 `rb_axial_bilstm_v1`、开启
-`deep_supervision: true`、多轮损失 `sum` 累加，并按 `max_rbs_per_batch: 2730`、
-`max_batch_size: 128` 自动按 RB 分桶动态配批）：
+通过 `--model`（或 `--architecture`）开关在两套模型之间直接切换训练，或通过 `--config` 指定内置预设/自定义 JSON 配置。未传 `--config` 时，按 `--model` 自动加载对应内置预设（`bilstm`/`lstm`/`rb_axial_bilstm_v1` → `config/default_2x2.json`；`cgnn`/`cnn`/`joint_dmrs_cgnn_v1` → `config/joint_dmrs_cgnn_2x2.json`，均默认开启 `deep_supervision: true`、多轮损失 `sum` 累加以及 `max_rbs_per_batch: 2730`、`max_batch_size: 128` 动态 RB 分桶配批）；同时传入 `--config` 与 `--model` 时，会自动保留公共超参并适配目标架构专有字段：
 
 ```bash
-python train.py --data dataset_h5/*.h5 --output-dir runs/rb_lstm_2x2 --device cuda
+# 训练默认双轴纯 BiLSTM 模型（rb_axial_bilstm_v1）
+python train.py --data dataset_h5/*.h5 --model bilstm --output-dir runs/rb_lstm_2x2 --device cuda
+
+# 训练空洞卷积 CGNN 模型（joint_dmrs_cgnn_v1）
+python train.py --data dataset_h5/*.h5 --model cgnn --output-dir runs/cgnn_2x2 --device cuda
 ```
 
 通过命令行灵活覆盖动态 RB 预算或固定批大小（无需修改 JSON）：
@@ -121,30 +125,31 @@ python train.py --data dataset_h5 --output-dir runs/rb_lstm_2x2 \
 - `splits.npz` 与 `split_report.json`：带数据集指纹的固定划分及各场景样本统计；
 - `config.json`：本次训练配置副本。
 
-断点续训命令（续训与评估时切勿增删或重排数据分片）：
+断点续训命令（续训与评估时切勿增删或重排数据分片；省去 `--config` 时会自动读取检查点内保存的原训练配置，若显式指定与检查点冲突的 `--model` 会立即报错拦截）：
 
 ```bash
 python train.py --data dataset_h5 --output-dir runs/rb_lstm_2x2 \
-  --config runs/rb_lstm_2x2/config.json \
   --resume runs/rb_lstm_2x2/last.pt --device cuda
 ```
 
-## 5. 验证与测试（支持自由截断迭代深度）
+## 5. 验证与测试（支持模型选择与自由截断迭代深度）
 
-全深度评估验证集 / 测试集：
+全深度评估验证集 / 测试集。可通过 `--model`（`bilstm` 或 `cgnn`）显式指定并校验待评估的模型架构；未传 `--config` 时会自动读取 `--checkpoint` 中保存的完整训练配置：
 
 ```bash
+# 评估双轴纯 BiLSTM 检查点
 python validate.py --data dataset_h5 \
+  --model bilstm \
   --checkpoint runs/rb_lstm_2x2/best.pt \
   --splits runs/rb_lstm_2x2/splits.npz \
-  --config runs/rb_lstm_2x2/config.json \
-  --split validation --output-dir results/validation
+  --split validation --output-dir results/validation_bilstm
 
+# 评估空洞卷积 CGNN 检查点
 python validate.py --data dataset_h5 \
-  --checkpoint runs/rb_lstm_2x2/best.pt \
-  --splits runs/rb_lstm_2x2/splits.npz \
-  --config runs/rb_lstm_2x2/config.json \
-  --split test --output-dir results/test
+  --model cgnn \
+  --checkpoint runs/cgnn_2x2/best.pt \
+  --splits runs/cgnn_2x2/splits.npz \
+  --split test --output-dir results/test_cgnn
 ```
 
 使用**同一个已训练检查点**自由截断迭代深度（例如对 3 块 `rb_axial_bilstm_v1` 截断至 1 轮
@@ -167,19 +172,21 @@ coded BER、精确误码数/总比特数、零误码 95% 置信上界及神经/�
 
 ## 6. 导出 EVM 与星座点
 
+`export_constellation.py` 同样支持 `--model`（`bilstm`/`cgnn`）开关，并在省去 `--config` 时自动加载检查点内嵌配置：
+
 ```bash
-# 全深度导出
+# 全深度导出（BiLSTM）
 python export_constellation.py --data dataset_h5 \
+  --model bilstm \
   --checkpoint runs/rb_lstm_2x2/best.pt \
   --splits runs/rb_lstm_2x2/splits.npz \
-  --config runs/rb_lstm_2x2/config.json \
   --split test --output results/constellation.mat
 
-# 截断迭代深度导出（示例：仅运行前 2 轮）
+# 截断迭代深度导出（示例：对 CGNN 仅运行前 2 轮）
 python export_constellation.py --data dataset_h5 \
-  --checkpoint runs/rb_lstm_2x2/best.pt \
-  --splits runs/rb_lstm_2x2/splits.npz \
-  --config runs/rb_lstm_2x2/config.json \
+  --model cgnn \
+  --checkpoint runs/cgnn_2x2/best.pt \
+  --splits runs/cgnn_2x2/splits.npz \
   --split test --num-iterations 2 --output results/constellation_iter2.mat
 ```
 
@@ -187,12 +194,12 @@ python export_constellation.py --data dataset_h5 \
 
 ## 7. 推理与 MATLAB 调用
 
-命令行直接执行推理（可通过 `--num-iterations` 自由指定截断深度）：
+命令行直接执行推理（支持 `--model` 指定/校验模型架构、省去 `--config` 时自动读取检查点内嵌配置，以及 `--num-iterations` 自由指定截断深度）：
 
 ```bash
 python infer.py --input capture_infer.h5 \
+  --model bilstm \
   --checkpoint runs/rb_lstm_2x2/best.pt \
-  --config runs/rb_lstm_2x2/config.json \
   --output results/infer_out.mat --device cuda --num-iterations 2
 ```
 

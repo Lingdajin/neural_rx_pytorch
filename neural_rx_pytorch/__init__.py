@@ -5,16 +5,21 @@
 （``NeuralPDSCHReceiver``）以及架构工厂工具，供训练、验证与推理脚本统一导入。
 """
 
-from .config import load_config
+from .config import get_preset_config_path, load_config, resolve_runtime_config
 from .data import MatlabH5Dataset, ResourceGridBatchSampler, padded_collate
 from .lstm_receiver import AXIAL_RBLSTM_ARCHITECTURE, AxialRBLSTMReceiver
 from .model import NeuralPDSCHReceiver
 from .receivers import (
     DEFAULT_ARCHITECTURE,
     LEGACY_CNN_ARCHITECTURE,
+    MODEL_ALIASES,
+    MODEL_CLI_CHOICES,
     SUPPORTED_ARCHITECTURES,
+    adapt_model_config,
     build_receiver,
+    default_model_config,
     get_model_architecture,
+    normalize_architecture,
     resolve_architecture,
 )
 
@@ -23,13 +28,20 @@ __all__ = [
     "AxialRBLSTMReceiver",
     "DEFAULT_ARCHITECTURE",
     "LEGACY_CNN_ARCHITECTURE",
+    "MODEL_ALIASES",
+    "MODEL_CLI_CHOICES",
     "MatlabH5Dataset",
     "NeuralPDSCHReceiver",
     "ResourceGridBatchSampler",
     "SUPPORTED_ARCHITECTURES",
+    "adapt_model_config",
     "build_receiver",
+    "default_model_config",
     "get_model_architecture",
+    "get_preset_config_path",
     "load_config",
+    "normalize_architecture",
     "padded_collate",
     "resolve_architecture",
+    "resolve_runtime_config",
 ]
