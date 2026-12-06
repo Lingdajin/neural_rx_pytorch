@@ -20,6 +20,7 @@ from neural_rx_pytorch.data import (
     ResourceGridBatchSampler,
     padded_collate,
 )
+from neural_rx_pytorch.engine import calibrate_max_rbs_per_batch, run_epoch
 from neural_rx_pytorch.losses import ReceiverLoss
 from neural_rx_pytorch.lstm_receiver import (
     AXIAL_RBLSTM_ARCHITECTURE,
@@ -1836,6 +1837,225 @@ class ReceiverSmokeTest(unittest.TestCase):
                 json.loads(bilstm_stats.read_text(encoding="utf-8"))["architecture"],
                 AXIAL_RBLSTM_ARCHITECTURE,
             )
+
+    def test_dynamic_batch_sampler_symbol_buckets_and_budget_updates(self) -> None:
+        """验证混符号分片按 (S, RB) 精确分桶、动态预算调整及 CGNN 预设配批档位。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shard_s4 = root / "s4.h5"
+            shard_s8 = root / "s8.h5"
+            create_dataset(shard_s4, axis_order="python")
+
+            # 构造 S=8 的第二个分片，与 S=4 分片联合加载，验证按 (num_symbols, num_rbs) 分桶。
+            with h5py.File(shard_s4, "r") as src, h5py.File(shard_s8, "w") as dst:
+                dst.attrs["axis_order"] = "python"
+                for name, ds in src.items():
+                    data = ds[()]
+                    if data.ndim >= 4:
+                        data = np.concatenate([data, data], axis=1)
+                    dst.create_dataset(name, data=data)
+
+            dataset = MatlabH5Dataset([shard_s4, shard_s8], max_bits_per_symbol=4)
+            try:
+                indices = np.arange(len(dataset), dtype=np.int64)
+                sampler = ResourceGridBatchSampler(
+                    dataset,
+                    indices,
+                    batch_size=16,
+                    shuffle=False,
+                    max_rbs_per_batch=4,
+                    max_batch_size=8,
+                )
+                # S=8 为最大符号数（参考尺度），S=4 折算后应获得 2 倍批大小。
+                self.assertEqual(sampler.max_symbols, 8)
+                self.assertEqual(sampler.bucket_batch_size(2, num_symbols=8), 2)
+                self.assertEqual(sampler.bucket_batch_size(2, num_symbols=4), 4)
+                self.assertEqual(sampler.bucket_batch_size(1, num_symbols=8), 4)
+                self.assertEqual(sampler.bucket_batch_size(1, num_symbols=4), 8)
+
+                batches = list(sampler)
+                self.assertEqual(len(batches), len(sampler))
+                self.assertEqual(sorted(i for b in batches for i in b), indices.tolist())
+                # 同一批次内所有样本的 OFDM 符号数与 RB 数均须一致，不发生跨符号补零。
+                for batch in batches:
+                    shapes = {
+                        (int(dataset[i]["rx_grid"].shape[0]), int(dataset.metadata["num_rbs"][i]))
+                        for i in batch
+                    }
+                    self.assertEqual(len(shapes), 1)
+
+                # 验证运行期动态更新与按比例退避预算。
+                sampler.update_budget(max_rbs_per_batch=2)
+                self.assertEqual(sampler.bucket_batch_size(2, num_symbols=8), 1)
+                self.assertEqual(sampler.bucket_batch_size(2, num_symbols=4), 2)
+                scaled = sampler.scale_budget(0.5)
+                self.assertEqual(scaled, 1)
+                self.assertEqual(sampler.max_rbs_per_batch, 1)
+
+                # 验证 CGNN 预设配置 (max_rbs_per_batch=1200, cap=128) 在五档 RB 上安全映射。
+                cgnn_cfg = load_config(get_preset_config_path("cgnn"))
+                self.assertEqual(cgnn_cfg["training"]["max_rbs_per_batch"], 1200)
+                cgnn_sampler = ResourceGridBatchSampler(
+                    dataset,
+                    indices,
+                    batch_size=int(cgnn_cfg["training"]["batch_size"]),
+                    shuffle=False,
+                    max_rbs_per_batch=int(cgnn_cfg["training"]["max_rbs_per_batch"]),
+                    max_batch_size=int(cgnn_cfg["training"]["max_batch_size"]),
+                )
+                expected_cgnn = {10: 120, 52: 23, 106: 11, 132: 9, 273: 4}
+                for num_rbs, expected_bs in expected_cgnn.items():
+                    self.assertEqual(cgnn_sampler.bucket_batch_size(num_rbs), expected_bs)
+            finally:
+                dataset.close()
+
+    def test_oom_recovery_micro_batch_split_and_exact_metrics(self) -> None:
+        """验证 run_epoch 在触发 OOM 时自动微批次拆分梯度累计，且不重复统计指标。"""
+        torch.manual_seed(7)
+        base_model = NeuralPDSCHReceiver(
+            max_bits_per_symbol=4,
+            hidden_channels=8,
+            condition_channels=4,
+            pilot_channels=4,
+            num_iterations=1,
+            max_num_rbs=2,
+            supported_qm=[2, 4],
+            deep_supervision=True,
+        )
+
+        class OOMInjectedWrapper(torch.nn.Module):
+            """在批次大小大于阈值时模拟 CUDA OOM 的包装模型。"""
+
+            def __init__(self, inner: torch.nn.Module, max_allowed_bs: int) -> None:
+                super().__init__()
+                self.inner = inner
+                self.max_allowed_bs = max_allowed_bs
+                self.seen_batch_sizes: list[int] = []
+
+            def forward(self, rx_grid: torch.Tensor, *args, **kwargs):
+                bs = int(rx_grid.shape[0])
+                self.seen_batch_sizes.append(bs)
+                if bs > self.max_allowed_bs:
+                    raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
+                return self.inner(rx_grid, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            data_path = Path(temporary) / "synthetic.h5"
+            create_dataset(data_path)
+            dataset = MatlabH5Dataset(data_path, max_bits_per_symbol=4)
+            try:
+                # 仅取相同 num_rbs=2 的 6 个样本，构造批大小为 4 与 2 的加载器。
+                rb2_indices = np.where(dataset.metadata["num_rbs"] == 2)[0]
+                sampler = ResourceGridBatchSampler(
+                    dataset, rb2_indices, batch_size=4, shuffle=False
+                )
+                loader = DataLoader(dataset, batch_sampler=sampler, collate_fn=padded_collate)
+                criterion = ReceiverLoss()
+
+                # 先在无 OOM 模式下记录评估期精确总比特数作基线对照。
+                ref_metrics = run_epoch(
+                    base_model,
+                    loader,
+                    criterion,
+                    torch.device("cpu"),
+                    oom_recovery=False,
+                )
+
+                # 启用 OOM 注入：B=4 失败后自动拆分为 micro_bs=2 梯度累计并完成训练。
+                wrapped = OOMInjectedWrapper(base_model, max_allowed_bs=2)
+                optimizer = torch.optim.AdamW(wrapped.parameters(), lr=1e-3)
+                oom_state: dict[str, int] = {}
+                train_metrics = run_epoch(
+                    wrapped,
+                    loader,
+                    criterion,
+                    torch.device("cpu"),
+                    optimizer=optimizer,
+                    oom_recovery=True,
+                    oom_state=oom_state,
+                )
+                self.assertEqual(oom_state["oom_events"], 1)
+                self.assertEqual(oom_state["recommended_max_rbs"], 4)
+                self.assertEqual(train_metrics["bit_count"], ref_metrics["bit_count"])
+                self.assertIn(4, wrapped.seen_batch_sizes)
+                self.assertIn(2, wrapped.seen_batch_sizes)
+                self.assertTrue(np.isfinite(train_metrics["loss"]))
+            finally:
+                dataset.close()
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable for VRAM calibration test")
+    def test_cuda_vram_calibration_clamps_cgnn_budget(self) -> None:
+        """验证 CUDA 显存探测可准确识别 CGNN 显存开销、自动钳位过高预算且不修改权重。"""
+        device = torch.device("cuda")
+        cfg = load_config(get_preset_config_path("cgnn"))
+        model = build_receiver(cfg["model"]).to(device)
+        criterion = ReceiverLoss(**cfg["loss"])
+        before_weights = [param.detach().clone() for param in model.parameters()]
+
+        report = calibrate_max_rbs_per_batch(
+            model,
+            criterion,
+            device,
+            max_num_rbs=273,
+            num_symbols=14,
+            configured_max_rbs=2730,
+            amp_enabled=True,
+            vram_budget_fraction=0.80,
+        )
+        # 探测不得修改任何模型权重，且结束后不应残留梯度。
+        for before, after in zip(before_weights, model.parameters()):
+            torch.testing.assert_close(before, after)
+            self.assertIsNone(after.grad)
+        self.assertGreater(report["mb_per_rb"], 10.0)
+        self.assertGreaterEqual(report["max_rbs_per_batch"], 1)
+        if report["total_gb"] <= 40.0:
+            self.assertTrue(report["clamped"])
+            self.assertLess(report["max_rbs_per_batch"], 2730)
+
+        # 用校准后得到的 273-RB 批大小真实跑一步前向+反传，验证不发生 OOM。
+        bs_273 = max(1, int(report["max_rbs_per_batch"]) // 273)
+        subcarriers = 273 * 12
+        rx = torch.randn(bs_273, 14, subcarriers, 2, 2, device=device)
+        dmrs = torch.zeros(bs_273, 14, subcarriers, 2, 2, device=device)
+        dmrs_mask = torch.zeros(bs_273, 14, subcarriers, 2, dtype=torch.bool, device=device)
+        dmrs_mask[:, [2, 11], 0::2, 0] = True
+        dmrs_mask[:, [2, 11], 1::2, 1] = True
+        dmrs[..., 0][dmrs_mask] = 1.0
+        data_mask = ~dmrs_mask
+        batch = {
+            "rx_grid": rx,
+            "dmrs_grid": dmrs,
+            "dmrs_mask": dmrs_mask,
+            "data_mask": data_mask,
+            "tx_symbols": torch.randn(bs_273, 14, subcarriers, 2, 2, device=device),
+            "coded_bits": torch.randint(0, 2, (bs_273, 14, subcarriers, 2, 10), device=device).float(),
+            "ideal_channel": torch.randn(bs_273, 14, subcarriers, 2, 2, 2, device=device),
+            "qm": torch.tensor(
+                [[2, 4, 6, 8, 10][i % 5] for i in range(bs_273)],
+                dtype=torch.long,
+                device=device,
+            ),
+            "code_rate": torch.full((bs_273,), 0.5, device=device),
+            "num_rbs": torch.full((bs_273,), 273, dtype=torch.long, device=device),
+            "noise_var": torch.full((bs_273,), 0.05, device=device),
+        }
+        model.train()
+        with torch.autocast("cuda", dtype=torch.float16, enabled=True):
+            outputs = model(
+                batch["rx_grid"],
+                batch["dmrs_grid"],
+                batch["dmrs_mask"],
+                batch["noise_var"],
+                batch["data_mask"],
+                batch["qm"],
+                batch["code_rate"],
+                batch["num_rbs"],
+            )
+            loss = criterion(outputs, batch)["loss"]
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+        model.zero_grad(set_to_none=True)
+        torch.cuda.empty_cache()
 
 
 if __name__ == "__main__":

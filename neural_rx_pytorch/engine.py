@@ -1,8 +1,9 @@
-"""训练与验证共用的单轮（Epoch）前向、反传与指标累计引擎。
+"""训练与验证共用的单轮（Epoch）前向、反传、显存校准与指标累计引擎。
 
 定义神经接收机前向输入键顺序 ``MODEL_INPUTS``，严禁将 ``channel_est`` 或
 ``ideal_channel`` 传入网络前向；``channel_est`` 仅在缺少 ``traditional_eq`` 时作为
-诊断性 LMMSE 基线用于指标对比。
+诊断性 LMMSE 基线用于指标对比。同时提供启动前 GPU 显存预算校准函数
+``calibrate_max_rbs_per_batch`` 与运行期 CUDA OOM 自动微批次拆分回退机制。
 """
 
 from __future__ import annotations
@@ -28,6 +29,9 @@ MODEL_INPUTS = (
     "num_rbs",
 )
 
+# 多 RB 桶混训与混合调制稀疏路由场景下的经验分配器碎片冗余系数（实测约 1.18x）。
+DEFAULT_VRAM_FRAGMENTATION_FACTOR = 1.18
+
 
 def move_to_device(batch: dict[str, Tensor], device: torch.device) -> dict[str, Tensor]:
     """将批次字典中的所有张量异步传输到目标计算设备。
@@ -42,6 +46,368 @@ def move_to_device(batch: dict[str, Tensor], device: torch.device) -> dict[str, 
     return {name: value.to(device, non_blocking=True) for name, value in batch.items()}
 
 
+def _is_cuda_oom(error: BaseException) -> bool:
+    """判断异常是否为 CUDA 显存溢出（Out Of Memory）错误。"""
+    if isinstance(error, torch.OutOfMemoryError):
+        return True
+    return isinstance(error, RuntimeError) and "out of memory" in str(error).lower()
+
+
+def _slice_batch(batch: dict[str, Tensor], start: int, end: int) -> dict[str, Tensor]:
+    """沿批次首维切出 ``[start, end)`` 范围内的微批次张量字典。"""
+    return {name: value[start:end] for name, value in batch.items()}
+
+
+def _build_probe_batch(
+    model: nn.Module,
+    device: torch.device,
+    batch_size: int,
+    num_symbols: int,
+    num_rbs: int,
+    has_ideal_channel: bool,
+) -> dict[str, Tensor]:
+    """构造不依赖真实数据集的最小合法合成批次，用于启动前单步显存探测。"""
+    subcarriers = num_rbs * 12
+    max_bits = int(getattr(model, "max_bits_per_symbol", 10))
+    supported_qm = tuple(int(v) for v in getattr(model, "supported_qm", (2, 4, 6, 8, 10)))
+    rx_grid = torch.randn(batch_size, num_symbols, subcarriers, 2, 2, device=device)
+    dmrs_grid = torch.zeros(batch_size, num_symbols, subcarriers, 2, 2, device=device)
+    dmrs_mask = torch.zeros(
+        batch_size, num_symbols, subcarriers, 2, dtype=torch.bool, device=device
+    )
+    # 模拟常规 5G NR 双符号 Comb-2 正交 DM-RS，满足每层非空且与数据掩码互斥约束。
+    pilot_symbols = [2, 11] if num_symbols >= 12 else [min(1, num_symbols - 1)]
+    dmrs_mask[:, pilot_symbols, 0::2, 0] = True
+    dmrs_mask[:, pilot_symbols, 1::2, 1] = True
+    dmrs_grid[..., 0][dmrs_mask] = 1.0
+    data_mask = ~dmrs_mask
+
+    qm_values = [supported_qm[index % len(supported_qm)] for index in range(batch_size)]
+    batch: dict[str, Tensor] = {
+        "rx_grid": rx_grid,
+        "dmrs_grid": dmrs_grid,
+        "dmrs_mask": dmrs_mask,
+        "data_mask": data_mask,
+        "tx_symbols": torch.randn(batch_size, num_symbols, subcarriers, 2, 2, device=device),
+        "coded_bits": torch.randint(
+            0, 2, (batch_size, num_symbols, subcarriers, 2, max_bits), device=device
+        ).float(),
+        "qm": torch.tensor(qm_values, dtype=torch.long, device=device),
+        "code_rate": torch.full((batch_size,), 0.5, dtype=torch.float32, device=device),
+        "num_rbs": torch.full((batch_size,), num_rbs, dtype=torch.long, device=device),
+        "noise_var": torch.full((batch_size,), 0.05, dtype=torch.float32, device=device),
+    }
+    if has_ideal_channel:
+        batch["ideal_channel"] = torch.randn(
+            batch_size, num_symbols, subcarriers, 2, 2, 2, device=device
+        )
+    return batch
+
+
+def _probe_single_step_bytes(
+    model: nn.Module,
+    criterion: nn.Module,
+    device: torch.device,
+    probe_bs: int,
+    num_symbols: int,
+    probe_rbs: int,
+    amp_enabled: bool,
+    has_ideal_channel: bool,
+) -> tuple[int, int]:
+    """在独立作用域内执行单步前向与反传探测，返回分配峰值增量与预留峰值增量（字节）。"""
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+    baseline_alloc = torch.cuda.memory_allocated(device)
+    baseline_reserved = torch.cuda.memory_reserved(device)
+    torch.cuda.reset_peak_memory_stats(device)
+
+    probe_batch = _build_probe_batch(
+        model, device, probe_bs, num_symbols, probe_rbs, has_ideal_channel
+    )
+    model.zero_grad(set_to_none=True)
+    with torch.enable_grad():
+        with torch.autocast(
+            device_type="cuda",
+            dtype=torch.float16,
+            enabled=amp_enabled,
+        ):
+            outputs = model(*(probe_batch[name] for name in MODEL_INPUTS))
+            losses = criterion(outputs, probe_batch)
+        losses["loss"].backward()
+    torch.cuda.synchronize(device)
+    peak_alloc_delta = max(1, torch.cuda.max_memory_allocated(device) - baseline_alloc)
+    peak_reserved_delta = max(
+        1, torch.cuda.max_memory_reserved(device) - baseline_reserved
+    )
+    model.zero_grad(set_to_none=True)
+    del outputs, losses, probe_batch
+    return peak_alloc_delta, peak_reserved_delta
+
+
+def calibrate_max_rbs_per_batch(
+    model: nn.Module,
+    criterion: nn.Module,
+    device: torch.device,
+    *,
+    max_num_rbs: int,
+    num_symbols: int = 14,
+    configured_max_rbs: int | None = None,
+    amp_enabled: bool = True,
+    vram_budget_fraction: float = 0.80,
+    fragmentation_factor: float = DEFAULT_VRAM_FRAGMENTATION_FACTOR,
+    has_ideal_channel: bool = True,
+) -> dict[str, Any]:
+    """基于真实 GPU 剩余显存与单步前向/反传探测，自动校准安全的 ``max_rbs_per_batch``。
+
+    探测过程仅在临时隔离的随机数状态下执行一次合成前向与反向传播，随后立即清空梯度，
+    不更新模型权重、优化器动量或 ``GradScaler`` 状态。当配置值超过实测安全预算时自动
+    向下钳位，避免不同模型架构（例如 CGNN 约 17–20 MB/RB 与 BiLSTM 约 9–10 MB/RB）
+    或不同显存规格 GPU 上发生 OOM。
+
+    Args:
+        model: 已部署至 ``device`` 的神经接收机模型实例。
+        criterion: 训练损失模块（含深监督配置）。
+        device: 训练执行设备；非 CUDA 设备直接返回配置预算，不执行探测。
+        max_num_rbs: 训练集中出现的最大 RB 数量，用于确定探测带宽。
+        num_symbols: 训练集中出现的最大 OFDM 符号数（常规 5G NR 为 14）。
+        configured_max_rbs: 配置文件或命令行传入的上限预算；为 ``None`` 或 ``0`` 时
+            完全采用探测得到的最大安全预算。
+        amp_enabled: 是否启用 CUDA float16 自动混合精度。
+        vram_budget_fraction: 允许分配给训练激活与工作区的可用显存占比，须在 ``(0.1, 0.95]``。
+        fragmentation_factor: 针对多 RB 桶切换与混调制路由的分配器碎片安全系数（默认 1.18）。
+        has_ideal_channel: 训练是否包含 ``ideal_channel`` 辅助监督损失。
+
+    Returns:
+        包含 ``max_rbs_per_batch``、``probed_max_rbs``、``mb_per_rb``、``free_gb``、
+        ``total_gb``、``probe_rbs``、``probe_batch_size`` 及 ``clamped`` 的诊断字典。
+
+    Raises:
+        ValueError: ``max_num_rbs``、``num_symbols`` 或 ``vram_budget_fraction`` 非法时抛出。
+    """
+    if max_num_rbs <= 0:
+        raise ValueError("max_num_rbs must be positive.")
+    if num_symbols <= 0:
+        raise ValueError("num_symbols must be positive.")
+    if not (0.1 < vram_budget_fraction <= 0.95):
+        raise ValueError("vram_budget_fraction must be in (0.1, 0.95].")
+    if fragmentation_factor < 1.0:
+        raise ValueError("fragmentation_factor must be >= 1.0.")
+
+    if device.type != "cuda":
+        fallback = (
+            int(configured_max_rbs)
+            if configured_max_rbs is not None and configured_max_rbs > 0
+            else int(max_num_rbs)
+        )
+        return {
+            "max_rbs_per_batch": fallback,
+            "probed_max_rbs": fallback,
+            "mb_per_rb": 0.0,
+            "free_gb": 0.0,
+            "total_gb": 0.0,
+            "probe_rbs": int(max_num_rbs),
+            "probe_batch_size": 1,
+            "clamped": False,
+        }
+
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+    free_bytes, total_bytes = torch.cuda.mem_get_info(device)
+
+    # 预估尚未初始化的 AdamW 一阶/二阶动量显存与 cuDNN/运行时工作区保留空间。
+    param_bytes = sum(
+        parameter.numel() * parameter.element_size()
+        for parameter in model.parameters()
+        if parameter.requires_grad
+    )
+    optimizer_state_bytes = 2 * param_bytes
+    workspace_reserve = min(int(free_bytes * 0.05), 512 * 1024 * 1024)
+    usable_bytes = max(
+        1,
+        int(free_bytes * vram_budget_fraction) - optimizer_state_bytes - workspace_reserve,
+    )
+
+    was_training = model.training
+    model.train(True)
+    probe_rbs = int(max_num_rbs)
+    # 窄带数据集采用 batch_size=2 以同时覆盖混调制路由开销；宽带采用 1 保证小显存卡也能探测成功。
+    probe_bs = 2 if probe_rbs <= 32 else 1
+    peak_alloc_delta = 0
+    peak_reserved_delta = 0
+
+    try:
+        with torch.random.fork_rng(devices=[device]):
+            while True:
+                oom_hit = False
+                try:
+                    peak_alloc_delta, peak_reserved_delta = _probe_single_step_bytes(
+                        model,
+                        criterion,
+                        device,
+                        probe_bs,
+                        int(num_symbols),
+                        probe_rbs,
+                        amp_enabled,
+                        has_ideal_channel,
+                    )
+                except RuntimeError as error:
+                    if not _is_cuda_oom(error):
+                        raise
+                    oom_hit = True
+                if not oom_hit:
+                    break
+                # 离开 except 后再清缓存，确保失败探测的局部张量引用已被释放。
+                model.zero_grad(set_to_none=True)
+                torch.cuda.empty_cache()
+                if probe_bs > 1:
+                    probe_bs = 1
+                elif probe_rbs > 1:
+                    probe_rbs = max(1, probe_rbs // 2)
+                else:
+                    raise RuntimeError(
+                        "CUDA OOM even at probe_rbs=1, batch_size=1; insufficient GPU memory."
+                    )
+    finally:
+        model.zero_grad(set_to_none=True)
+        model.train(was_training)
+        torch.cuda.empty_cache()
+
+    effective_peak_bytes = max(
+        peak_alloc_delta * fragmentation_factor, float(peak_reserved_delta)
+    )
+    bytes_per_rb = max(1.0, effective_peak_bytes / float(probe_bs * probe_rbs))
+    probed_max_rbs = max(1, int(usable_bytes // bytes_per_rb))
+
+    has_configured_cap = configured_max_rbs is not None and int(configured_max_rbs) > 0
+    if has_configured_cap:
+        final_budget = min(int(configured_max_rbs), probed_max_rbs)
+        clamped = final_budget < int(configured_max_rbs)
+    else:
+        final_budget = probed_max_rbs
+        clamped = False
+
+    return {
+        "max_rbs_per_batch": int(final_budget),
+        "probed_max_rbs": int(probed_max_rbs),
+        "mb_per_rb": bytes_per_rb / (1024.0 * 1024.0),
+        "free_gb": free_bytes / (1024.0 ** 3),
+        "total_gb": total_bytes / (1024.0 ** 3),
+        "probe_rbs": int(probe_rbs),
+        "probe_batch_size": int(probe_bs),
+        "clamped": bool(clamped),
+    }
+
+
+def _resolve_baseline(
+    batch: dict[str, Tensor], training: bool
+) -> Tensor | None:
+    """获取用于 EVM 对比的传统均衡参考；训练阶段跳过现算 LMMSE 以降低额外开销。"""
+    baseline = batch.get("traditional_eq")
+    if not training and baseline is None and "channel_est" in batch:
+        from .model import lmmse_equalize
+
+        baseline = lmmse_equalize(
+            batch["rx_grid"],
+            batch["channel_est"],
+            batch["noise_var"],
+            batch["data_mask"].any(dim=-1),
+        )
+    return baseline
+
+
+def _execute_batch_step(
+    model: nn.Module,
+    batch: dict[str, Tensor],
+    criterion: nn.Module,
+    device: torch.device,
+    *,
+    training: bool,
+    optimizer: torch.optim.Optimizer | None,
+    scaler: torch.amp.GradScaler | None,
+    gradient_clip_norm: float,
+    amp_enabled: bool,
+    forward_kwargs: dict[str, Any],
+    micro_batch_size: int,
+) -> ReceiverMetricAccumulator:
+    """按指定微批大小执行单个批次的前向、反传、优化器步进并汇总该批指标。
+
+    当 ``micro_batch_size < total_bs`` 时，采用样本数加权的梯度累计等价拆分原始大批次，
+    每个微批次结束后立即释放 GPU 激活引用，显著降低峰值显存占用。
+    """
+    total_bs = int(batch["rx_grid"].shape[0])
+    batch_accumulator = ReceiverMetricAccumulator()
+    autocast_enabled = amp_enabled and device.type == "cuda"
+
+    if training:
+        assert optimizer is not None
+        optimizer.zero_grad(set_to_none=True)
+
+    if micro_batch_size >= total_bs:
+        device_batch = move_to_device(batch, device)
+        with torch.autocast(
+            device_type=device.type,
+            dtype=torch.float16,
+            enabled=autocast_enabled,
+        ):
+            outputs = model(
+                *(device_batch[name] for name in MODEL_INPUTS), **forward_kwargs
+            )
+            losses = criterion(outputs, device_batch)
+        if training:
+            if scaler is not None and scaler.is_enabled():
+                scaler.scale(losses["loss"]).backward()
+                # 先反缩放梯度再做范数裁剪，确保阈值按真实梯度尺度生效。
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clip_norm)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                losses["loss"].backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clip_norm)
+                optimizer.step()
+        with torch.no_grad():
+            baseline = _resolve_baseline(device_batch, training)
+            batch_accumulator.update(losses, outputs, device_batch, baseline)
+        return batch_accumulator
+
+    # 微批次梯度累计路径：逐切片搬运至设备，按子批样本占比加权反传，最后统一执行一次参数更新。
+    for start in range(0, total_bs, micro_batch_size):
+        end = min(start + micro_batch_size, total_bs)
+        sub_batch = move_to_device(_slice_batch(batch, start, end), device)
+        weight = float(end - start) / float(total_bs)
+        with torch.autocast(
+            device_type=device.type,
+            dtype=torch.float16,
+            enabled=autocast_enabled,
+        ):
+            sub_outputs = model(
+                *(sub_batch[name] for name in MODEL_INPUTS), **forward_kwargs
+            )
+            sub_losses = criterion(sub_outputs, sub_batch)
+        if training:
+            scaled_loss = sub_losses["loss"] * weight
+            if scaler is not None and scaler.is_enabled():
+                scaler.scale(scaled_loss).backward()
+            else:
+                scaled_loss.backward()
+        with torch.no_grad():
+            baseline = _resolve_baseline(sub_batch, training)
+            batch_accumulator.update(sub_losses, sub_outputs, sub_batch, baseline)
+        del sub_outputs, sub_losses, sub_batch
+
+    if training:
+        assert optimizer is not None
+        if scaler is not None and scaler.is_enabled():
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clip_norm)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clip_norm)
+            optimizer.step()
+    return batch_accumulator
+
+
 def run_epoch(
     model: nn.Module,
     loader: Iterable[dict[str, Tensor]],
@@ -53,8 +419,13 @@ def run_epoch(
     amp_enabled: bool = False,
     num_iterations: int | None = None,
     return_all_iterations: bool | None = None,
+    oom_recovery: bool = True,
+    oom_state: dict[str, int] | None = None,
 ) -> dict[str, float]:
     """执行一个完整 epoch 的训练或评估，并汇总损失、BER 与 EVM 指标。
+
+    支持在 CUDA 显存溢出时自动清空缓存、对半拆分微批次并通过加权梯度累计重试，同时记录
+    安全 RB 预算上限供本轮后续批次与下一轮采样器自动退避使用。
 
     Args:
         model: 神经接收机实例，调用时会按 ``MODEL_INPUTS`` 解包传参。
@@ -68,6 +439,9 @@ def run_epoch(
         num_iterations: 可选截断迭代深度；为 ``None`` 时使用模型全部迭代轮次。
         return_all_iterations: 可选开关，显式指定是否返回每轮读出列表以计算全轮累加损失；
             为 ``None`` 时沿用模型自身在训练/评估模式下的默认策略。
+        oom_recovery: 为 True 时在遇到显存溢出后自动折半拆分为微批次重试，而非直接中断。
+        oom_state: 可选可变字典，用于回传本轮触发的 ``oom_events`` 次数与建议下调后的
+            ``recommended_max_rbs`` 预算上限。
 
     Returns:
         由 ``ReceiverMetricAccumulator.compute()`` 生成的平均损失、总 BER（含 95%
@@ -81,45 +455,74 @@ def run_epoch(
         forward_kwargs["num_iterations"] = num_iterations
     if return_all_iterations is not None:
         forward_kwargs["return_all_iterations"] = return_all_iterations
+
+    safe_cost_limit: int | None = None
+    max_seen_symbols = 1
+    if oom_state is not None:
+        oom_state.setdefault("oom_events", 0)
+        if "safe_cost_limit" in oom_state:
+            safe_cost_limit = int(oom_state["safe_cost_limit"])
+
     context = torch.enable_grad if training else torch.no_grad
     with context():
         for batch in loader:
-            batch = move_to_device(batch, device)
-            if training:
-                optimizer.zero_grad(set_to_none=True)
-            # 仅在 CUDA 下启用 float16 autocast，CPU 评估或训练保持全精度。
-            with torch.autocast(
-                device_type=device.type,
-                dtype=torch.float16,
-                enabled=amp_enabled and device.type == "cuda",
-            ):
-                outputs = model(
-                    *(batch[name] for name in MODEL_INPUTS), **forward_kwargs
-                )
-                losses = criterion(outputs, batch)
-            if training:
-                if scaler is not None and scaler.is_enabled():
-                    scaler.scale(losses["loss"]).backward()
-                    # 先反缩放梯度再做范数裁剪，确保阈值按真实梯度尺度生效。
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clip_norm)
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    losses["loss"].backward()
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clip_norm)
-                    optimizer.step()
-            with torch.no_grad():
-                # 优先使用数据集自带的传统接收机均衡输出；训练阶段跳过现算 LMMSE 诊断基线以减少额外开销。
-                baseline = batch.get("traditional_eq")
-                if not training and baseline is None and "channel_est" in batch:
-                    from .model import lmmse_equalize
+            total_bs = int(batch["rx_grid"].shape[0])
+            batch_symbols = max(1, int(batch["rx_grid"].shape[1]))
+            batch_rbs = max(1, int(batch["rx_grid"].shape[2]) // 12)
+            max_seen_symbols = max(max_seen_symbols, batch_symbols)
+            per_sample_cost = batch_rbs * batch_symbols
 
-                    baseline = lmmse_equalize(
-                        batch["rx_grid"],
-                        batch["channel_est"],
-                        batch["noise_var"],
-                        batch["data_mask"].any(dim=-1),
+            micro_bs = total_bs
+            if safe_cost_limit is not None and total_bs * per_sample_cost > safe_cost_limit:
+                micro_bs = max(1, min(total_bs, safe_cost_limit // per_sample_cost))
+
+            while True:
+                oom_hit = False
+                try:
+                    batch_acc = _execute_batch_step(
+                        model,
+                        batch,
+                        criterion,
+                        device,
+                        training=training,
+                        optimizer=optimizer,
+                        scaler=scaler,
+                        gradient_clip_norm=gradient_clip_norm,
+                        amp_enabled=amp_enabled,
+                        forward_kwargs=forward_kwargs,
+                        micro_batch_size=micro_bs,
                     )
-                accumulator.update(losses, outputs, batch, baseline)
+                except RuntimeError as error:
+                    if not oom_recovery or not _is_cuda_oom(error) or micro_bs <= 1:
+                        raise
+                    oom_hit = True
+
+                if not oom_hit:
+                    accumulator.merge(batch_acc)
+                    break
+
+                # 在退出 except 块后释放梯度与缓存，确保失败批次的显存张量已被完整回收。
+                if training and optimizer is not None:
+                    optimizer.zero_grad(set_to_none=True)
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+                previous_micro_bs = micro_bs
+                micro_bs = max(1, micro_bs // 2)
+                new_cost_limit = micro_bs * per_sample_cost
+                safe_cost_limit = (
+                    new_cost_limit
+                    if safe_cost_limit is None
+                    else min(safe_cost_limit, new_cost_limit)
+                )
+                recommended_max_rbs = max(1, safe_cost_limit // max_seen_symbols)
+                if oom_state is not None:
+                    oom_state["oom_events"] = int(oom_state.get("oom_events", 0)) + 1
+                    oom_state["safe_cost_limit"] = int(safe_cost_limit)
+                    oom_state["recommended_max_rbs"] = int(recommended_max_rbs)
+                print(
+                    f"[OOM Recovery] CUDA out of memory at rbs={batch_rbs}, S={batch_symbols}, "
+                    f"micro_batch_size={previous_micro_bs} -> retrying with micro_batch_size={micro_bs} "
+                    f"(safe budget ~{recommended_max_rbs} RBs/batch)."
+                )
+
     return accumulator.compute()

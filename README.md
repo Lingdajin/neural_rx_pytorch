@@ -94,7 +94,9 @@ python inspect_dataset.py --data dataset_h5/*.h5 --output dataset_report.json
 
 ## Train & Resume
 
-Select either model via the `--model` (or `--architecture`) switch (`bilstm`/`lstm`/`rb_axial_bilstm_v1` or `cgnn`/`cnn`/`joint_dmrs_cgnn_v1`), or pass a preset/custom `--config` file directly. When `--config` is omitted, `--model` automatically loads the matching preset (`config/default_2x2.json` for `rb_axial_bilstm_v1`, `config/joint_dmrs_cgnn_2x2.json` for `joint_dmrs_cgnn_v1`, both using `deep_supervision: true`, `iteration_loss_reduction: "sum"`, and dynamic RB bucketing with `max_rbs_per_batch: 2730`, `max_batch_size: 128`). When both `--config` and `--model` are supplied, shared model hyperparameters are preserved while architecture-specific fields are adapted automatically.
+Select either model via the `--model` (or `--architecture`) switch (`bilstm`/`lstm`/`rb_axial_bilstm_v1` or `cgnn`/`cnn`/`joint_dmrs_cgnn_v1`), or pass a preset/custom `--config` file directly. When `--config` is omitted, `--model` automatically loads the matching preset (`config/default_2x2.json` for `rb_axial_bilstm_v1` with `max_rbs_per_batch: 2730`, or `config/joint_dmrs_cgnn_2x2.json` for `joint_dmrs_cgnn_v1` with `max_rbs_per_batch: 1200` tailored to CGNN's higher per-RB activation footprint; both enable `deep_supervision: true`, `iteration_loss_reduction: "sum"`, `max_batch_size: 128`, and `auto_vram_budget: true`). When both `--config` and `--model` are supplied, shared model hyperparameters are preserved while architecture-specific fields are adapted automatically.
+
+On CUDA devices, dynamic RB batching performs a lightweight pre-training GPU VRAM probe (`auto_vram_budget: true`, `vram_budget_fraction: 0.80`) that measures actual MB/RB for the active architecture and automatically clamps `max_rbs_per_batch` to fit free GPU memory without modifying model weights; if a runtime CUDA OOM still occurs mid-epoch, `run_epoch` automatically splits the batch into micro-batches with weighted gradient accumulation and shrinks the sampler budget for subsequent epochs.
 
 ```bash
 # Train default Axial RB BiLSTM model (rb_axial_bilstm_v1)
@@ -104,11 +106,15 @@ python train.py --data dataset_h5/*.h5 --model bilstm --output-dir runs/rb_lstm_
 python train.py --data dataset_h5/*.h5 --model cgnn --output-dir runs/cgnn_2x2 --device cuda
 ```
 
-Override dynamic RB budget or fixed batch settings from the CLI without editing
+Override dynamic RB budget, auto VRAM probing, or fixed batch settings from the CLI without editing
 JSON:
 
 ```bash
-# Dynamic RB budget batching
+# Pure auto-probed GPU VRAM budget (--max-rbs-per-batch 0)
+python train.py --data dataset_h5 --model cgnn --output-dir runs/cgnn_2x2 \
+  --epochs 50 --max-rbs-per-batch 0 --vram-budget-fraction 0.80 --device cuda
+
+# Explicit dynamic RB budget cap (still auto-clamped unless --no-auto-vram-budget is passed)
 python train.py --data dataset_h5 --output-dir runs/rb_lstm_2x2 \
   --epochs 50 --max-rbs-per-batch 2730 --max-batch-size 128 \
   --num-workers 12 --prefetch-factor 4 --device cuda

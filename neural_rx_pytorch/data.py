@@ -492,11 +492,11 @@ def padded_collate(samples: Sequence[dict[str, Tensor]]) -> dict[str, Tensor]:
 
 
 class ResourceGridBatchSampler(Sampler[list[int]]):
-    """按 ``num_rbs`` 分桶组批的采样器，支持固定批大小或按总 RB 预算动态组批。
+    """按 ``(num_symbols, num_rbs)`` 分桶组批的采样器，支持固定批大小或动态 RB 预算。
 
-    当配置 ``max_rbs_per_batch`` 时，各 RB 桶按 ``max_rbs_per_batch // num_rbs``
-    自动放大中小带宽桶的批大小，从而平衡各批次在 GPU 上的计算量与显存占用，缓解
-    不同 RB 桶混训导致的 GPU 利用率波动。
+    当配置 ``max_rbs_per_batch`` 时，各带宽桶按 ``max_rbs_per_batch // effective_rbs``
+    自动缩放批大小，使每批的有效时频资源单元总量与显存占用大致恒定；同时支持在训练
+    启动前按 GPU 显存校准预算，或在运行期发生 OOM 回退时动态下调预算。
     """
 
     def __init__(
@@ -510,17 +510,18 @@ class ResourceGridBatchSampler(Sampler[list[int]]):
         max_rbs_per_batch: int | None = None,
         max_batch_size: int | None = None,
     ) -> None:
-        """按给定索引子集构造 RB 分桶采样器。
+        """按给定索引子集构造资源网格分桶采样器。
 
         Args:
-            dataset: 源数据集实例，从中读取 ``num_rbs`` 元数据用于分桶。
+            dataset: 源数据集实例，从中读取 ``num_rbs`` 元数据及分片 OFDM 符号数用于分桶。
             indices: 允许采样的样本索引列表（如训练集或验证集索引）。
             batch_size: 未启用 ``max_rbs_per_batch`` 时的固定小批次样本上限。
             shuffle: 是否在每轮内打乱桶内样本顺序及最终批顺序。
             seed: 基础随机种子，结合 ``epoch`` 保证训练可复现。
-            drop_last: 为 True 时丢弃每个 RB 桶末尾不足当前桶批大小的余批。
-            max_rbs_per_batch: 可选的单批总 RB 预算（如 ``2730`` 表示 273 RB 用 10、
-                52 RB 用 52），为 ``None`` 时退回固定 ``batch_size`` 模式。
+            drop_last: 为 True 时丢弃每个桶末尾不足当前桶批大小的余批。
+            max_rbs_per_batch: 可选的单批总 RB 预算（按数据集最大 OFDM 符号数折算，例如
+                14 符号下 ``1200`` 表示 273 RB 用 4、52 RB 用 23），为 ``None`` 时退回
+                固定 ``batch_size`` 模式。
             max_batch_size: 启用动态 RB 预算时的单批样本数上限（如 ``128``），防止极小
                 RB 桶批大小过大影响梯度更新频次。
 
@@ -546,29 +547,116 @@ class ResourceGridBatchSampler(Sampler[list[int]]):
         self.drop_last = drop_last
         self.epoch = 0
         self.buckets: dict[int, np.ndarray] = {}
-        values = np.asarray(indices, dtype=np.int64)
-        for num_rbs in np.unique(dataset.metadata["num_rbs"][values]):
-            selected = values[dataset.metadata["num_rbs"][values] == num_rbs]
-            self.buckets[int(num_rbs)] = selected
+        self._shape_buckets: dict[tuple[int, int], np.ndarray] = {}
 
-    def bucket_batch_size(self, num_rbs: int) -> int:
-        """计算指定 RB 档位桶对应的有效批大小。
+        values = np.asarray(indices, dtype=np.int64)
+        sample_rbs = dataset.metadata["num_rbs"][values]
+        # 从分片元信息展开每个样本的 OFDM 符号数，用于混符号分片下按 (S, num_rbs) 精确分桶。
+        all_symbols = np.repeat(
+            np.asarray([shard.num_symbols for shard in dataset.shards], dtype=np.int64),
+            np.asarray([shard.count for shard in dataset.shards], dtype=np.int64),
+        )
+        sample_symbols = all_symbols[values]
+        self.max_symbols = int(sample_symbols.max()) if len(sample_symbols) else 14
+        self.max_num_rbs = int(sample_rbs.max()) if len(sample_rbs) else 1
+        self._distinct_symbols = tuple(sorted(int(s) for s in np.unique(sample_symbols)))
+
+        for num_rbs in np.unique(sample_rbs):
+            selected = values[sample_rbs == num_rbs]
+            self.buckets[int(num_rbs)] = selected
+        for num_symbols in self._distinct_symbols:
+            sym_mask = sample_symbols == num_symbols
+            for num_rbs in np.unique(sample_rbs[sym_mask]):
+                selected = values[sym_mask & (sample_rbs == num_rbs)]
+                self._shape_buckets[(int(num_symbols), int(num_rbs))] = selected
+
+    def bucket_batch_size(
+        self, num_rbs: int, num_symbols: int | None = None
+    ) -> int:
+        """计算指定 RB 档位（及可选 OFDM 符号数）对应的有效批大小。
+
+        当数据集内所有分片符号数一致时，退化为 ``max_rbs_per_batch // num_rbs``；
+        当存在不同符号数分片时，按 ``num_symbols / max_symbols`` 折算等效 RB 开销，
+        使短时隙桶获得更大批大小而不突破显存上限。
 
         Args:
             num_rbs: 当前桶的 RB 分配数量。
+            num_symbols: 可选当前桶的 OFDM 符号数；为 ``None`` 时按 ``max_symbols`` 计。
 
         Returns:
-            该 RB 桶的单批样本上限（至少为 1）。
+            该桶的单批样本上限（至少为 1）。
         """
         if self.max_rbs_per_batch is None:
             return self.batch_size
-        size = max(1, self.max_rbs_per_batch // max(1, int(num_rbs)))
+        rbs = max(1, int(num_rbs))
+        if num_symbols is None or len(self._distinct_symbols) <= 1:
+            size = max(1, self.max_rbs_per_batch // rbs)
+        else:
+            symbols = max(1, int(num_symbols))
+            # 用整除形式 floor(budget * max_symbols / (rbs * symbols)) 避免浮点误差。
+            size = max(1, (self.max_rbs_per_batch * self.max_symbols) // (rbs * symbols))
         if self.max_batch_size is not None:
             size = min(size, self.max_batch_size)
         return size
 
+    def update_budget(
+        self,
+        *,
+        max_rbs_per_batch: int | None = None,
+        max_batch_size: int | None = None,
+        batch_size: int | None = None,
+    ) -> None:
+        """在轮次间动态更新采样器的 RB 预算或批大小上限。
+
+        Args:
+            max_rbs_per_batch: 新的单批总 RB 预算；传入正整数时启用或更新动态预算。
+            max_batch_size: 可选新的单批最大样本数上限。
+            batch_size: 可选新的固定批大小（仅在未启用动态预算时生效）。
+
+        Raises:
+            ValueError: 任一传入参数为非正数时抛出。
+        """
+        if max_rbs_per_batch is not None:
+            if max_rbs_per_batch <= 0:
+                raise ValueError("max_rbs_per_batch must be positive.")
+            self.max_rbs_per_batch = int(max_rbs_per_batch)
+        if max_batch_size is not None:
+            if max_batch_size <= 0:
+                raise ValueError("max_batch_size must be positive.")
+            self.max_batch_size = int(max_batch_size)
+        if batch_size is not None:
+            if batch_size <= 0:
+                raise ValueError("batch_size must be positive.")
+            self.batch_size = int(batch_size)
+
+    def scale_budget(self, factor: float) -> int:
+        """按比例缩放当前动态 RB 预算（或固定批大小），用于 OOM 后自动退避。
+
+        Args:
+            factor: 缩放系数，须位于 ``(0, 1]``。
+
+        Returns:
+            更新后的 ``max_rbs_per_batch``（动态模式）或 ``batch_size``（固定模式）。
+
+        Raises:
+            ValueError: ``factor`` 不在 ``(0, 1]`` 范围内时抛出。
+        """
+        if factor <= 0.0 or factor > 1.0:
+            raise ValueError("factor must be in (0, 1].")
+        if self.max_rbs_per_batch is not None:
+            new_budget = max(1, int(self.max_rbs_per_batch * factor))
+            if factor < 1.0 and new_budget == self.max_rbs_per_batch and new_budget > 1:
+                new_budget -= 1
+            self.max_rbs_per_batch = new_budget
+            return self.max_rbs_per_batch
+        new_bs = max(1, int(self.batch_size * factor))
+        if factor < 1.0 and new_bs == self.batch_size and new_bs > 1:
+            new_bs -= 1
+        self.batch_size = new_bs
+        return self.batch_size
+
     def describe_buckets(self) -> dict[int, int]:
-        """返回每个 RB 档位到其有效批大小的映射，便于训练启动日志核查。"""
+        """返回每个 RB 档位在最大符号数下的有效批大小映射，便于训练启动日志核查。"""
         return {
             num_rbs: self.bucket_batch_size(num_rbs)
             for num_rbs in sorted(self.buckets)
@@ -579,19 +667,23 @@ class ResourceGridBatchSampler(Sampler[list[int]]):
         self.epoch = int(epoch)
 
     def __iter__(self):
-        """生成每批仅包含相同 ``num_rbs`` 样本的索引列表迭代器。
+        """生成每批仅包含相同 ``(num_symbols, num_rbs)`` 样本的索引列表迭代器。
 
         Yields:
             按当前桶批大小切分出的样本索引列表。
         """
         rng = np.random.default_rng(self.seed + self.epoch)
         batches: list[list[int]] = []
-        for num_rbs in sorted(self.buckets):
-            values = self.buckets[num_rbs].copy()
+        for num_symbols, num_rbs in sorted(self._shape_buckets):
+            values = self._shape_buckets[(num_symbols, num_rbs)].copy()
             if self.shuffle:
                 rng.shuffle(values)
-            bucket_bs = self.bucket_batch_size(num_rbs)
-            stop = len(values) if not self.drop_last else len(values) - len(values) % bucket_bs
+            bucket_bs = self.bucket_batch_size(num_rbs, num_symbols=num_symbols)
+            stop = (
+                len(values)
+                if not self.drop_last
+                else len(values) - len(values) % bucket_bs
+            )
             for start in range(0, stop, bucket_bs):
                 batch = values[start : start + bucket_bs]
                 if len(batch) == bucket_bs or not self.drop_last:
@@ -604,11 +696,15 @@ class ResourceGridBatchSampler(Sampler[list[int]]):
         """返回单个 epoch 产出的总批次数。"""
         if self.drop_last:
             return sum(
-                len(values) // self.bucket_batch_size(num_rbs)
-                for num_rbs, values in self.buckets.items()
+                len(values) // self.bucket_batch_size(num_rbs, num_symbols=num_symbols)
+                for (num_symbols, num_rbs), values in self._shape_buckets.items()
             )
         return sum(
-            (len(values) + self.bucket_batch_size(num_rbs) - 1)
-            // self.bucket_batch_size(num_rbs)
-            for num_rbs, values in self.buckets.items()
+            (
+                len(values)
+                + self.bucket_batch_size(num_rbs, num_symbols=num_symbols)
+                - 1
+            )
+            // self.bucket_batch_size(num_rbs, num_symbols=num_symbols)
+            for (num_symbols, num_rbs), values in self._shape_buckets.items()
         )

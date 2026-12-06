@@ -91,7 +91,9 @@ pip install -r requirements.txt
 python inspect_dataset.py --data dataset_h5/*.h5 --output dataset_report.json
 ```
 
-通过 `--model`（或 `--architecture`）开关在两套模型之间直接切换训练，或通过 `--config` 指定内置预设/自定义 JSON 配置。未传 `--config` 时，按 `--model` 自动加载对应内置预设（`bilstm`/`lstm`/`rb_axial_bilstm_v1` → `config/default_2x2.json`；`cgnn`/`cnn`/`joint_dmrs_cgnn_v1` → `config/joint_dmrs_cgnn_2x2.json`，均默认开启 `deep_supervision: true`、多轮损失 `sum` 累加以及 `max_rbs_per_batch: 2730`、`max_batch_size: 128` 动态 RB 分桶配批）；同时传入 `--config` 与 `--model` 时，会自动保留公共超参并适配目标架构专有字段：
+通过 `--model`（或 `--architecture`）开关在两套模型之间直接切换训练，或通过 `--config` 指定内置预设/自定义 JSON 配置。未传 `--config` 时，按 `--model` 自动加载对应内置预设（`bilstm`/`lstm`/`rb_axial_bilstm_v1` → `config/default_2x2.json`，默认 `max_rbs_per_batch: 2730`；`cgnn`/`cnn`/`joint_dmrs_cgnn_v1` → `config/joint_dmrs_cgnn_2x2.json`，针对 CGNN 较高的每 RB 激活显存开销默认配置 `max_rbs_per_batch: 1200`；二者均默认开启 `deep_supervision: true`、多轮损失 `sum` 累加、`max_batch_size: 128` 以及 `auto_vram_budget: true`）；同时传入 `--config` 与 `--model` 时，会自动保留公共超参并适配目标架构专有字段。
+
+在 CUDA 设备上启用动态 RB 配批时，训练启动前会自动执行一次无副作用的单步显存探测（`auto_vram_budget: true`、`vram_budget_fraction: 0.80`），按当前模型实测的 MB/RB 与可用显存自动钳位 `max_rbs_per_batch`（不修改模型权重与优化器状态）；若运行期仍触发 CUDA 显存溢出，`run_epoch` 会自动折半拆分为微批次并通过加权梯度累计完成当前步，同时在后续轮次自动下调采样器 RB 预算。
 
 ```bash
 # 训练默认双轴纯 BiLSTM 模型（rb_axial_bilstm_v1）
@@ -101,10 +103,14 @@ python train.py --data dataset_h5/*.h5 --model bilstm --output-dir runs/rb_lstm_
 python train.py --data dataset_h5/*.h5 --model cgnn --output-dir runs/cgnn_2x2 --device cuda
 ```
 
-通过命令行灵活覆盖动态 RB 预算或固定批大小（无需修改 JSON）：
+通过命令行灵活覆盖动态 RB 预算、显存自动探测或固定批大小（无需修改 JSON）：
 
 ```bash
-# 按总 RB 预算动态配批
+# 纯自动显存探测模式（--max-rbs-per-batch 0，按当前 GPU 剩余显存自动确定最大安全 RB 预算）
+python train.py --data dataset_h5 --model cgnn --output-dir runs/cgnn_2x2 \
+  --epochs 50 --max-rbs-per-batch 0 --vram-budget-fraction 0.80 --device cuda
+
+# 按总 RB 预算上限动态配批（默认仍会自动按显存向下钳位，可加 --no-auto-vram-budget 关闭探测）
 python train.py --data dataset_h5 --output-dir runs/rb_lstm_2x2 \
   --epochs 50 --max-rbs-per-batch 2730 --max-batch-size 128 \
   --num-workers 12 --prefetch-factor 4 --device cuda

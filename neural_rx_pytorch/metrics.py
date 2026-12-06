@@ -103,6 +103,16 @@ class MetricAccumulator:
             self.totals[name] = self.totals.get(name, 0.0) + float(value) * weight
         self.count += weight
 
+    def merge(self, other: "MetricAccumulator") -> None:
+        """将另一个累计器的加权总和与样本数合并至当前实例。
+
+        Args:
+            other: 待合并的同类标量指标累计器。
+        """
+        for name, total in other.totals.items():
+            self.totals[name] = self.totals.get(name, 0.0) + total
+        self.count += other.count
+
     def compute(self) -> dict[str, float]:
         """计算所有已累计指标的加权平均值。
 
@@ -174,6 +184,23 @@ class ReceiverMetricAccumulator:
             )
             self.traditional_error_power += float(traditional_error)
             self.traditional_reference_power += float(traditional_reference)
+
+    def merge(self, other: "ReceiverMetricAccumulator") -> None:
+        """将另一个接收机指标累计器的原始统计量合并至当前实例。
+
+        用于 OOM 微批次拆分重试时，在整批全部微批次成功后再事务性提交统计结果，
+        避免中途 OOM 重试导致样本被重复计数。
+
+        Args:
+            other: 待合并的接收机指标累计器。
+        """
+        self.losses.merge(other.losses)
+        self.bit_errors += other.bit_errors
+        self.bit_count += other.bit_count
+        self.neural_error_power += other.neural_error_power
+        self.neural_reference_power += other.neural_reference_power
+        self.traditional_error_power += other.traditional_error_power
+        self.traditional_reference_power += other.traditional_reference_power
 
     def compute(self) -> dict[str, float]:
         """汇总所有已累计批次的最终指标。
