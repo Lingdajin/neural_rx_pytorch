@@ -36,7 +36,7 @@ AXIAL_RBLSTM_ARCHITECTURE = "rb_axial_bilstm_v1"
 SUBCARRIERS_PER_RB = 12
 DEFAULT_TIME_DISTANCE_SCALE = 14.0
 DEFAULT_FREQ_DISTANCE_SCALE = 12.0
-MAX_CUDNN_LSTM_BATCH = 32768
+MAX_CUDNN_LSTM_BATCH = 131072
 
 
 def _fixed_scale_pilot_distance(
@@ -192,14 +192,15 @@ class TimeAxisBiLSTM(nn.Module):
         self,
         state: Tensor,
         active_mask: Tensor,
-        valid_sym_lengths: Tensor,
+        valid_sym_lengths: Tensor | None,
     ) -> Tensor:
         """沿时间轴执行双向 LSTM 更新并残差回加至主干状态。
 
         Args:
             state: 通道末维隐状态，形状为 ``[B, L, S, K, d]``。
             active_mask: 有效 RE 浮点掩码，形状为 ``[B, 1, S, K, 1]``。
-            valid_sym_lengths: 每样本有效 OFDM 符号数（CPU int64），形状为 ``[B]``。
+            valid_sym_lengths: 变符号批次下每样本有效 OFDM 符号数（CPU int64，形状 ``[B]``）；
+                当批次内全部样本符号数一致时传入 ``None`` 以走无打包直通快路径。
 
         Returns:
             更新后的隐状态，形状为 ``[B, L, S, K, d]``，补零位置严格为零。
@@ -210,11 +211,10 @@ class TimeAxisBiLSTM(nn.Module):
         )
         projected = F.silu(self.in_proj(self.in_norm(tokens)))
 
-        # 常规全 S=14 批次无需 pack，仅在存在变符号补零样本时走 pack_padded_sequence。
-        has_variable_symbols = bool((valid_sym_lengths < symbols).any().item())
+        # 仅在传入变长符号张量时走 pack_padded_sequence，避免重复的 CPU-GPU 同步检查。
         seq_lengths = (
             valid_sym_lengths.repeat_interleave(layers * subcarriers)
-            if has_variable_symbols
+            if valid_sym_lengths is not None
             else None
         )
         lstm_out = self._run_lstm_chunked(projected, seq_lengths, symbols)
@@ -272,15 +272,20 @@ class FrequencyRBBiLSTM(nn.Module):
         self,
         state: Tensor,
         active_mask: Tensor,
-        rb_lengths_cpu: Tensor,
+        rb_lengths_cpu: Tensor | None,
         valid_rb_mask: Tensor,
     ) -> Tensor:
         """按 RB 拆分频域网格并执行双向 LSTM 序列建模。
 
+        当 ``rb_lengths_cpu`` 为 ``None``（同 RB 桶批次，所有样本真实 RB 数均等于
+        ``max_rbs``）时，直接调用连续 ``nn.LSTM`` 快路径，省去 ``pack_padded_sequence``
+        的打包/解包与同步开销，且数学结果与打包路径完全等价。
+
         Args:
             state: 通道末维隐状态，形状为 ``[B, L, S, K, d]``（``K`` 须为 12 的整数倍）。
             active_mask: 有效 RE 浮点掩码，形状为 ``[B, 1, S, K, 1]``。
-            rb_lengths_cpu: 每样本真实 RB 数（CPU int64），形状为 ``[B]``。
+            rb_lengths_cpu: 混 RB 批次下每样本真实 RB 数（CPU int64，形状 ``[B]``）；
+                同 RB 批次传入 ``None`` 以启用直通快路径。
             valid_rb_mask: 有效 RB 布尔掩码，形状为 ``[B, N_RB]``。
 
         Returns:
@@ -294,23 +299,28 @@ class FrequencyRBBiLSTM(nn.Module):
         rb_tokens = compressed.reshape(
             batch, layers, symbols, max_rbs, SUBCARRIERS_PER_RB * self.rb_subcarrier_dim
         )
-        rb_tokens = self.token_norm(rb_tokens) * valid_rb_mask[:, None, None, :, None].to(
-            compressed.dtype
-        )
-
-        flat_tokens = rb_tokens.reshape(batch * layers * symbols, max_rbs, -1)
-        flat_lengths = rb_lengths_cpu.repeat_interleave(layers * symbols)
-
-        # 使用 pack_padded_sequence 严格按真实 num_rbs 截断前向与反向状态传递。
-        packed = pack_padded_sequence(
-            flat_tokens, flat_lengths, batch_first=True, enforce_sorted=False
-        )
-        packed_out, _ = self.rb_lstm(packed)
-        lstm_out, _ = pad_packed_sequence(
-            packed_out, batch_first=True, total_length=max_rbs
-        )
-        lstm_out = self.out_norm(lstm_out).reshape(batch, layers, symbols, max_rbs, -1)
-        lstm_out = lstm_out * valid_rb_mask[:, None, None, :, None].to(lstm_out.dtype)
+        if rb_lengths_cpu is None:
+            # 同 RB 桶快路径：无补零 RB，直接连续送入 cuDNN BiLSTM 避免 pack/pad 开销。
+            rb_tokens = self.token_norm(rb_tokens)
+            flat_tokens = rb_tokens.reshape(batch * layers * symbols, max_rbs, -1)
+            lstm_out, _ = self.rb_lstm(flat_tokens)
+            lstm_out = self.out_norm(lstm_out).reshape(batch, layers, symbols, max_rbs, -1)
+        else:
+            rb_tokens = self.token_norm(rb_tokens) * valid_rb_mask[:, None, None, :, None].to(
+                compressed.dtype
+            )
+            flat_tokens = rb_tokens.reshape(batch * layers * symbols, max_rbs, -1)
+            flat_lengths = rb_lengths_cpu.repeat_interleave(layers * symbols)
+            # 混 RB 批次使用 pack_padded_sequence 严格按真实 num_rbs 截断前向与反向状态传递。
+            packed = pack_padded_sequence(
+                flat_tokens, flat_lengths, batch_first=True, enforce_sorted=False
+            )
+            packed_out, _ = self.rb_lstm(packed)
+            lstm_out, _ = pad_packed_sequence(
+                packed_out, batch_first=True, total_length=max_rbs
+            )
+            lstm_out = self.out_norm(lstm_out).reshape(batch, layers, symbols, max_rbs, -1)
+            lstm_out = lstm_out * valid_rb_mask[:, None, None, :, None].to(lstm_out.dtype)
 
         # 将 RB 级隐状态展开回 12 子载波并投影回主干通道，与高分辨率主干残差融合。
         expanded = F.silu(self.token_up(lstm_out)).reshape(
@@ -372,8 +382,8 @@ class AxialPilotPropagator(nn.Module):
         self,
         raw_evidence: Tensor,
         active_mask: Tensor,
-        valid_sym_lengths: Tensor,
-        rb_lengths_cpu: Tensor,
+        valid_sym_lengths: Tensor | None,
+        rb_lengths_cpu: Tensor | None,
         valid_rb_mask: Tensor,
     ) -> Tensor:
         """将稀疏 DM-RS 观测沿频率轴与时间轴双向传播至整个有效资源网格。
@@ -536,8 +546,8 @@ class AxialRBLSTMBlock(nn.Module):
         state: Tensor,
         evidence: Tensor,
         active_mask: Tensor,
-        valid_sym_lengths: Tensor,
-        rb_lengths_cpu: Tensor,
+        valid_sym_lengths: Tensor | None,
+        rb_lengths_cpu: Tensor | None,
         valid_rb_mask: Tensor,
     ) -> Tensor:
         """依次执行时间轴 BiLSTM、频域 RB-BiLSTM 与跨层线性交互。
@@ -620,6 +630,7 @@ class AxialRBLSTMReceiver(nn.Module):
         supported_qm: list[int] | tuple[int, ...] = (2, 4, 6, 8, 10),
         use_num_rbs_condition: bool = False,
         gradient_checkpointing: bool = False,
+        validate_masks: bool = True,
     ) -> None:
         """初始化双轴解耦纯 BiLSTM 神经接收机。
 
@@ -643,6 +654,8 @@ class AxialRBLSTMReceiver(nn.Module):
             use_num_rbs_condition: 是否将 ``num_rbs / max_num_rbs`` 纳入条件 MLP。
                 默认关闭，避免对离散训练 RB 档位过拟合而影响未见 RB 外推。
             gradient_checkpointing: 训练时是否对导频传播模块与双轴块启用梯度检查点以节省大带宽显存。
+            validate_masks: 训练阶段是否每批执行全网格 ``data_mask``/``dmrs_mask`` 同步校验；
+                评估与推理阶段始终执行校验，训练阶段关闭可消除多余的 CPU-GPU 同步停顿。
 
         Raises:
             ValueError: MIMO 规模非 2x2、调制阶数越界或块数/导频通道数非正时抛出。
@@ -664,6 +677,7 @@ class AxialRBLSTMReceiver(nn.Module):
         self.supported_qm = tuple(int(value) for value in supported_qm)
         self.use_num_rbs_condition = bool(use_num_rbs_condition)
         self.gradient_checkpointing = bool(gradient_checkpointing)
+        self.validate_masks = bool(validate_masks)
 
         cond_in_dim = 3 if self.use_num_rbs_condition else 2
         self.condition = nn.Sequential(
@@ -742,27 +756,21 @@ class AxialRBLSTMReceiver(nn.Module):
         filtered = {key: value for key, value in config.items() if key != "architecture"}
         return cls(**filtered)
 
-    def _build_qm_routing(
-        self, qm: Tensor, device: torch.device
+    def _build_qm_routing_from_values(
+        self, qm_values: list[int], device: torch.device
     ) -> tuple[list[tuple[int, Tensor]], Tensor | None]:
-        """按批次内实际出现的调制阶数构造稀疏路由索引组与批顺序还原索引。
+        """根据已在 CPU 上的调制阶数列表构造稀疏路由索引组与批顺序还原索引。
 
         Args:
-            qm: 每样本调制阶数张量，形状 ``[B]``。
+            qm_values: 每样本调制阶数整数列表，长度为 ``B``。
             device: 目标计算设备。
 
         Returns:
-            二元组 ``(active_groups, inv_indices)``。``active_groups`` 仅包含当前
-            批次中实际出现的 ``(order, sample_indices)``，使未命中分支在训练与推理时
-            均不参与前向/反向计算；当批次包含多种调制阶数时，``inv_indices`` 用于将
-            拼接后的子批结果无原地修改地还原为原批顺序，单调制批次返回 ``None``。
+            二元组 ``(active_groups, inv_indices)``；单调制批次 ``inv_indices`` 为 ``None``。
 
         Raises:
-            ValueError: 当 ``qm`` 维度非法或包含不支持的调制阶数时抛出。
+            ValueError: 当列表包含未配置的调制阶数时抛出。
         """
-        if qm.ndim != 1:
-            raise ValueError("qm must be a 1D tensor of shape [B].")
-        qm_values = [int(value) for value in qm.detach().cpu().tolist()]
         unsupported = set(qm_values).difference(self.supported_qm)
         if unsupported:
             raise ValueError(f"Unsupported modulation orders: {sorted(unsupported)}")
@@ -784,6 +792,29 @@ class AxialRBLSTMReceiver(nn.Module):
         all_indices = torch.cat([indices for _, indices in active_groups], dim=0)
         inv_indices = torch.argsort(all_indices)
         return active_groups, inv_indices
+
+    def _build_qm_routing(
+        self, qm: Tensor, device: torch.device
+    ) -> tuple[list[tuple[int, Tensor]], Tensor | None]:
+        """按批次内实际出现的调制阶数构造稀疏路由索引组与批顺序还原索引。
+
+        Args:
+            qm: 每样本调制阶数张量，形状 ``[B]``。
+            device: 目标计算设备。
+
+        Returns:
+            二元组 ``(active_groups, inv_indices)``。``active_groups`` 仅包含当前
+            批次中实际出现的 ``(order, sample_indices)``，使未命中分支在训练与推理时
+            均不参与前向/反向计算；当批次包含多种调制阶数时，``inv_indices`` 用于将
+            拼接后的子批结果无原地修改地还原为原批顺序，单调制批次返回 ``None``。
+
+        Raises:
+            ValueError: 当 ``qm`` 维度非法或包含不支持的调制阶数时抛出。
+        """
+        if qm.ndim != 1:
+            raise ValueError("qm must be a 1D tensor of shape [B].")
+        qm_values = [int(value) for value in qm.detach().cpu().tolist()]
+        return self._build_qm_routing_from_values(qm_values, device)
 
     def _route_state_inits(
         self,
@@ -923,23 +954,19 @@ class AxialRBLSTMReceiver(nn.Module):
             raise ValueError(
                 f"Subcarrier dimension K={subcarriers} must be a multiple of {SUBCARRIERS_PER_RB}."
             )
+        if qm.ndim != 1 or qm.shape[0] != batch:
+            raise ValueError("qm must have shape [B].")
         max_rbs = subcarriers // SUBCARRIERS_PER_RB
         num_rbs_long = num_rbs.to(dtype=torch.long)
-        if bool((num_rbs_long <= 0).any()) or bool((num_rbs_long > max_rbs).any()):
-            raise ValueError(
-                f"num_rbs must be within [1, {max_rbs}], got range "
-                f"[{int(num_rbs_long.min())}, {int(num_rbs_long.max())}]."
-            )
 
         data_bool = data_mask.bool()
         dmrs_bool = dmrs_mask.bool()
-        if torch.any(data_bool & dmrs_bool):
-            raise ValueError("data_mask and dmrs_mask must not overlap.")
-        if not bool(dmrs_bool.any(dim=(1, 2)).all()):
-            raise ValueError("Every sample and spatial layer must contain DM-RS pilots.")
-        if qm.ndim != 1 or qm.shape[0] != batch:
-            raise ValueError("qm must have shape [B].")
-        active_groups, inv_indices = self._build_qm_routing(qm, rx_grid.device)
+        # 评估/推理阶段始终校验掩码合法性；训练阶段可通过 validate_masks=False 省去全网格 GPU 同步。
+        if self.validate_masks or not self.training:
+            if torch.any(data_bool & dmrs_bool):
+                raise ValueError("data_mask and dmrs_mask must not overlap.")
+            if not bool(dmrs_bool.any(dim=(1, 2)).all()):
+                raise ValueError("Every sample and spatial layer must contain DM-RS pilots.")
 
         # 构造严格的有效 RB、子载波与符号掩码，彻底隔离批次补零区域。
         valid_rb_mask = (
@@ -950,9 +977,37 @@ class AxialRBLSTMReceiver(nn.Module):
         valid_sym_mask = occupied.any(dim=2)
         active_grid_mask = valid_sym_mask[:, :, None] & valid_sc_mask[:, None, :]
 
-        rb_lengths_cpu = num_rbs_long.detach().to(device="cpu", dtype=torch.int64)
+        # 将 qm、num_rbs 与有效符号长度合并为单次 [3, B] GPU->CPU 传输，减少流水线同步停顿。
+        meta_cpu = (
+            torch.stack(
+                (
+                    qm.to(dtype=torch.long),
+                    num_rbs_long,
+                    valid_sym_mask.sum(dim=1).clamp_min(1).to(dtype=torch.long),
+                ),
+                dim=0,
+            )
+            .detach()
+            .to(device="cpu", dtype=torch.int64)
+        )
+        qm_values = meta_cpu[0].tolist()
+        rb_lengths_all = meta_cpu[1]
+        sym_lengths_all = meta_cpu[2]
+
+        min_rbs = int(rb_lengths_all.min().item())
+        max_seen_rbs = int(rb_lengths_all.max().item())
+        if min_rbs <= 0 or max_seen_rbs > max_rbs:
+            raise ValueError(
+                f"num_rbs must be within [1, {max_rbs}], got range [{min_rbs}, {max_seen_rbs}]."
+            )
+        active_groups, inv_indices = self._build_qm_routing_from_values(
+            qm_values, rx_grid.device
+        )
+
+        # 同 RB/同符号批次传入 None 以启用无 pack 连续 cuDNN BiLSTM 快路径。
+        rb_lengths_cpu = rb_lengths_all if min_rbs < max_rbs else None
         valid_sym_lengths = (
-            valid_sym_mask.sum(dim=1).clamp_min(1).detach().to(device="cpu", dtype=torch.int64)
+            sym_lengths_all if int(sym_lengths_all.min().item()) < symbols else None
         )
 
         # 在 float32 精度下完成 RMS 归一化与复数共轭匹配，避免 AMP 半精度下复数运算不兼容。

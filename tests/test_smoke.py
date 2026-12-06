@@ -14,11 +14,16 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from neural_rx_pytorch.data import MatlabH5Dataset, padded_collate
+from neural_rx_pytorch.data import (
+    MatlabH5Dataset,
+    ResourceGridBatchSampler,
+    padded_collate,
+)
 from neural_rx_pytorch.losses import ReceiverLoss
 from neural_rx_pytorch.lstm_receiver import (
     AXIAL_RBLSTM_ARCHITECTURE,
     AxialRBLSTMReceiver,
+    FrequencyRBBiLSTM,
 )
 from neural_rx_pytorch.metrics import masked_ber
 from neural_rx_pytorch.model import NeuralPDSCHReceiver
@@ -205,6 +210,8 @@ class ReceiverSmokeTest(unittest.TestCase):
             train_args = [
                 "train.py", "--data", str(data_path), "--config", str(config_path),
                 "--output-dir", str(run_dir), "--device", "cpu",
+                "--max-rbs-per-batch", "4", "--max-batch-size", "4",
+                "--prefetch-factor", "2",
             ]
             with patch.object(sys, "argv", train_args):
                 train.main()
@@ -437,6 +444,8 @@ class ReceiverSmokeTest(unittest.TestCase):
             train_args = [
                 "train.py", "--data", str(data_path), "--config", str(config_path),
                 "--output-dir", str(run_dir), "--device", "cpu",
+                "--max-rbs-per-batch", "4", "--max-batch-size", "4",
+                "--prefetch-factor", "2",
             ]
             with patch.object(sys, "argv", train_args):
                 train.main()
@@ -912,6 +921,136 @@ class ReceiverSmokeTest(unittest.TestCase):
                 self.assertTrue(
                     all(param.grad is None for param in module_dict[other].parameters())
                 )
+
+    def test_dynamic_rb_batch_sampler_and_dataset_clone(self) -> None:
+        """验证按总 RB 预算动态分桶采样、跳过基线字段克隆及句柄 LRU 缓存上限。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shard_a = root / "shard_a.h5"
+            shard_b = root / "shard_b.h5"
+            create_dataset(shard_a, axis_order="matlab")
+            create_dataset(shard_b, axis_order="python")
+            dataset = MatlabH5Dataset([shard_a, shard_b], max_bits_per_symbol=4)
+            train_view = dataset.clone(include_baselines=False, max_open_files=1)
+            try:
+                # 1. clone(include_baselines=False) 跳过 channel_est，但保留监督字段且数值一致。
+                sample_full = dataset[0]
+                sample_train = train_view[0]
+                self.assertIn("channel_est", sample_full)
+                self.assertNotIn("channel_est", sample_train)
+                self.assertIn("ideal_channel", sample_train)
+                for key in ("rx_grid", "dmrs_grid", "dmrs_mask", "data_mask", "ideal_channel", "tx_symbols", "coded_bits"):
+                    torch.testing.assert_close(sample_full[key], sample_train[key])
+
+                # 2. 跨分片读取时，max_open_files=1 保持句柄缓存不超过上限。
+                _ = train_view[len(dataset) - 1]
+                self.assertLessEqual(len(train_view._handles), 1)
+
+                # 3. 动态 RB 预算采样：覆盖全部样本、桶内 RB 一致、__len__ 与实际批数一致。
+                indices = np.arange(len(dataset), dtype=np.int64)
+                sampler = ResourceGridBatchSampler(
+                    dataset,
+                    indices,
+                    batch_size=16,
+                    shuffle=True,
+                    seed=7,
+                    max_rbs_per_batch=4,
+                    max_batch_size=3,
+                )
+                self.assertEqual(sampler.describe_buckets(), {1: 3, 2: 2})
+                batches = list(sampler)
+                self.assertEqual(len(batches), len(sampler))
+                flattened = [idx for batch in batches for idx in batch]
+                self.assertEqual(sorted(flattened), indices.tolist())
+                for batch in batches:
+                    rbs_in_batch = set(dataset.metadata["num_rbs"][batch].tolist())
+                    self.assertEqual(len(rbs_in_batch), 1)
+                    num_rbs = next(iter(rbs_in_batch))
+                    self.assertLessEqual(len(batch), sampler.bucket_batch_size(num_rbs))
+
+                # 4. 校验 RTX 5090 默认预算 (2730, cap 128) 在五档 RB 上的映射。
+                budget_sampler = ResourceGridBatchSampler(
+                    dataset,
+                    indices,
+                    batch_size=16,
+                    shuffle=False,
+                    max_rbs_per_batch=2730,
+                    max_batch_size=128,
+                )
+                expected_schedule = {10: 128, 52: 52, 106: 25, 132: 20, 273: 10}
+                for num_rbs, expected_bs in expected_schedule.items():
+                    self.assertEqual(budget_sampler.bucket_batch_size(num_rbs), expected_bs)
+            finally:
+                train_view.close()
+                dataset.close()
+
+    def test_axial_rblstm_homogeneous_fast_path_and_mask_validation(self) -> None:
+        """验证频域 RB BiLSTM 等长直通路径与 packed 路径数学等价，以及掩码校验开关行为。"""
+        torch.manual_seed(99)
+        rb_block = FrequencyRBBiLSTM(
+            hidden_channels=8,
+            rb_subcarrier_dim=4,
+            rb_lstm_hidden=8,
+            rb_lstm_layers=1,
+        )
+        batch_size, layers, symbols, num_rbs = 2, 2, 4, 3
+        subcarriers = num_rbs * 12
+        x_fast = torch.randn(batch_size, layers, symbols, subcarriers, 8, requires_grad=True)
+        x_packed = x_fast.detach().clone().requires_grad_(True)
+        active_mask = torch.ones(batch_size, 1, symbols, subcarriers, 1)
+        valid_rb_mask = torch.ones(batch_size, num_rbs, dtype=torch.bool)
+        rb_lengths = torch.full((batch_size,), num_rbs, dtype=torch.long)
+
+        out_fast = rb_block(
+            x_fast, active_mask, rb_lengths_cpu=None, valid_rb_mask=valid_rb_mask
+        )
+        out_packed = rb_block(
+            x_packed, active_mask, rb_lengths_cpu=rb_lengths, valid_rb_mask=valid_rb_mask
+        )
+        torch.testing.assert_close(out_fast, out_packed, atol=1e-5, rtol=1e-5)
+
+        out_fast.square().mean().backward()
+        grad_fast = x_fast.grad.detach().clone()
+        rb_block.zero_grad(set_to_none=True)
+        out_packed.square().mean().backward()
+        torch.testing.assert_close(grad_fast, x_packed.grad, atol=1e-5, rtol=1e-5)
+
+        # 验证 validate_masks=False 仅在训练模式跳过掩码同步校验，评估模式仍严格拦截非法重叠掩码。
+        model = AxialRBLSTMReceiver(
+            max_bits_per_symbol=4,
+            hidden_channels=8,
+            condition_channels=4,
+            pilot_channels=4,
+            pilot_rb_subcarrier_dim=2,
+            pilot_rb_lstm_hidden=4,
+            pilot_time_lstm_hidden=4,
+            num_blocks=1,
+            time_lstm_hidden=4,
+            rb_subcarrier_dim=2,
+            rb_lstm_hidden=4,
+            rb_lstm_layers=1,
+            max_num_rbs=2,
+            supported_qm=(2, 4),
+            validate_masks=False,
+        )
+        rx = torch.randn(1, 4, 12, 2, 2)
+        dmrs_mask = torch.zeros(1, 4, 12, 2, dtype=torch.bool)
+        dmrs_mask[:, 1, 0::2, 0] = True
+        dmrs_mask[:, 1, 1::2, 1] = True
+        dmrs = torch.zeros(1, 4, 12, 2, 2)
+        dmrs[..., 0][dmrs_mask] = 1.0
+        overlapping_data_mask = torch.ones(1, 4, 12, 2, dtype=torch.bool)
+        noise_var = torch.tensor([0.1])
+        qm = torch.tensor([4], dtype=torch.long)
+        code_rate = torch.tensor([0.5])
+        num_rbs_tensor = torch.tensor([1], dtype=torch.long)
+
+        model.train()
+        _ = model(rx, dmrs, dmrs_mask, noise_var, overlapping_data_mask, qm, code_rate, num_rbs_tensor)
+
+        model.eval()
+        with self.assertRaises(ValueError):
+            _ = model(rx, dmrs, dmrs_mask, noise_var, overlapping_data_mask, qm, code_rate, num_rbs_tensor)
 
 
 if __name__ == "__main__":

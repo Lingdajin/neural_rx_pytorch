@@ -97,9 +97,9 @@ def run_epoch(
                     torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clip_norm)
                     optimizer.step()
             with torch.no_grad():
-                # 优先使用数据集自带的传统接收机均衡输出；缺失时按 channel_est 现算 LMMSE 基线。
+                # 优先使用数据集自带的传统接收机均衡输出；训练阶段跳过现算 LMMSE 诊断基线以减少额外开销。
                 baseline = batch.get("traditional_eq")
-                if baseline is None and "channel_est" in batch:
+                if not training and baseline is None and "channel_est" in batch:
                     from .model import lmmse_equalize
 
                     baseline = lmmse_equalize(

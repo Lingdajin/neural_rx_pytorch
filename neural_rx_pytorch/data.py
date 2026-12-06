@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import bisect
+from collections import OrderedDict
 import glob
 from dataclasses import dataclass
 from pathlib import Path
@@ -115,6 +116,9 @@ class MatlabH5Dataset(Dataset[dict[str, Tensor]]):
         paths: str | Path | Iterable[str | Path],
         max_bits_per_symbol: int = 10,
         require_targets: bool = True,
+        include_baselines: bool = True,
+        rdcc_nbytes: int = 4 * 1024 * 1024,
+        max_open_files: int = 64,
     ) -> None:
         """扫描分片文件结构、校验物理层与形状约束并缓存标量元数据。
 
@@ -123,17 +127,29 @@ class MatlabH5Dataset(Dataset[dict[str, Tensor]]):
             max_bits_per_symbol: 模型支持的最大每符号比特数（默认 10，即 1024-QAM）。
             require_targets: 为 True 时要求分片必须包含 ``tx_symbols`` 与 ``coded_bits``；
                 纯前向推理场景（如 ``infer.py``）可设为 False。
+            include_baselines: 为 False 时跳过读取 ``channel_est`` 与 ``traditional_eq``，
+                用于训练阶段降低 HDF5 磁盘 IO 与内存拷贝开销。
+            rdcc_nbytes: 每个 HDF5 文件句柄的原始数据块缓存大小（字节），默认 4 MiB。
+            max_open_files: 每个工作进程 LRU 缓存的最大同时打开分片句柄数，防止大分片集
+                耗尽系统文件描述符或内存。
 
         Raises:
             ValueError: 当 ``axis_order`` 非法、张量形状不满足 2x2 MIMO 约定、可选字段
                 跨分片不一致或元数据数值越界时抛出。
             KeyError: 当分片缺少必需数据集字段时抛出。
         """
+        if rdcc_nbytes < 0:
+            raise ValueError("rdcc_nbytes must be non-negative.")
+        if max_open_files <= 0:
+            raise ValueError("max_open_files must be positive.")
         self.paths = resolve_h5_paths(paths)
         self.max_bits_per_symbol = max_bits_per_symbol
         self.require_targets = require_targets
+        self.include_baselines = bool(include_baselines)
+        self.rdcc_nbytes = int(rdcc_nbytes)
+        self.max_open_files = int(max_open_files)
         self.shards: list[ShardInfo] = []
-        self._handles: dict[Path, h5py.File] = {}
+        self._handles: OrderedDict[Path, h5py.File] = OrderedDict()
         optional_array_flags: dict[str, list[bool]] = {
             "channel_est": [],
             "ideal_channel": [],
@@ -307,8 +323,36 @@ class MatlabH5Dataset(Dataset[dict[str, Tensor]]):
     def __getstate__(self):
         """在多进程 DataLoader fork/spawn 序列化前清空 HDF5 句柄，确保每个工作进程独立打开文件。"""
         state = self.__dict__.copy()
-        state["_handles"] = {}
+        state["_handles"] = OrderedDict()
         return state
+
+    def clone(
+        self,
+        *,
+        include_baselines: bool | None = None,
+        rdcc_nbytes: int | None = None,
+        max_open_files: int | None = None,
+    ) -> "MatlabH5Dataset":
+        """零开销克隆共享分片元数据的数据集视图，用于训练与验证分离读取策略。
+
+        Args:
+            include_baselines: 可选覆盖是否读取 ``channel_est`` 与 ``traditional_eq``。
+            rdcc_nbytes: 可选覆盖 HDF5 块缓存大小（字节）。
+            max_open_files: 可选覆盖单进程 LRU 最大句柄数。
+
+        Returns:
+            共享分片元信息与偏移表、但拥有独立空句柄缓存的新 ``MatlabH5Dataset`` 实例。
+        """
+        cloned = self.__class__.__new__(self.__class__)
+        cloned.__dict__.update(self.__dict__)
+        cloned._handles = OrderedDict()
+        if include_baselines is not None:
+            cloned.include_baselines = bool(include_baselines)
+        if rdcc_nbytes is not None:
+            cloned.rdcc_nbytes = int(rdcc_nbytes)
+        if max_open_files is not None:
+            cloned.max_open_files = int(max_open_files)
+        return cloned
 
     def close(self) -> None:
         """关闭当前进程内缓存的所有 HDF5 文件句柄。"""
@@ -317,20 +361,37 @@ class MatlabH5Dataset(Dataset[dict[str, Tensor]]):
         self._handles.clear()
 
     def _handle(self, path: Path) -> h5py.File:
-        """按分片路径惰性获取或打开只读 SWMR HDF5 文件句柄。"""
-        if path not in self._handles:
-            self._handles[path] = h5py.File(path, "r", swmr=True)
-        return self._handles[path]
+        """按分片路径通过 LRU 缓存惰性获取或打开只读 SWMR HDF5 文件句柄。"""
+        handle = self._handles.get(path)
+        if handle is not None:
+            self._handles.move_to_end(path)
+            return handle
+        # 达到单进程句柄上限时淘汰最久未使用的分片，避免多 worker 场景耗尽文件描述符或内存。
+        while len(self._handles) >= self.max_open_files:
+            _, evicted = self._handles.popitem(last=False)
+            evicted.close()
+        handle = h5py.File(path, "r", swmr=True, rdcc_nbytes=self.rdcc_nbytes)
+        self._handles[path] = handle
+        return handle
 
     @staticmethod
     def _read_array(
-        dataset: h5py.Dataset, sample_index: int, axis_order: str
+        dataset: h5py.Dataset,
+        sample_index: int,
+        axis_order: str,
+        num_subcarriers: int | None = None,
     ) -> np.ndarray:
-        """按存储轴序切片读取单个样本，并将其轴顺序转置为逻辑维序。"""
+        """按存储轴序直接切片读取单个样本的有效子载波，并转为逻辑维序。"""
         if axis_order == "python":
+            if num_subcarriers is not None:
+                return np.asarray(dataset[sample_index, :, :num_subcarriers])
             return np.asarray(dataset[sample_index])
-        # MATLAB 导出的数据在存储上将样本维放在最后；切片后整体反转轴序即可恢复逻辑维序。
-        stored = np.asarray(dataset[..., sample_index])
+        # MATLAB 导出的数据将逻辑 [N, S, K, ...] 反转存储为 [..., K, S, N]，
+        # 直接在 HDF5 层切片 :num_subcarriers 可避免把混桶分片中的无效零填充读入内存。
+        if num_subcarriers is not None:
+            stored = np.asarray(dataset[..., :num_subcarriers, :, sample_index])
+        else:
+            stored = np.asarray(dataset[..., sample_index])
         return stored.transpose(tuple(reversed(range(stored.ndim))))
 
     def __getitem__(self, index: int) -> dict[str, Tensor]:
@@ -359,20 +420,25 @@ class MatlabH5Dataset(Dataset[dict[str, Tensor]]):
         names = ["rx_grid", "dmrs_grid", "dmrs_mask", "data_mask"]
         if self.require_targets:
             names.extend(("tx_symbols", "coded_bits"))
-        if self.has_channel_est:
-            names.append("channel_est")
         if self.require_targets and self.has_ideal_channel:
             names.append("ideal_channel")
-        if self.has_traditional_eq:
-            names.append("traditional_eq")
+        if self.include_baselines:
+            if self.has_channel_est:
+                names.append("channel_est")
+            if self.has_traditional_eq:
+                names.append("traditional_eq")
         for name in names:
-            value = self._read_array(handle[name], local_index, shard.axis_order)
-            # 先裁剪到该样本真实分配的 12 * num_rbs 个子载波，避免分片内无效零填充混入距离/功率计算。
-            value = np.ascontiguousarray(value[:, :num_subcarriers])
+            value = self._read_array(
+                handle[name], local_index, shard.axis_order, num_subcarriers
+            )
             if name in {"data_mask", "dmrs_mask"}:
-                result[name] = torch.from_numpy(value.astype(np.bool_))
+                if value.dtype != np.bool_:
+                    value = value.astype(np.bool_, copy=False)
+                result[name] = torch.from_numpy(np.ascontiguousarray(value))
             else:
-                result[name] = torch.from_numpy(value.astype(np.float32))
+                if value.dtype != np.float32:
+                    value = value.astype(np.float32, copy=False)
+                result[name] = torch.from_numpy(np.ascontiguousarray(value))
 
         bit_width = result.get("coded_bits", torch.empty(0)).shape[-1]
         if self.require_targets and bit_width < self.max_bits_per_symbol:
@@ -426,7 +492,12 @@ def padded_collate(samples: Sequence[dict[str, Tensor]]) -> dict[str, Tensor]:
 
 
 class ResourceGridBatchSampler(Sampler[list[int]]):
-    """按 ``num_rbs`` 分桶组批的采样器，避免不同带宽样本混批导致过多零填充。"""
+    """按 ``num_rbs`` 分桶组批的采样器，支持固定批大小或按总 RB 预算动态组批。
+
+    当配置 ``max_rbs_per_batch`` 时，各 RB 桶按 ``max_rbs_per_batch // num_rbs``
+    自动放大中小带宽桶的批大小，从而平衡各批次在 GPU 上的计算量与显存占用，缓解
+    不同 RB 桶混训导致的 GPU 利用率波动。
+    """
 
     def __init__(
         self,
@@ -436,23 +507,40 @@ class ResourceGridBatchSampler(Sampler[list[int]]):
         shuffle: bool,
         seed: int = 0,
         drop_last: bool = False,
+        max_rbs_per_batch: int | None = None,
+        max_batch_size: int | None = None,
     ) -> None:
         """按给定索引子集构造 RB 分桶采样器。
 
         Args:
             dataset: 源数据集实例，从中读取 ``num_rbs`` 元数据用于分桶。
             indices: 允许采样的样本索引列表（如训练集或验证集索引）。
-            batch_size: 每个小批次的样本上限。
+            batch_size: 未启用 ``max_rbs_per_batch`` 时的固定小批次样本上限。
             shuffle: 是否在每轮内打乱桶内样本顺序及最终批顺序。
             seed: 基础随机种子，结合 ``epoch`` 保证训练可复现。
-            drop_last: 为 True 时丢弃每个 RB 桶末尾不足 ``batch_size`` 的余批。
+            drop_last: 为 True 时丢弃每个 RB 桶末尾不足当前桶批大小的余批。
+            max_rbs_per_batch: 可选的单批总 RB 预算（如 ``2730`` 表示 273 RB 用 10、
+                52 RB 用 52），为 ``None`` 时退回固定 ``batch_size`` 模式。
+            max_batch_size: 启用动态 RB 预算时的单批样本数上限（如 ``128``），防止极小
+                RB 桶批大小过大影响梯度更新频次。
 
         Raises:
-            ValueError: 当 ``batch_size <= 0`` 时抛出。
+            ValueError: 当 ``batch_size``、``max_rbs_per_batch`` 或 ``max_batch_size``
+                为非正数时抛出。
         """
         if batch_size <= 0:
             raise ValueError("batch_size must be positive.")
+        if max_rbs_per_batch is not None and max_rbs_per_batch <= 0:
+            raise ValueError("max_rbs_per_batch must be positive.")
+        if max_batch_size is not None and max_batch_size <= 0:
+            raise ValueError("max_batch_size must be positive.")
         self.batch_size = int(batch_size)
+        self.max_rbs_per_batch = (
+            int(max_rbs_per_batch) if max_rbs_per_batch is not None else None
+        )
+        self.max_batch_size = (
+            int(max_batch_size) if max_batch_size is not None else None
+        )
         self.shuffle = shuffle
         self.seed = int(seed)
         self.drop_last = drop_last
@@ -463,6 +551,29 @@ class ResourceGridBatchSampler(Sampler[list[int]]):
             selected = values[dataset.metadata["num_rbs"][values] == num_rbs]
             self.buckets[int(num_rbs)] = selected
 
+    def bucket_batch_size(self, num_rbs: int) -> int:
+        """计算指定 RB 档位桶对应的有效批大小。
+
+        Args:
+            num_rbs: 当前桶的 RB 分配数量。
+
+        Returns:
+            该 RB 桶的单批样本上限（至少为 1）。
+        """
+        if self.max_rbs_per_batch is None:
+            return self.batch_size
+        size = max(1, self.max_rbs_per_batch // max(1, int(num_rbs)))
+        if self.max_batch_size is not None:
+            size = min(size, self.max_batch_size)
+        return size
+
+    def describe_buckets(self) -> dict[int, int]:
+        """返回每个 RB 档位到其有效批大小的映射，便于训练启动日志核查。"""
+        return {
+            num_rbs: self.bucket_batch_size(num_rbs)
+            for num_rbs in sorted(self.buckets)
+        }
+
     def set_epoch(self, epoch: int) -> None:
         """更新当前轮次编号，使各 epoch 产生确定但不同的乱序批序列。"""
         self.epoch = int(epoch)
@@ -471,7 +582,7 @@ class ResourceGridBatchSampler(Sampler[list[int]]):
         """生成每批仅包含相同 ``num_rbs`` 样本的索引列表迭代器。
 
         Yields:
-            长度为 ``batch_size``（或尾批不足时更短）的样本索引列表。
+            按当前桶批大小切分出的样本索引列表。
         """
         rng = np.random.default_rng(self.seed + self.epoch)
         batches: list[list[int]] = []
@@ -479,10 +590,11 @@ class ResourceGridBatchSampler(Sampler[list[int]]):
             values = self.buckets[num_rbs].copy()
             if self.shuffle:
                 rng.shuffle(values)
-            stop = len(values) if not self.drop_last else len(values) - len(values) % self.batch_size
-            for start in range(0, stop, self.batch_size):
-                batch = values[start : start + self.batch_size]
-                if len(batch) == self.batch_size or not self.drop_last:
+            bucket_bs = self.bucket_batch_size(num_rbs)
+            stop = len(values) if not self.drop_last else len(values) - len(values) % bucket_bs
+            for start in range(0, stop, bucket_bs):
+                batch = values[start : start + bucket_bs]
+                if len(batch) == bucket_bs or not self.drop_last:
                     batches.append(batch.tolist())
         if self.shuffle:
             rng.shuffle(batches)
@@ -491,8 +603,12 @@ class ResourceGridBatchSampler(Sampler[list[int]]):
     def __len__(self) -> int:
         """返回单个 epoch 产出的总批次数。"""
         if self.drop_last:
-            return sum(len(values) // self.batch_size for values in self.buckets.values())
+            return sum(
+                len(values) // self.bucket_batch_size(num_rbs)
+                for num_rbs, values in self.buckets.items()
+            )
         return sum(
-            (len(values) + self.batch_size - 1) // self.batch_size
-            for values in self.buckets.values()
+            (len(values) + self.bucket_batch_size(num_rbs) - 1)
+            // self.bucket_batch_size(num_rbs)
+            for num_rbs, values in self.buckets.items()
         )

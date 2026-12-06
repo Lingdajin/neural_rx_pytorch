@@ -55,7 +55,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default="cuda", choices=("cuda", "cpu"))
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--max-rbs-per-batch", type=int, default=None)
+    parser.add_argument("--max-batch-size", type=int, default=None)
     parser.add_argument("--num-workers", type=int, default=None)
+    parser.add_argument("--prefetch-factor", type=int, default=None)
     return parser.parse_args()
 
 
@@ -123,13 +126,37 @@ def main() -> None:
     training = config["training"]
     epochs = args.epochs or int(training["epochs"])
     batch_size = args.batch_size or int(training["batch_size"])
+    # 若命令行显式指定 --batch-size 且未传 --max-rbs-per-batch，则按固定批大小运行。
+    if args.max_rbs_per_batch is not None:
+        max_rbs_per_batch = int(args.max_rbs_per_batch)
+    elif args.batch_size is not None:
+        max_rbs_per_batch = None
+    else:
+        raw_budget = training.get("max_rbs_per_batch")
+        max_rbs_per_batch = int(raw_budget) if raw_budget is not None else None
+    raw_max_bs = (
+        args.max_batch_size
+        if args.max_batch_size is not None
+        else training.get("max_batch_size")
+    )
+    max_batch_size = int(raw_max_bs) if raw_max_bs is not None else None
     num_workers = args.num_workers if args.num_workers is not None else int(training["num_workers"])
+    raw_prefetch = (
+        args.prefetch_factor
+        if args.prefetch_factor is not None
+        else training.get("prefetch_factor")
+    )
+    prefetch_factor = int(raw_prefetch) if raw_prefetch is not None else 2
     seed = int(training["seed"])
     seed_everything(seed)
 
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but PyTorch cannot see a CUDA device. Use --device cpu.")
     device = torch.device(args.device)
+    if device.type == "cuda":
+        # 启用 TF32 矩阵乘与 cuDNN 算子自动寻优，充分释放 RTX 5090 算力。
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cudnn.benchmark = True
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -173,20 +200,40 @@ def main() -> None:
         f"Samples: train={len(splits['train'])}, validation={len(splits['validation'])}, "
         f"test={len(splits['test'])}"
     )
-    loader_options = dict(
+    loader_options: dict[str, object] = dict(
         num_workers=num_workers,
         pin_memory=device.type == "cuda",
         persistent_workers=num_workers > 0,
         collate_fn=padded_collate,
     )
+    if num_workers > 0:
+        loader_options["prefetch_factor"] = prefetch_factor
+    # 训练集视图跳过冗余的 channel_est 与 traditional_eq 读取以降低磁盘 IO；验证集保持完整基线对比。
+    train_dataset = dataset.clone(include_baselines=False)
     train_batch_sampler = ResourceGridBatchSampler(
-        dataset, splits["train"], batch_size, shuffle=True, seed=seed
+        train_dataset,
+        splits["train"],
+        batch_size,
+        shuffle=True,
+        seed=seed,
+        max_rbs_per_batch=max_rbs_per_batch,
+        max_batch_size=max_batch_size,
     )
     validation_batch_sampler = ResourceGridBatchSampler(
-        dataset, splits["validation"], batch_size, shuffle=False
+        dataset,
+        splits["validation"],
+        batch_size,
+        shuffle=False,
+        max_rbs_per_batch=max_rbs_per_batch,
+        max_batch_size=max_batch_size,
     )
+    if max_rbs_per_batch is not None:
+        print(
+            f"Dynamic RB batching (budget={max_rbs_per_batch} RBs/batch): "
+            f"{train_batch_sampler.describe_buckets()}"
+        )
     train_loader = DataLoader(
-        dataset, batch_sampler=train_batch_sampler, **loader_options
+        train_dataset, batch_sampler=train_batch_sampler, **loader_options
     )
     validation_loader = DataLoader(
         dataset, batch_sampler=validation_batch_sampler, **loader_options
@@ -296,6 +343,7 @@ def main() -> None:
             print("Early stopping: validation loss did not improve.")
             break
 
+    train_dataset.close()
     dataset.close()
     print(f"Best checkpoint: {output_dir / 'best.pt'}")
 
