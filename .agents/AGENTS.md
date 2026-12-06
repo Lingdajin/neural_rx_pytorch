@@ -148,3 +148,6 @@ D:\Anaconda_envs\envs\pytorch_env\python.exe -m unittest discover -s tests -v
 6. **模型结构变更同步绘图工作流（Model Architecture Diagram Workflow）**：
    - 凡修改现有模型结构（如 `neural_rx_pytorch/lstm_receiver.py`、`neural_rx_pytorch/model.py`、`neural_rx_pytorch/receivers.py`）、调整影响网络拓扑或维度的配置（如 `config/default_2x2.json`），或新增模型架构后，**必须调用工作区 skill `magpie-architecture-diagram`**（位于 `.agents/skills/magpie-architecture-diagram/SKILL.md`）。
    - 严格依据最新源码与默认配置，调用 **`nasmagpie` MCP 服务器**的 **Magpie Artifacts** 绘制并发布（或按 `id` 与最新 `version` 更新）自包含 HTML+SVG 模型结构图，同时在项目根目录 `doc/` 下同步保存一份本地副本（`doc/<model_slug>_architecture.html`），校验与源码完全一致后向用户交付 Artifact 在线地址与本地文件路径。
+7. **文档同步评估与更新规范（README Sync Check）**：
+   - 每次对本项目作出修改时，**必须自动读取项目根目录下的 `README.md` 与 `README_zh.md`**，评估本次变更是否影响其中描述的功能特性、模型架构、配置参数、目录结构、数据格式、依赖环境或命令行用法。
+   - 若评估认为需要更新文档，**必须在任务完成后同步更新 `README.md` 与 `README_zh.md`**，保持中英文文档内容一致。
