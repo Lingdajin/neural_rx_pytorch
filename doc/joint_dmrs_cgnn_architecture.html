@@ -5,57 +5,93 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>NeuralPDSCHReceiver 模型结构图</title>
 <style>
+
   :root {
     color-scheme: light dark;
-    --bg: #f8fafc;
+    --bg: #f4f7fb;
     --surface: #ffffff;
-    --surface-subtle: #f1f5f9;
+    --surface-subtle: #f8fafc;
+    --canvas-bg: #fafbfd;
+    --canvas-dot: rgba(148, 163, 184, 0.28);
+    --border: #e2e8f0;
     --fg: #0f172a;
-    --fg-sub: #1e293b;
-    --fg-muted: #475569;
-    --border: #cbd5e1;
+    --fg-sub: #334155;
+    --fg-muted: #64748b;
+    --badge-bg: #eef2f6;
 
-    --cyan-fill: #cef4fc;
-    --cyan-edge: #67bfd3;
-    --green-fill: #9ec980;
-    --green-edge: #6f9e52;
-    --container-fill: #dfecf8;
-    --container-edge: #84a3c0;
-    --subcontainer-fill: #eef5fc;
-    --subcontainer-edge: #9eb9d4;
-    --pill-fill: #e5f6fd;
-    --pill-edge: #68acc4;
-    --arrow: #4b6b8a;
-    --accent-blue: #1e4b85;
-    --evidence-arrow: #1d5fa3;
-    --badge-bg: #e2e8f0;
+    /* 6-Role Semantic Palette */
+    --io-fill: #f0f9ff;       --io-edge: #7dd3fc;       --io-accent: #0284c7;       --io-chip: rgba(2, 132, 199, 0.10);
+    --prep-fill: #f0fdfa;     --prep-edge: #5eead4;     --prep-accent: #0d9488;     --prep-chip: rgba(13, 148, 136, 0.10);
+    --comp-fill: #eef2ff;     --comp-edge: #a5b4fc;     --comp-accent: #4f46e5;     --comp-chip: rgba(79, 70, 229, 0.10);
+    --gate-fill: #fffbeb;     --gate-edge: #fcd34d;     --gate-accent: #d97706;     --gate-chip: rgba(217, 119, 6, 0.11);
+    --route-fill: #f5f3ff;    --route-edge: #c4b5fd;    --route-accent: #7c3aed;    --route-chip: rgba(124, 58, 237, 0.10);
+
+    --cont-fill: rgba(241, 245, 249, 0.78); --cont-edge: #94a3b8; --cont-badge: #334155;
+    --sub-fill: rgba(255, 255, 255, 0.92);  --sub-edge: #cbd5e1;  --sub-badge: #475569;
+    --pill-fill: #e0f2fe;     --pill-edge: #38bdf8;     --pill-fg: #0369a1;
+    --loop-pill-fill: #eef2ff; --loop-pill-edge: #818cf8; --loop-pill-fg: #3730a3;
+
+    --wire-main: #64748b;
+    --wire-evi: #0284c7;
+    --wire-loop: #4f46e5;
   }
 
   @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #0b111b;
+    :root:not([data-theme="light"]) {
+      --bg: #090e1a;
       --surface: #111827;
-      --surface-subtle: #182234;
+      --surface-subtle: #162032;
+      --canvas-bg: #0d1526;
+      --canvas-dot: rgba(148, 163, 184, 0.18);
+      --border: #263349;
       --fg: #f1f5f9;
-      --fg-sub: #e2e8f0;
+      --fg-sub: #cbd5e1;
       --fg-muted: #94a3b8;
-      --border: #334155;
-
-      --cyan-fill: #133b4d;
-      --cyan-edge: #38bdf8;
-      --green-fill: #21472c;
-      --green-edge: #4ade80;
-      --container-fill: #152236;
-      --container-edge: #60a5fa;
-      --subcontainer-fill: #1a2a42;
-      --subcontainer-edge: #7dd3fc;
-      --pill-fill: #123347;
-      --pill-edge: #38bdf8;
-      --arrow: #94a3b8;
-      --accent-blue: #93c5fd;
-      --evidence-arrow: #38bdf8;
       --badge-bg: #1e293b;
+
+      --io-fill: #0f2537;       --io-edge: #38bdf8;       --io-accent: #38bdf8;       --io-chip: rgba(56, 189, 248, 0.14);
+      --prep-fill: #0f2928;     --prep-edge: #2dd4bf;     --prep-accent: #2dd4bf;     --prep-chip: rgba(45, 212, 191, 0.14);
+      --comp-fill: #1b2042;     --comp-edge: #818cf8;     --comp-accent: #818cf8;     --comp-chip: rgba(129, 140, 248, 0.16);
+      --gate-fill: #2b210f;     --gate-edge: #fbbf24;     --gate-accent: #fbbf24;     --gate-chip: rgba(251, 191, 36, 0.14);
+      --route-fill: #241b3d;    --route-edge: #a78bfa;    --route-accent: #a78bfa;    --route-chip: rgba(167, 139, 250, 0.16);
+
+      --cont-fill: rgba(17, 28, 46, 0.84);   --cont-edge: #475569; --cont-badge: #475569;
+      --sub-fill: rgba(22, 34, 56, 0.92);    --sub-edge: #334155;  --sub-badge: #334155;
+      --pill-fill: #0f2d42;     --pill-edge: #38bdf8;     --pill-fg: #7dd3fc;
+      --loop-pill-fill: #1e234a; --loop-pill-edge: #818cf8; --loop-pill-fg: #c7d2fe;
+
+      --wire-main: #94a3b8;
+      --wire-evi: #38bdf8;
+      --wire-loop: #818cf8;
     }
+  }
+
+  :root[data-theme="dark"] {
+    --bg: #090e1a;
+    --surface: #111827;
+    --surface-subtle: #162032;
+    --canvas-bg: #0d1526;
+    --canvas-dot: rgba(148, 163, 184, 0.18);
+    --border: #263349;
+    --fg: #f1f5f9;
+    --fg-sub: #cbd5e1;
+    --fg-muted: #94a3b8;
+    --badge-bg: #1e293b;
+
+    --io-fill: #0f2537;       --io-edge: #38bdf8;       --io-accent: #38bdf8;       --io-chip: rgba(56, 189, 248, 0.14);
+    --prep-fill: #0f2928;     --prep-edge: #2dd4bf;     --prep-accent: #2dd4bf;     --prep-chip: rgba(45, 212, 191, 0.14);
+    --comp-fill: #1b2042;     --comp-edge: #818cf8;     --comp-accent: #818cf8;     --comp-chip: rgba(129, 140, 248, 0.16);
+    --gate-fill: #2b210f;     --gate-edge: #fbbf24;     --gate-accent: #fbbf24;     --gate-chip: rgba(251, 191, 36, 0.14);
+    --route-fill: #241b3d;    --route-edge: #a78bfa;    --route-accent: #a78bfa;    --route-chip: rgba(167, 139, 250, 0.16);
+
+    --cont-fill: rgba(17, 28, 46, 0.84);   --cont-edge: #475569; --cont-badge: #475569;
+    --sub-fill: rgba(22, 34, 56, 0.92);    --sub-edge: #334155;  --sub-badge: #334155;
+    --pill-fill: #0f2d42;     --pill-edge: #38bdf8;     --pill-fg: #7dd3fc;
+    --loop-pill-fill: #1e234a; --loop-pill-edge: #818cf8; --loop-pill-fg: #c7d2fe;
+
+    --wire-main: #94a3b8;
+    --wire-evi: #38bdf8;
+    --wire-loop: #818cf8;
   }
 
   * { box-sizing: border-box; }
@@ -66,6 +102,7 @@
     color: var(--fg);
     font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     line-height: 1.5;
+    font-variant-numeric: tabular-nums;
   }
 
   .page {
@@ -88,24 +125,44 @@
     gap: 14px;
   }
 
+  .title-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 4px;
+  }
+
   .title-block h1 {
-    margin: 0 0 4px;
-    font-size: 1.25rem;
+    margin: 0;
+    font-size: 1.24rem;
     font-weight: 700;
     letter-spacing: -0.01em;
   }
 
+  .arch-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 9px;
+    border-radius: 6px;
+    background: var(--comp-fill);
+    border: 1px solid var(--comp-edge);
+    color: var(--comp-accent);
+    font-size: 0.78rem;
+    font-weight: 700;
+  }
+
   .title-block p {
     margin: 0;
-    font-size: 0.86rem;
+    font-size: 0.85rem;
     color: var(--fg-muted);
   }
 
   .badges {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px;
-    margin-top: 8px;
+    gap: 7px;
+    margin-top: 9px;
   }
 
   .badge {
@@ -115,7 +172,7 @@
     border-radius: 999px;
     background: var(--badge-bg);
     color: var(--fg-sub);
-    font-size: 0.76rem;
+    font-size: 0.75rem;
     font-weight: 600;
   }
 
@@ -123,33 +180,113 @@
     font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace;
   }
 
-  .actions {
+  .toolbar {
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
     align-items: center;
   }
 
-  .btn {
+  .seg-group {
+    display: inline-flex;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+    background: var(--surface-subtle);
+  }
+
+  .seg-btn, .btn {
     appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--fg-sub);
+    padding: 6px 10px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+  }
+
+  .seg-btn + .seg-btn { border-left: 1px solid var(--border); }
+  .seg-btn.active {
+    background: var(--comp-fill);
+    color: var(--comp-accent);
+  }
+  .seg-btn:hover:not(.active) { background: var(--badge-bg); }
+
+  .btn {
     border: 1px solid var(--border);
     background: var(--surface-subtle);
     color: var(--fg);
     border-radius: 8px;
     padding: 6px 12px;
-    font-size: 0.82rem;
-    font-weight: 600;
-    cursor: pointer;
-    transition: border-color 0.15s ease, transform 0.1s ease;
   }
-
-  .btn:hover { border-color: var(--accent-blue); }
+  .btn:hover { border-color: var(--comp-accent); color: var(--comp-accent); }
   .btn:active { transform: translateY(1px); }
 
   .diagram-card {
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 14px;
+    overflow: hidden;
+  }
+
+  .legend-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 18px;
+    padding: 10px 16px;
+    background: var(--surface-subtle);
+    border-bottom: 1px solid var(--border);
+    font-size: 0.76rem;
+    color: var(--fg-sub);
+  }
+
+  .legend-items {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 16px;
+  }
+
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+  }
+
+  .swatch {
+    width: 14px;
+    height: 11px;
+    border-radius: 3px;
+    border: 1.5px solid transparent;
+    display: inline-block;
+  }
+  .swatch.io { background: var(--io-fill); border-color: var(--io-accent); }
+  .swatch.prep { background: var(--prep-fill); border-color: var(--prep-accent); }
+  .swatch.comp { background: var(--comp-fill); border-color: var(--comp-accent); }
+  .swatch.gate { background: var(--gate-fill); border-color: var(--gate-accent); }
+  .swatch.route { background: var(--route-fill); border-color: var(--route-accent); }
+
+  .wire-sample {
+    width: 22px;
+    height: 2px;
+    display: inline-block;
+    border-radius: 2px;
+  }
+  .wire-sample.main { background: var(--wire-main); }
+  .wire-sample.evi { border-top: 2px dashed var(--wire-evi); height: 0; }
+  .wire-sample.loop { background: var(--wire-loop); height: 2.4px; }
+
+  .hover-hint {
+    font-size: 0.75rem;
+    color: var(--fg-muted);
+  }
+
+  .diagram-scroll {
     padding: 12px;
     overflow: auto;
   }
@@ -168,28 +305,9 @@
     user-select: text;
   }
 
-  .box-cyan { fill: var(--cyan-fill); stroke: var(--cyan-edge); stroke-width: 1.4; }
-  .box-green { fill: var(--green-fill); stroke: var(--green-edge); stroke-width: 1.4; }
-  .box-container { fill: var(--container-fill); stroke: var(--container-edge); stroke-width: 1.5; stroke-dasharray: 7 5; }
-  .box-subcontainer { fill: var(--subcontainer-fill); stroke: var(--subcontainer-edge); stroke-width: 1.25; stroke-dasharray: 5 4; }
-  .box-pill { fill: var(--pill-fill); stroke: var(--pill-edge); stroke-width: 1.3; }
-
-  .wire { fill: none; stroke: var(--arrow); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-  .wire-evi { fill: none; stroke: var(--evidence-arrow); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-  .dot { fill: var(--arrow); }
-  .dot-evi { fill: var(--evidence-arrow); }
-
-  .t-title { fill: var(--fg); font-size: 13.5px; font-weight: 700; }
-  .t-subtitle { fill: var(--accent-blue); font-size: 12.2px; font-weight: 700; }
-  .t-node { fill: var(--fg); font-size: 12.2px; font-weight: 700; }
-  .t-sub { fill: var(--fg-sub); font-size: 10.9px; font-weight: 500; }
-  .t-mono { fill: var(--fg-sub); font-size: 10.8px; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
-  .t-pill { fill: var(--evidence-arrow); font-size: 11px; font-weight: 700; }
-  .t-note { fill: var(--fg-muted); font-size: 11px; font-weight: 500; }
-
   .meta-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
     gap: 14px;
   }
 
@@ -202,37 +320,69 @@
 
   .meta-card h2 {
     margin: 0 0 10px;
-    font-size: 0.96rem;
+    font-size: 0.95rem;
     font-weight: 700;
   }
 
   table {
     width: 100%;
     border-collapse: collapse;
-    font-size: 0.82rem;
+    font-size: 0.81rem;
   }
 
   th, td {
     text-align: left;
-    padding: 6px 8px;
+    padding: 7px 8px;
     border-bottom: 1px solid var(--border);
-    vertical-align: top;
+    vertical-align: middle;
   }
 
   th {
     color: var(--fg-muted);
     font-weight: 600;
-    font-size: 0.78rem;
+    font-size: 0.76rem;
+    background: var(--surface-subtle);
   }
 
   tr:last-child td { border-bottom: none; }
+
+  .pct-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 108px;
+  }
+
+  .pct-bar-bg {
+    flex: 1;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--badge-bg);
+    overflow: hidden;
+  }
+
+  .pct-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--comp-accent);
+  }
+
+  .pct-text {
+    min-width: 40px;
+    text-align: right;
+    color: var(--fg-sub);
+  }
+
 </style>
 </head>
 <body>
 <main class="page">
   <section class="header">
     <div class="title-block">
-      <h1>NeuralPDSCHReceiver (<span class="mono">joint_dmrs_cgnn_v1</span>) 网络结构图</h1>
+      <div class="title-row">
+        <h1>NeuralPDSCHReceiver 模型结构图</h1>
+        <span class="arch-pill mono">joint_dmrs_cgnn_v1</span>
+      </div>
       <p>2×2 MIMO 5G NR PDSCH 导频感知联合卷积图神经接收机（向后兼容模型）— 多尺度空洞卷积导频扩散 · 63ch 证据 · 6 步迭代跨层干扰消除</p>
       <div class="badges">
         <span class="badge">总参数量 334,005 (0.334 M)</span>
@@ -242,417 +392,674 @@
         <span class="badge">无 CSI 输入泄露</span>
       </div>
     </div>
-    <div class="actions">
-      <button class="btn" type="button" id="zoom-out">缩小</button>
-      <button class="btn" type="button" id="zoom-reset">100%</button>
-      <button class="btn" type="button" id="zoom-in">放大</button>
+    <div class="toolbar">
+      <div class="seg-group" role="group" aria-label="主题切换">
+        <button class="seg-btn active" type="button" data-theme-set="auto">自动</button>
+        <button class="seg-btn" type="button" data-theme-set="light">浅色</button>
+        <button class="seg-btn" type="button" data-theme-set="dark">深色</button>
+      </div>
+      <div class="seg-group" role="group" aria-label="视图缩放">
+        <button class="seg-btn" type="button" id="zoom-out">缩小</button>
+        <button class="seg-btn active" type="button" id="zoom-fit">适应</button>
+        <button class="seg-btn" type="button" id="zoom-100">100%</button>
+        <button class="seg-btn" type="button" id="zoom-in">放大</button>
+      </div>
       <button class="btn" type="button" id="download-svg">导出 SVG</button>
     </div>
   </section>
 
   <section class="diagram-card">
-    <div class="diagram-stage" id="diagram-stage">
-      <svg id="arch-svg" viewBox="0 0 1440 1525" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="NeuralPDSCHReceiver 网络结构图">
-        <defs>
-          <marker id="arrow" viewBox="0 0 10 10" refX="9.2" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-            <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="var(--arrow)" />
-          </marker>
-          <marker id="arrow-evi" viewBox="0 0 10 10" refX="9.2" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-            <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="var(--evidence-arrow)" />
-          </marker>
-        </defs>
-
-        <!-- ================= Row 1: 7 Inputs ================= -->
-        <g id="inputs">
-          <rect class="box-cyan" x="36" y="22" width="166" height="54" rx="10" />
-          <text class="t-node" x="119" y="44" text-anchor="middle">rx_grid</text>
-          <text class="t-mono" x="119" y="63" text-anchor="middle">[B, S, K, 2, 2]</text>
-
-          <rect class="box-cyan" x="218" y="22" width="130" height="54" rx="10" />
-          <text class="t-node" x="283" y="44" text-anchor="middle">noise_var</text>
-          <text class="t-mono" x="283" y="63" text-anchor="middle">[B]</text>
-
-          <rect class="box-cyan" x="364" y="22" width="130" height="54" rx="10" />
-          <text class="t-node" x="429" y="44" text-anchor="middle">num_rbs</text>
-          <text class="t-mono" x="429" y="63" text-anchor="middle">[B]</text>
-
-          <rect class="box-cyan" x="556" y="22" width="174" height="54" rx="10" />
-          <text class="t-node" x="643" y="44" text-anchor="middle">dmrs_grid</text>
-          <text class="t-mono" x="643" y="63" text-anchor="middle">[B, S, K, 2, 2]</text>
-
-          <rect class="box-cyan" x="748" y="22" width="166" height="54" rx="10" />
-          <text class="t-node" x="831" y="44" text-anchor="middle">dmrs_mask</text>
-          <text class="t-mono" x="831" y="63" text-anchor="middle">[B, S, K, 2]</text>
-
-          <rect class="box-cyan" x="932" y="22" width="166" height="54" rx="10" />
-          <text class="t-node" x="1015" y="44" text-anchor="middle">data_mask</text>
-          <text class="t-mono" x="1015" y="63" text-anchor="middle">[B, S, K, 2]</text>
-
-          <rect class="box-cyan" x="1124" y="22" width="280" height="54" rx="10" />
-          <text class="t-node" x="1264" y="44" text-anchor="middle">qm / code_rate</text>
-          <text class="t-sub" x="1264" y="63" text-anchor="middle">各 [B]（条件嵌入与稀疏路由键）</text>
-        </g>
-
-        <!-- ================= Row 2: Norm & Condition MLP ================= -->
-        <g id="preprocess">
-          <rect class="box-green" x="36" y="122" width="504" height="96" rx="11" />
-          <text class="t-title" x="288" y="146" text-anchor="middle">(1) 占用 RE RMS 归一化 (FP32)</text>
-          <text class="t-mono" x="288" y="168" text-anchor="middle">occupied = any(data_mask) | any(dmrs_mask)  [B, S, K]</text>
-          <text class="t-sub" x="288" y="191" text-anchor="middle">rx_norm = rx_grid / rms,   n<tspan baseline-shift="sub" font-size="78%">0,norm</tspan> = noise_var / rms<tspan baseline-shift="super" font-size="78%">2</tspan></text>
-
-          <rect class="box-green" x="1124" y="122" width="280" height="96" rx="11" />
-          <text class="t-title" x="1264" y="148" text-anchor="middle">(2) 条件编码 MLP (self.condition)</text>
-          <text class="t-mono" x="1264" y="170" text-anchor="middle">[qm / 10, code_rate, num_rbs / 275]</text>
-          <text class="t-mono" x="1264" y="191" text-anchor="middle">Linear(3→16) → SiLU → Linear(16→16) → SiLU</text>
-        </g>
-
-        <!-- Row 1 -> Row 2 -->
-        <path class="wire" d="M 119 76 L 119 122" marker-end="url(#arrow)" />
-        <path class="wire" d="M 283 76 L 283 122" marker-end="url(#arrow)" />
-        <!-- num_rbs feeds condition MLP (3 inputs) -->
-        <path class="wire" d="M 429 76 L 429 86 L 1188 86 L 1188 122" marker-end="url(#arrow)" />
-        <path class="wire" d="M 1280 76 L 1280 122" marker-end="url(#arrow)" />
-
-        <!-- dmrs_mask & data_mask routing to (1) and (3) -->
-        <path class="wire" d="M 831 76 L 831 98" />
-        <circle class="dot" cx="831" cy="98" r="3.2" />
-        <path class="wire" d="M 831 98 L 486 98 L 486 122" marker-end="url(#arrow)" />
-
-        <path class="wire" d="M 1015 76 L 1015 110" />
-        <circle class="dot" cx="1015" cy="110" r="3.2" />
-        <path class="wire" d="M 1015 110 L 514 110 L 514 122" marker-end="url(#arrow)" />
-
-        <!-- ================= Row 3: (3) Raw Evidence (8 items = 31ch) ================= -->
-        <g id="raw-evidence">
-          <rect class="box-container" x="36" y="250" width="1368" height="196" rx="13" />
-          <text class="t-title" x="58" y="275" text-anchor="start">(3) 原始证据构造  <tspan class="t-mono">raw_evidence  [B, 2, 31, S, K]</tspan></text>
-
-          <!-- 8 feature capsules y=318..376 -->
-          <rect class="box-cyan" x="54" y="318" width="130" height="58" rx="9" />
-          <text class="t-node" x="119" y="342" text-anchor="middle">接收信号</text>
-          <text class="t-sub" x="119" y="361" text-anchor="middle">4ch</text>
-
-          <rect class="box-cyan" x="198" y="318" width="130" height="58" rx="9" />
-          <text class="t-node" x="263" y="342" text-anchor="middle">DMRS数据</text>
-          <text class="t-sub" x="263" y="361" text-anchor="middle">2ch</text>
-
-          <rect class="box-cyan" x="342" y="318" width="130" height="58" rx="9" />
-          <text class="t-node" x="407" y="342" text-anchor="middle">DMRS掩码</text>
-          <text class="t-sub" x="407" y="361" text-anchor="middle">1ch</text>
-
-          <rect class="box-cyan" x="486" y="318" width="170" height="58" rx="9" />
-          <text class="t-node" x="571" y="342" text-anchor="middle">接收×共轭导频</text>
-          <text class="t-sub" x="571" y="361" text-anchor="middle">4ch</text>
-
-          <rect class="box-cyan" x="670" y="318" width="228" height="58" rx="9" />
-          <text class="t-node" x="784" y="342" text-anchor="middle">时频导频归一化距离</text>
-          <text class="t-sub" x="784" y="361" text-anchor="middle">2ch (Δt/(S-1), Δf/(K-1))</text>
-
-          <rect class="box-cyan" x="912" y="318" width="124" height="58" rx="9" />
-          <text class="t-node" x="974" y="342" text-anchor="middle">数据掩码</text>
-          <text class="t-sub" x="974" y="361" text-anchor="middle">1ch</text>
-
-          <rect class="box-cyan" x="1050" y="318" width="128" height="58" rx="9" />
-          <text class="t-node" x="1114" y="342" text-anchor="middle">log n<tspan baseline-shift="sub" font-size="78%">0</tspan></text>
-          <text class="t-sub" x="1114" y="361" text-anchor="middle">1ch</text>
-
-          <rect class="box-cyan" x="1192" y="318" width="192" height="58" rx="9" />
-          <text class="t-node" x="1288" y="342" text-anchor="middle">条件编码</text>
-          <text class="t-sub" x="1288" y="361" text-anchor="middle">16ch</text>
-
-          <!-- Concat bar y=394..432 -->
-          <rect class="box-green" x="372" y="394" width="696" height="38" rx="9" />
-          <text class="t-node" x="720" y="417" text-anchor="middle">通道拼接 31ch（dim=2） → raw_evidence [B, 2, 31, S, K]</text>
-        </g>
-
-        <!-- Entering (3) cleanly to the right of title (x >= 480) -->
-        <path class="wire" d="M 480 218 L 480 286" />
-        <circle class="dot" cx="480" cy="286" r="3.2" />
-        <path class="wire" d="M 480 286 L 119 286 L 119 318" marker-end="url(#arrow)" />
-        <path class="wire" d="M 480 286 L 552 286 L 552 318" marker-end="url(#arrow)" />
-        <circle class="dot" cx="552" cy="286" r="3.2" />
-        <path class="wire" d="M 552 286 L 1114 286 L 1114 318" marker-end="url(#arrow)" />
-
-        <path class="wire" d="M 643 76 L 643 297" />
-        <circle class="dot" cx="643" cy="297" r="3.2" />
-        <path class="wire" d="M 643 297 L 263 297 L 263 318" marker-end="url(#arrow)" />
-        <path class="wire" d="M 643 297 L 590 297 L 590 318" marker-end="url(#arrow)" />
-
-        <path class="wire" d="M 831 98 L 831 308" />
-        <circle class="dot" cx="831" cy="308" r="3.2" />
-        <path class="wire" d="M 831 308 L 407 308 L 407 318" marker-end="url(#arrow)" />
-        <path class="wire" d="M 831 308 L 784 308 L 784 318" marker-end="url(#arrow)" />
-        <circle class="dot" cx="784" cy="308" r="3.2" />
-
-        <path class="wire" d="M 1015 110 L 1015 268 L 974 268 L 974 318" marker-end="url(#arrow)" />
-        <path class="wire" d="M 1288 218 L 1288 318" marker-end="url(#arrow)" />
-
-        <!-- Merge 8 items into concat bar -->
-        <path class="wire" d="M 119 376 L 119 385 L 1288 385 L 1288 376" />
-        <path class="wire" d="M 263 376 L 263 385" /><circle class="dot" cx="263" cy="385" r="3.0" />
-        <path class="wire" d="M 407 376 L 407 385" /><circle class="dot" cx="407" cy="385" r="3.0" />
-        <path class="wire" d="M 571 376 L 571 385" /><circle class="dot" cx="571" cy="385" r="3.0" />
-        <path class="wire" d="M 784 376 L 784 385" /><circle class="dot" cx="784" cy="385" r="3.0" />
-        <path class="wire" d="M 974 376 L 974 385" /><circle class="dot" cx="974" cy="385" r="3.0" />
-        <path class="wire" d="M 1114 376 L 1114 385" /><circle class="dot" cx="1114" cy="385" r="3.0" />
-        <circle class="dot" cx="720" cy="385" r="3.2" />
-        <path class="wire" d="M 720 385 L 720 394" marker-end="url(#arrow)" />
-
-        <!-- ================= Row 4: (4) PilotEncoder & Evidence Concat ================= -->
-        <g id="pilot-encoder">
-          <rect class="box-container" x="36" y="472" width="1368" height="184" rx="13" />
-          <text class="t-title" x="92" y="497" text-anchor="start">(4) 稀疏导频多尺度空洞卷积扩散与证据拼接 (<tspan class="t-mono">self.pilot_encoder</tspan>，<tspan class="t-mono">PilotEncoder</tspan>)</text>
-
-          <rect class="box-green" x="108" y="516" width="256" height="64" rx="10" />
-          <text class="t-node" x="236" y="536" text-anchor="middle">重排 &amp; 输入卷积块</text>
-          <text class="t-mono" x="236" y="553" text-anchor="middle">[B·2, 31, S, K] → ConvBlock(31→32)</text>
-          <text class="t-sub" x="236" y="569" text-anchor="middle">2×(SepConv3×3 d=1 + GN(8) + SiLU)</text>
-
-          <rect class="box-green" x="396" y="516" width="398" height="64" rx="10" />
-          <text class="t-node" x="595" y="536" text-anchor="middle">多尺度空洞卷积残差扩散 (×3)</text>
-          <text class="t-mono" x="595" y="553" text-anchor="middle">for d in (1, 2, 4): state ← state + ConvBlock(32→32, d)</text>
-          <text class="t-sub" x="595" y="569" text-anchor="middle">递增空洞率覆盖符号间与子载波间稀疏导频间隔</text>
-
-          <rect class="box-green" x="826" y="516" width="270" height="64" rx="10" />
-          <text class="t-node" x="961" y="536" text-anchor="middle">输出归一化 &amp; 视图还原</text>
-          <text class="t-mono" x="961" y="553" text-anchor="middle">GroupNorm(8, 32) → SiLU</text>
-          <text class="t-mono" x="961" y="569" text-anchor="middle">reshape [B, 2, 32, S, K]</text>
-
-          <rect class="box-cyan" x="1128" y="516" width="256" height="64" rx="10" />
-          <text class="t-node" x="1256" y="538" text-anchor="middle">导频扩散特征</text>
-          <text class="t-mono" x="1256" y="556" text-anchor="middle">pilot_features</text>
-          <text class="t-mono" x="1256" y="571" text-anchor="middle">[B, 2, 32, S, K]</text>
-
-          <path class="wire" d="M 364 548 L 396 548" marker-end="url(#arrow)" />
-          <path class="wire" d="M 794 548 L 826 548" marker-end="url(#arrow)" />
-          <path class="wire" d="M 1096 548 L 1128 548" marker-end="url(#arrow)" />
-
-          <!-- Evidence Concat -->
-          <rect class="box-cyan" x="280" y="598" width="880" height="46" rx="10" />
-          <text class="t-node" x="720" y="617" text-anchor="middle">增强固定证据拼接 (Evidence Concat)</text>
-          <text class="t-mono" x="720" y="635" text-anchor="middle">concat[raw_evidence(31) || pilot_features(32)] (dim=2) → evidence [B, 2, 63, S, K]</text>
-        </g>
-
-        <!-- (3) -> (4) bypass along left corridor x=62 -->
-        <path class="wire" d="M 720 432 L 720 459 L 62 459 L 62 548" />
-        <circle class="dot" cx="62" cy="548" r="3.2" />
-        <path class="wire" d="M 62 548 L 108 548" marker-end="url(#arrow)" />
-        <path class="wire-evi" d="M 62 548 L 62 621 L 280 621" marker-end="url(#arrow-evi)" />
-        <text class="t-pill" x="172" y="613" text-anchor="middle">raw_evidence 31ch</text>
-
-        <path class="wire" d="M 1256 580 L 1256 621 L 1160 621" marker-end="url(#arrow)" />
-        <text class="t-subtitle" x="1208" y="613" text-anchor="middle">32ch</text>
-
-        <!-- ================= Row 5: (5) Modulation-Routed StateInit ================= -->
-        <g id="state-inits">
-          <rect class="box-container" x="36" y="682" width="1368" height="126" rx="13" />
-          <text class="t-title" x="72" y="707" text-anchor="start">(5) 调制阶数稀疏路由状态初始化 (<tspan class="t-mono">self.state_inits</tspan>，5 套独立 ConvBlock(63→64)：训练分开更新 / 推理仅激活命中分支)</text>
-
-          <rect class="box-cyan" x="76" y="726" width="194" height="68" rx="10" />
-          <text class="t-node" x="173" y="746" text-anchor="middle">按 qm 稀疏路由器</text>
-          <text class="t-sub" x="173" y="764" text-anchor="middle">仅抽取批内出现的 qm</text>
-          <text class="t-sub" x="173" y="781" text-anchor="middle">未命中分支完全跳过</text>
-
-          <!-- 5 state_inits branches -->
-          <rect class="box-green" x="310" y="726" width="152" height="68" rx="10" />
-          <text class="t-mono" x="386" y="746" text-anchor="middle">state_inits["2"]</text>
-          <text class="t-sub" x="386" y="764" text-anchor="middle">QPSK (Q<tspan baseline-shift="sub" font-size="78%">m</tspan>=2)</text>
-          <text class="t-mono" x="386" y="781" text-anchor="middle">ConvBlock(63→64)</text>
-
-          <rect class="box-green" x="478" y="726" width="152" height="68" rx="10" />
-          <text class="t-mono" x="554" y="746" text-anchor="middle">state_inits["4"]</text>
-          <text class="t-sub" x="554" y="764" text-anchor="middle">16QAM (Q<tspan baseline-shift="sub" font-size="78%">m</tspan>=4)</text>
-          <text class="t-mono" x="554" y="781" text-anchor="middle">ConvBlock(63→64)</text>
-
-          <rect class="box-green" x="646" y="726" width="152" height="68" rx="10" />
-          <text class="t-mono" x="722" y="746" text-anchor="middle">state_inits["6"]</text>
-          <text class="t-sub" x="722" y="764" text-anchor="middle">64QAM (Q<tspan baseline-shift="sub" font-size="78%">m</tspan>=6)</text>
-          <text class="t-mono" x="722" y="781" text-anchor="middle">ConvBlock(63→64)</text>
-
-          <rect class="box-green" x="814" y="726" width="152" height="68" rx="10" />
-          <text class="t-mono" x="890" y="746" text-anchor="middle">state_inits["8"]</text>
-          <text class="t-sub" x="890" y="764" text-anchor="middle">256QAM (Q<tspan baseline-shift="sub" font-size="78%">m</tspan>=8)</text>
-          <text class="t-mono" x="890" y="781" text-anchor="middle">ConvBlock(63→64)</text>
-
-          <rect class="box-green" x="982" y="726" width="152" height="68" rx="10" />
-          <text class="t-mono" x="1058" y="746" text-anchor="middle">state_inits["10"]</text>
-          <text class="t-sub" x="1058" y="764" text-anchor="middle">1024QAM (Q<tspan baseline-shift="sub" font-size="78%">m</tspan>=10)</text>
-          <text class="t-mono" x="1058" y="781" text-anchor="middle">ConvBlock(63→64)</text>
-
-          <!-- Inverse permute -->
-          <rect class="box-cyan" x="1176" y="726" width="208" height="68" rx="10" />
-          <text class="t-node" x="1280" y="746" text-anchor="middle">逆置换还原批顺序 → State<tspan baseline-shift="sub" font-size="78%">0</tspan></text>
-          <text class="t-mono" x="1280" y="765" text-anchor="middle">[B, 2, 64, S, K]</text>
-          <text class="t-sub" x="1280" y="782" text-anchor="middle">(单调制批零拷贝直通)</text>
-        </g>
-
-        <!-- Evidence Concat -> (5) router via left corridor x=54 -->
-        <path class="wire" d="M 720 644 L 720 669 L 54 669 L 54 760 L 76 760" marker-end="url(#arrow)" />
-
-        <!-- Fan-out above branches y=717, fan-in below branches y=801 -->
-        <path class="wire" d="M 270 760 L 290 760 L 290 717 L 1058 717" />
-        <circle class="dot" cx="290" cy="760" r="3.2" />
-        <circle class="dot" cx="386" cy="717" r="3.0" /><path class="wire" d="M 386 717 L 386 726" marker-end="url(#arrow)" />
-        <circle class="dot" cx="554" cy="717" r="3.0" /><path class="wire" d="M 554 717 L 554 726" marker-end="url(#arrow)" />
-        <circle class="dot" cx="722" cy="717" r="3.0" /><path class="wire" d="M 722 717 L 722 726" marker-end="url(#arrow)" />
-        <circle class="dot" cx="890" cy="717" r="3.0" /><path class="wire" d="M 890 717 L 890 726" marker-end="url(#arrow)" />
-        <path class="wire" d="M 1058 717 L 1058 726" marker-end="url(#arrow)" />
-
-        <path class="wire" d="M 386 794 L 386 801 L 1154 801 L 1154 760 L 1176 760" marker-end="url(#arrow)" />
-        <path class="wire" d="M 554 794 L 554 801" /><circle class="dot" cx="554" cy="801" r="3.0" />
-        <path class="wire" d="M 722 794 L 722 801" /><circle class="dot" cx="722" cy="801" r="3.0" />
-        <path class="wire" d="M 890 794 L 890 801" /><circle class="dot" cx="890" cy="801" r="3.0" />
-        <path class="wire" d="M 1058 794 L 1058 801" /><circle class="dot" cx="1058" cy="801" r="3.0" />
-
-        <!-- ================= Row 6: (6) ReceiverIteration x 6 ================= -->
-        <g id="iterations">
-          <rect class="box-container" x="36" y="842" width="1368" height="340" rx="13" />
-          <text class="t-title" x="62" y="867" text-anchor="start">(6) ReceiverIteration × 6  (<tspan class="t-mono">self.iterations</tspan>，2×2 层间联合检测与门控空洞卷积状态更新)</text>
-
-          <rect class="box-subcontainer" x="92" y="886" width="1294" height="248" rx="10" />
-          <text class="t-subtitle" x="108" y="908" text-anchor="start">(6a) 单步迭代层间消息交换与门控残差更新 (ReceiverIteration，每步不共享权重，dilation 周期取 1, 2, 4)</text>
-
-          <!-- Evidence Pill above update ConvBlock -->
-          <rect class="box-pill" x="582" y="922" width="352" height="24" rx="8" />
-          <text class="t-pill" x="758" y="938" text-anchor="middle">来自 (4) 增强固定证据 evidence [B, 2, 63, S, K]</text>
-
-          <rect class="box-green" x="108" y="962" width="196" height="86" rx="9" />
-          <text class="t-node" x="206" y="984" text-anchor="middle">message</text>
-          <text class="t-mono" x="206" y="1003" text-anchor="middle">Conv2d(64→64, 1×1)</text>
-          <text class="t-mono" x="206" y="1020" text-anchor="middle">→ SiLU</text>
-          <text class="t-sub" x="206" y="1037" text-anchor="middle">[B, 2, 64, S, K]</text>
-
-          <rect class="box-green" x="326" y="962" width="212" height="86" rx="9" />
-          <text class="t-node" x="432" y="984" text-anchor="middle">跨层干扰消息聚合</text>
-          <text class="t-mono" x="432" y="1003" text-anchor="middle">msg = (Σm - m<tspan baseline-shift="sub" font-size="78%">self</tspan>) / (L - 1)</text>
-          <text class="t-sub" x="432" y="1020" text-anchor="middle">聚合其余空间层消息</text>
-          <text class="t-mono" x="432" y="1037" text-anchor="middle">[B, 2, 64, S, K]</text>
-
-          <rect class="box-green" x="560" y="962" width="396" height="86" rx="9" />
-          <text class="t-node" x="758" y="984" text-anchor="middle">update ConvBlock</text>
-          <text class="t-mono" x="758" y="1003" text-anchor="middle">concat[state || msg || evidence] = 191ch</text>
-          <text class="t-mono" x="758" y="1020" text-anchor="middle">ConvBlock(191→64, d = 1, 2, 4, 1, 2, 4)</text>
-          <text class="t-sub" x="758" y="1037" text-anchor="middle">2×(SepConv3×3 + GroupNorm(8, 64) + SiLU)</text>
-
-          <rect class="box-green" x="978" y="962" width="184" height="86" rx="9" />
-          <text class="t-node" x="1070" y="984" text-anchor="middle">gate</text>
-          <text class="t-mono" x="1070" y="1003" text-anchor="middle">Conv2d(64→64, 1×1)</text>
-          <text class="t-mono" x="1070" y="1020" text-anchor="middle">→ Sigmoid</text>
-          <text class="t-mono" x="1070" y="1037" text-anchor="middle">g ⊙ Δ</text>
-
-          <rect class="box-green" x="1184" y="962" width="184" height="86" rx="9" />
-          <text class="t-node" x="1276" y="984" text-anchor="middle">残差更新</text>
-          <text class="t-mono" x="1276" y="1005" text-anchor="middle">state ← state + g ⊙ Δ</text>
-          <text class="t-mono" x="1276" y="1027" text-anchor="middle">[B, 2, 64, S, K]</text>
-
-          <path class="wire" d="M 304 1005 L 326 1005" marker-end="url(#arrow)" />
-          <path class="wire" d="M 538 1005 L 560 1005" marker-end="url(#arrow)" />
-          <path class="wire" d="M 956 1005 L 978 1005" marker-end="url(#arrow)" />
-          <path class="wire" d="M 1162 1005 L 1184 1005" marker-end="url(#arrow)" />
-          <path class="wire-evi" d="M 758 946 L 758 962" marker-end="url(#arrow-evi)" />
-
-          <!-- Schedule badge inside (6a) -->
-          <rect class="box-pill" x="300" y="1076" width="878" height="38" rx="9" />
-          <text class="t-sub" x="739" y="1099" text-anchor="middle">
-            6 步空洞率周期调度：<tspan class="t-mono">iter 0 (d=1) → iter 1 (d=2) → iter 2 (d=4) → iter 3 (d=1) → iter 4 (d=2) → iter 5 (d=4)</tspan>
-          </text>
-
-          <!-- Outer track x=54: State0 in + x6 loop back -->
-          <path class="wire" d="M 1280 794 L 1280 829 L 54 829 L 54 1005" />
-          <text class="t-mono" x="340" y="822" text-anchor="middle">State<tspan baseline-shift="sub" font-size="78%">0</tspan> [B, 2, 64, S, K]</text>
-          <circle class="dot" cx="54" cy="1005" r="3.4" />
-          <path class="wire" d="M 54 1005 L 108 1005" marker-end="url(#arrow)" />
-
-          <!-- Bottom x6 loop back along outer track x=54 -->
-          <path class="wire" d="M 1276 1048 L 1276 1164 L 54 1164 L 54 1005" />
-          <circle class="dot" cx="1276" cy="1164" r="3.4" />
-          <path class="wire" d="M 54 1096 L 54 1054" marker-end="url(#arrow)" />
-          <text class="t-subtitle" x="720" y="1156" text-anchor="middle">×6 循环迭代（message → 跨层平均 → 空洞卷积更新 → Sigmoid 门控残差）</text>
-        </g>
-
-        <!-- ================= Row 7: (7) Output Heads ================= -->
-        <g id="output-heads">
-          <!-- (7a) symbol_heads -->
-          <rect class="box-container" x="36" y="1216" width="430" height="156" rx="12" />
-          <text class="t-title" x="52" y="1238" text-anchor="start">(7a) 调制路由符号头 (<tspan class="t-mono">self.symbol_heads</tspan>)</text>
-          <rect class="box-cyan" x="52" y="1250" width="398" height="44" rx="8" />
-          <text class="t-node" x="251" y="1269" text-anchor="middle">按 qm 稀疏路由 (Q<tspan baseline-shift="sub" font-size="78%">m</tspan> ∈ {2,4,6,8,10}，5 套独立头)</text>
-          <text class="t-sub" x="251" y="1285" text-anchor="middle">训练分开更新 / 推理仅激活批内命中分支</text>
-          <rect class="box-green" x="52" y="1304" width="398" height="56" rx="8" />
-          <text class="t-mono" x="251" y="1322" text-anchor="middle">symbol_heads["Q<tspan baseline-shift="sub" font-size="78%">m</tspan>"]（5 套同构独立参数）</text>
-          <text class="t-mono" x="251" y="1338" text-anchor="middle">ConvBlock(64→64) → Conv2d(64→3, 1×1)</text>
-          <text class="t-sub" x="251" y="1353" text-anchor="middle">ch 0..1 ⊙ data_mask → I/Q；ch 2 → clamp[-10, 6]</text>
-          <path class="wire" d="M 251 1294 L 251 1304" marker-end="url(#arrow)" />
-
-          <!-- (7b) bit_heads -->
-          <rect class="box-container" x="488" y="1216" width="470" height="156" rx="12" />
-          <text class="t-title" x="504" y="1238" text-anchor="start">(7b) 调制路由比特头 (<tspan class="t-mono">self.bit_heads</tspan>)</text>
-          <rect class="box-cyan" x="504" y="1250" width="438" height="44" rx="8" />
-          <text class="t-node" x="723" y="1269" text-anchor="middle">按 qm 稀疏路由 (Q<tspan baseline-shift="sub" font-size="78%">m</tspan> ∈ {2,4,6,8,10}，5 套独立头)</text>
-          <text class="t-sub" x="723" y="1285" text-anchor="middle">训练分开更新 / 推理仅激活批内命中分支</text>
-          <rect class="box-green" x="504" y="1304" width="438" height="56" rx="8" />
-          <text class="t-mono" x="723" y="1322" text-anchor="middle">bit_heads["Q<tspan baseline-shift="sub" font-size="78%">m</tspan>"]（输出通道 = Q<tspan baseline-shift="sub" font-size="78%">m</tspan>）</text>
-          <text class="t-mono" x="723" y="1338" text-anchor="middle">ConvBlock(64→64) → Conv2d(64→Q<tspan baseline-shift="sub" font-size="78%">m</tspan>, 1×1)</text>
-          <text class="t-sub" x="723" y="1353" text-anchor="middle">右侧补零至 Q<tspan baseline-shift="sub" font-size="78%">max</tspan>=10，逆置换还原批序 ⊙ data_mask</text>
-          <path class="wire" d="M 723 1294 L 723 1304" marker-end="url(#arrow)" />
-
-          <!-- (7c) channel_head -->
-          <rect class="box-container" x="980" y="1216" width="424" height="156" rx="12" />
-          <text class="t-title" x="996" y="1238" text-anchor="start">(7c) 共享信道头 (<tspan class="t-mono">self.channel_head</tspan>)</text>
-          <rect class="box-cyan" x="996" y="1250" width="392" height="44" rx="8" />
-          <text class="t-node" x="1192" y="1269" text-anchor="middle">跨调制共享（信道物理特性与 QAM 阶数无关）</text>
-          <text class="t-mono" x="1192" y="1285" text-anchor="middle">输入最终隐状态 [B, 2, 64, S, K]</text>
-          <rect class="box-green" x="996" y="1304" width="392" height="56" rx="8" />
-          <text class="t-mono" x="1192" y="1322" text-anchor="middle">channel_head（ConvBlock + 1×1 Conv）</text>
-          <text class="t-mono" x="1192" y="1338" text-anchor="middle">ConvBlock(64→64) → Conv2d(64→4, 1×1)</text>
-          <text class="t-sub" x="1192" y="1353" text-anchor="middle">重排 [B,S,K,2,2,2] × rms（监督 ideal_channel）</text>
-          <path class="wire" d="M 1192 1294 L 1192 1304" marker-end="url(#arrow)" />
-        </g>
-
-        <!-- (6) -> Row 7 distribution bus -->
-        <path class="wire" d="M 1276 1164 L 1276 1198 L 251 1198 L 251 1216" marker-end="url(#arrow)" />
-        <circle class="dot" cx="1276" cy="1198" r="3.2" />
-        <circle class="dot" cx="723" cy="1198" r="3.2" />
-        <path class="wire" d="M 723 1198 L 723 1216" marker-end="url(#arrow)" />
-        <circle class="dot" cx="1192" cy="1198" r="3.2" />
-        <path class="wire" d="M 1192 1198 L 1192 1216" marker-end="url(#arrow)" />
-
-        <!-- ================= Row 8: 4 Outputs ================= -->
-        <g id="outputs">
-          <rect class="box-cyan" x="36" y="1404" width="206" height="66" rx="10" />
-          <text class="t-node" x="139" y="1424" text-anchor="middle">equalized_symbols</text>
-          <text class="t-sub" x="139" y="1442" text-anchor="middle">sym_out ⊙ data_mask</text>
-          <text class="t-mono" x="139" y="1459" text-anchor="middle">[B, S, K, 2, 2]</text>
-
-          <rect class="box-cyan" x="260" y="1404" width="206" height="66" rx="10" />
-          <text class="t-node" x="363" y="1424" text-anchor="middle">log_symbol_var</text>
-          <text class="t-sub" x="363" y="1442" text-anchor="middle">clamp[-10.0, 6.0]</text>
-          <text class="t-mono" x="363" y="1459" text-anchor="middle">[B, S, K, 2]</text>
-
-          <rect class="box-cyan" x="488" y="1404" width="470" height="66" rx="10" />
-          <text class="t-node" x="723" y="1424" text-anchor="middle">bit_logits（正值表示 bit 1；infer 导出 bit_llr_positive_one）</text>
-          <text class="t-sub" x="723" y="1442" text-anchor="middle">logits ⊙ data_mask（非数据位与超出 Q<tspan baseline-shift="sub" font-size="78%">m</tspan> 槽位已置零）</text>
-          <text class="t-mono" x="723" y="1459" text-anchor="middle">[B, S, K, 2, 10]</text>
-
-          <rect class="box-cyan" x="980" y="1404" width="424" height="66" rx="10" />
-          <text class="t-node" x="1192" y="1424" text-anchor="middle">refined_channel</text>
-          <text class="t-sub" x="1192" y="1442" text-anchor="middle">ch_out × rms（恢复原始物理幅度）</text>
-          <text class="t-mono" x="1192" y="1459" text-anchor="middle">[B, S, K, 2, 2, 2]</text>
-        </g>
-
-        <!-- Row 7 -> Row 8 -->
-        <path class="wire" d="M 251 1360 L 251 1388" />
-        <circle class="dot" cx="251" cy="1388" r="3.2" />
-        <path class="wire" d="M 251 1388 L 139 1388 L 139 1404" marker-end="url(#arrow)" />
-        <path class="wire" d="M 251 1388 L 363 1388 L 363 1404" marker-end="url(#arrow)" />
-        <path class="wire" d="M 723 1360 L 723 1404" marker-end="url(#arrow)" />
-        <path class="wire" d="M 1192 1360 L 1192 1404" marker-end="url(#arrow)" />
-
-        <!-- Footer note -->
-        <text class="t-note" x="720" y="1502" text-anchor="middle">
-          注：ConvBlock(C_in→C_out, d) = 2×(SeparableConv2d(k=3, dilation=d) + GroupNorm(≤8) + SiLU)；state_inits / symbol_heads / bit_heads 按 qm 稀疏路由，未命中分支梯度为 None。
-        </text>
-      </svg>
+    <div class="legend-bar">
+      <div class="legend-items">
+        <span class="legend-item"><span class="swatch io"></span>输入 / 输出张量</span>
+        <span class="legend-item"><span class="swatch prep"></span>预处理 / 归一化 / 条件</span>
+        <span class="legend-item"><span class="swatch comp"></span>核心神经计算</span>
+        <span class="legend-item"><span class="swatch gate"></span>门控 / 残差融合</span>
+        <span class="legend-item"><span class="swatch route"></span>按 Q<sub>m</sub> 稀疏路由</span>
+        <span class="legend-item"><span class="wire-sample main"></span>主数据流</span>
+        <span class="legend-item"><span class="wire-sample evi"></span>跨级证据注入</span>
+        <span class="legend-item"><span class="wire-sample loop"></span>循环 / 折返轨道</span>
+      </div>
+      <span class="hover-hint" id="hover-status">悬停模块可高亮查看详情</span>
+    </div>
+    <div class="diagram-scroll">
+      <div class="diagram-stage" id="diagram-stage">
+        <svg id="arch-svg" class="svg-root" viewBox="0 0 1440 1572" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="NeuralPDSCHReceiver 模型结构图">
+          <defs>
+            <style id="svg-inline-style">
+  .svg-root { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  .box-cont { fill: var(--cont-fill); stroke: var(--cont-edge); stroke-width: 1.4; stroke-dasharray: 6 4; }
+  .box-sub { fill: var(--sub-fill); stroke: var(--sub-edge); stroke-width: 1.25; stroke-dasharray: 4 3; }
+
+  .card-io { fill: var(--io-fill); stroke: var(--io-edge); stroke-width: 1.35; }
+  .acc-io { fill: var(--io-accent); }
+  .chip-io { fill: var(--io-chip); }
+
+  .card-prep { fill: var(--prep-fill); stroke: var(--prep-edge); stroke-width: 1.35; }
+  .acc-prep { fill: var(--prep-accent); }
+  .chip-prep { fill: var(--prep-chip); }
+
+  .card-comp { fill: var(--comp-fill); stroke: var(--comp-edge); stroke-width: 1.35; }
+  .acc-comp { fill: var(--comp-accent); }
+  .chip-comp { fill: var(--comp-chip); }
+
+  .card-gate { fill: var(--gate-fill); stroke: var(--gate-edge); stroke-width: 1.35; }
+  .acc-gate { fill: var(--gate-accent); }
+  .chip-gate { fill: var(--gate-chip); }
+
+  .card-route { fill: var(--route-fill); stroke: var(--route-edge); stroke-width: 1.35; }
+  .acc-route { fill: var(--route-accent); }
+  .chip-route { fill: var(--route-chip); }
+
+  .box-pill { fill: var(--pill-fill); stroke: var(--pill-edge); stroke-width: 1.25; }
+  .box-loop-pill { fill: var(--loop-pill-fill); stroke: var(--loop-pill-edge); stroke-width: 1.3; }
+
+  .wire-main { fill: none; stroke: var(--wire-main); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+  .wire-evi { fill: none; stroke: var(--wire-evi); stroke-width: 1.5; stroke-dasharray: 5 3; stroke-linecap: round; stroke-linejoin: round; }
+  .wire-evi-solid { fill: none; stroke: var(--wire-evi); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+  .wire-loop { fill: none; stroke: var(--wire-loop); stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round; }
+
+  .dot-main { fill: var(--wire-main); stroke: var(--canvas-bg); stroke-width: 1.6; }
+  .dot-evi { fill: var(--wire-evi); stroke: var(--canvas-bg); stroke-width: 1.6; }
+  .dot-loop { fill: var(--wire-loop); stroke: var(--canvas-bg); stroke-width: 1.6; }
+
+  .t-cont-title { fill: var(--fg); font-size: 13px; font-weight: 700; }
+  .t-sub-title { fill: var(--fg-sub); font-size: 12px; font-weight: 700; }
+  .t-badge-num { fill: #ffffff; font-size: 11px; font-weight: 700; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .t-node { fill: var(--fg); font-size: 12.2px; font-weight: 700; }
+  .t-sub { fill: var(--fg-sub); font-size: 10.6px; font-weight: 500; }
+  .t-mono { fill: var(--fg); font-size: 10.4px; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .t-tag { font-size: 9.2px; font-weight: 700; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .t-pill { fill: var(--pill-fg); font-size: 10.8px; font-weight: 700; }
+  .t-loop-pill { fill: var(--loop-pill-fg); font-size: 11px; font-weight: 700; }
+  .t-note { fill: var(--fg-muted); font-size: 10.8px; font-weight: 500; }
+
+  .node-card { transition: opacity 0.15s ease; }
+  svg.dim-others .node-card { opacity: 0.45; }
+  svg.dim-others .node-card.is-hot { opacity: 1; }
+</style>
+            <pattern id="dot-grid" width="20" height="20" patternUnits="userSpaceOnUse">
+              <circle cx="10" cy="10" r="1" fill="var(--canvas-dot)" />
+            </pattern>
+            <filter id="card-shadow" x="-4%" y="-6%" width="108%" height="118%">
+              <feDropShadow dx="0" dy="2" stdDeviation="2.4" flood-color="#0f172a" flood-opacity="0.07" />
+            </filter>
+            <marker id="arrow-main" viewBox="0 0 10 10" refX="8.8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1.4 L 9 5 L 0 8.6 z" fill="var(--wire-main)" />
+            </marker>
+            <marker id="arrow-evi" viewBox="0 0 10 10" refX="8.8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1.4 L 9 5 L 0 8.6 z" fill="var(--wire-evi)" />
+            </marker>
+            <marker id="arrow-loop" viewBox="0 0 10 10" refX="8.8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1.4 L 9 5 L 0 8.6 z" fill="var(--wire-loop)" />
+            </marker>
+          </defs>
+          <rect width="1440" height="1572" rx="12" fill="var(--canvas-bg)" />
+          <rect width="1440" height="1572" rx="12" fill="url(#dot-grid)" />
+<g class="node-card" data-tip="接收频域资源网格 I/Q [B, S, K, 2, 2]">
+  <defs><clipPath id="clip_36_24_166_60"><rect x="36" y="24" width="166" height="60" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="36" y="24" width="166" height="60" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="36" y="24" width="4" height="60" clip-path="url(#clip_36_24_166_60)" />
+  <text class="t-node" x="119" y="48" text-anchor="middle">rx_grid</text>
+  <rect class="chip-io" x="60.5" y="57.6" width="117" height="19" rx="5" />
+  <text class="t-mono" x="119" y="70.9" text-anchor="middle">[B, S, K, 2, 2]</text>
+</g>
+<g class="node-card" data-tip="每样本复噪声方差">
+  <defs><clipPath id="clip_218_24_130_60"><rect x="218" y="24" width="130" height="60" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="218" y="24" width="130" height="60" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="218" y="24" width="4" height="60" clip-path="url(#clip_218_24_130_60)" />
+  <text class="t-node" x="283" y="48" text-anchor="middle">noise_var</text>
+  <rect class="chip-io" x="256" y="57.6" width="54" height="19" rx="5" />
+  <text class="t-mono" x="283" y="70.9" text-anchor="middle">[B]</text>
+</g>
+<g class="node-card" data-tip="分配 RB 数，归一化后传入 self.condition">
+  <defs><clipPath id="clip_364_24_130_60"><rect x="364" y="24" width="130" height="60" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="364" y="24" width="130" height="60" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="364" y="24" width="4" height="60" clip-path="url(#clip_364_24_130_60)" />
+  <text class="t-node" x="429" y="48" text-anchor="middle">num_rbs</text>
+  <rect class="chip-io" x="402" y="57.6" width="54" height="19" rx="5" />
+  <text class="t-mono" x="429" y="70.9" text-anchor="middle">[B]</text>
+</g>
+<g class="node-card" data-tip="已知层专属发送 DM-RS 网格">
+  <defs><clipPath id="clip_556_24_174_60"><rect x="556" y="24" width="174" height="60" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="556" y="24" width="174" height="60" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="556" y="24" width="4" height="60" clip-path="url(#clip_556_24_174_60)" />
+  <text class="t-node" x="643" y="48" text-anchor="middle">dmrs_grid</text>
+  <rect class="chip-io" x="584.5" y="57.6" width="117" height="19" rx="5" />
+  <text class="t-mono" x="643" y="70.9" text-anchor="middle">[B, S, K, 2, 2]</text>
+</g>
+<g class="node-card" data-tip="每层 DM-RS 导频掩码">
+  <defs><clipPath id="clip_748_24_166_60"><rect x="748" y="24" width="166" height="60" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="748" y="24" width="166" height="60" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="748" y="24" width="4" height="60" clip-path="url(#clip_748_24_166_60)" />
+  <text class="t-node" x="831" y="48" text-anchor="middle">dmrs_mask</text>
+  <rect class="chip-io" x="782.4" y="57.6" width="97.2" height="19" rx="5" />
+  <text class="t-mono" x="831" y="70.9" text-anchor="middle">[B, S, K, 2]</text>
+</g>
+<g class="node-card" data-tip="每层有效数据 RE 掩码">
+  <defs><clipPath id="clip_932_24_166_60"><rect x="932" y="24" width="166" height="60" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="932" y="24" width="166" height="60" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="932" y="24" width="4" height="60" clip-path="url(#clip_932_24_166_60)" />
+  <text class="t-node" x="1015" y="48" text-anchor="middle">data_mask</text>
+  <rect class="chip-io" x="966.4" y="57.6" width="97.2" height="19" rx="5" />
+  <text class="t-mono" x="1015" y="70.9" text-anchor="middle">[B, S, K, 2]</text>
+</g>
+<g class="node-card" data-tip="qm 控制 state_inits / symbol_heads / bit_heads 稀疏路由">
+  <defs><clipPath id="clip_1124_24_280_60"><rect x="1124" y="24" width="280" height="60" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="1124" y="24" width="280" height="60" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="1124" y="24" width="4" height="60" clip-path="url(#clip_1124_24_280_60)" />
+  <text class="t-node" x="1264" y="42" text-anchor="middle">qm / code_rate</text>
+  <text class="t-sub" x="1264" y="56.4" text-anchor="middle">条件嵌入与稀疏路由键</text>
+  <rect class="chip-io" x="1237" y="60" width="54" height="18" rx="5" />
+  <text class="t-mono" x="1264" y="72.6" text-anchor="middle">各 [B]</text>
+</g>
+<g class="node-card" data-tip="仅在有效占用 RE 上统计接收功率 RMS">
+  <defs><clipPath id="clip_36_126_504_100"><rect x="36" y="126" width="504" height="100" rx="10" /></clipPath></defs>
+  <rect class="card-prep" x="36" y="126" width="504" height="100" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-prep" x="36" y="126" width="4" height="100" clip-path="url(#clip_36_126_504_100)" />
+  <rect class="chip-prep" x="495.4" y="132" width="37.6" height="15" rx="4" />
+  <text class="t-tag" fill="var(--prep-accent)" x="514.2" y="142.6" text-anchor="middle">FP32</text>
+  <text class="t-node" x="288" y="156" text-anchor="middle">(1) 占用 RE RMS 归一化</text>
+  <text class="t-sub" x="288" y="180" text-anchor="middle">occupied = any(data_mask) | any(dmrs_mask)；rx_norm = rx_grid / rms</text>
+  <rect class="chip-prep" x="195.5" y="202" width="185" height="18" rx="5" />
+  <text class="t-mono" x="288" y="214.6" text-anchor="middle">n<tspan baseline-shift="sub" font-size="78%">0,norm</tspan> = noise_var / rms<tspan baseline-shift="super" font-size="78%">2</tspan></text>
+</g>
+<g class="node-card" data-tip="self.condition：含 num_rbs / 275 的 3 维全局条件嵌入">
+  <defs><clipPath id="clip_1124_126_280_100"><rect x="1124" y="126" width="280" height="100" rx="10" /></clipPath></defs>
+  <rect class="card-prep" x="1124" y="126" width="280" height="100" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-prep" x="1124" y="126" width="4" height="100" clip-path="url(#clip_1124_126_280_100)" />
+  <rect class="chip-prep" x="1361" y="132" width="36" height="15" rx="4" />
+  <text class="t-tag" fill="var(--prep-accent)" x="1379" y="142.6" text-anchor="middle">MLP</text>
+  <text class="t-node" x="1264" y="156" text-anchor="middle">(2) 条件编码 MLP</text>
+  <text class="t-sub" x="1264" y="180" text-anchor="middle">[qm / 10, code_rate, num_rbs / 275]</text>
+  <rect class="chip-prep" x="1134" y="202" width="260" height="18" rx="5" />
+  <text class="t-mono" x="1264" y="214.6" text-anchor="middle">Linear(3→16)→SiLU→Linear(16→16)→SiLU</text>
+</g>
+<path class="wire-main" d="M 119 84 L 119 126" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 283 84 L 283 126" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 429 84 L 429 90.05 Q 429 95 433.95 95 L 1182 95 Q 1188 95 1188 101 L 1188 126" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 1280 84 L 1280 126" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 831 84 L 831 106" />
+<circle class="dot-main" cx="831" cy="106" r="3.3" />
+<path class="wire-main" d="M 831 106 L 492 106 Q 486 106 486 112 L 486 126" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 1015 84 L 1015 115" />
+<circle class="dot-main" cx="1015" cy="115" r="3.3" />
+<path class="wire-main" d="M 1015 115 L 518.95 115 Q 514 115 514 119.95 L 514 126" marker-end="url(#arrow-main)" />
+<rect class="box-cont" x="36" y="258" width="1368" height="200" rx="13" />
+<circle cx="60" cy="280" r="10" fill="var(--cont-badge)" />
+<text class="t-badge-num" x="60" y="283.8" text-anchor="middle">3</text>
+<text class="t-cont-title" x="77" y="284.5" text-anchor="start">原始证据构造</text>
+<rect class="chip-comp" x="173.4" y="271" width="209.4" height="19" rx="5" />
+<text class="t-mono" x="278.1" y="284" text-anchor="middle">raw_evidence [B, 2, 31, S, K]</text>
+<g class="node-card">
+  <defs><clipPath id="clip_54_330_130_62"><rect x="54" y="330" width="130" height="62" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="54" y="330" width="130" height="62" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="54" y="330" width="4" height="62" clip-path="url(#clip_54_330_130_62)" />
+  <text class="t-node" x="119" y="354.8" text-anchor="middle">接收信号</text>
+  <rect class="chip-io" x="92" y="364.72" width="54" height="19" rx="5" />
+  <text class="t-mono" x="119" y="378.02" text-anchor="middle">4ch</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_198_330_130_62"><rect x="198" y="330" width="130" height="62" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="198" y="330" width="130" height="62" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="198" y="330" width="4" height="62" clip-path="url(#clip_198_330_130_62)" />
+  <text class="t-node" x="263" y="354.8" text-anchor="middle">DMRS数据</text>
+  <rect class="chip-io" x="236" y="364.72" width="54" height="19" rx="5" />
+  <text class="t-mono" x="263" y="378.02" text-anchor="middle">2ch</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_342_330_130_62"><rect x="342" y="330" width="130" height="62" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="342" y="330" width="130" height="62" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="342" y="330" width="4" height="62" clip-path="url(#clip_342_330_130_62)" />
+  <text class="t-node" x="407" y="354.8" text-anchor="middle">DMRS掩码</text>
+  <rect class="chip-io" x="380" y="364.72" width="54" height="19" rx="5" />
+  <text class="t-mono" x="407" y="378.02" text-anchor="middle">1ch</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_486_330_170_62"><rect x="486" y="330" width="170" height="62" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="486" y="330" width="170" height="62" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="486" y="330" width="4" height="62" clip-path="url(#clip_486_330_170_62)" />
+  <text class="t-node" x="571" y="354.8" text-anchor="middle">接收×共轭导频</text>
+  <rect class="chip-io" x="544" y="364.72" width="54" height="19" rx="5" />
+  <text class="t-mono" x="571" y="378.02" text-anchor="middle">4ch</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_670_330_228_62"><rect x="670" y="330" width="228" height="62" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="670" y="330" width="228" height="62" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="670" y="330" width="4" height="62" clip-path="url(#clip_670_330_228_62)" />
+  <text class="t-node" x="784" y="348.6" text-anchor="middle">时频导频归一化距离</text>
+  <text class="t-sub" x="784" y="363.48" text-anchor="middle">Δt/(S-1), Δf/(K-1)</text>
+  <rect class="chip-io" x="757" y="368" width="54" height="18" rx="5" />
+  <text class="t-mono" x="784" y="380.6" text-anchor="middle">2ch</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_912_330_124_62"><rect x="912" y="330" width="124" height="62" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="912" y="330" width="124" height="62" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="912" y="330" width="4" height="62" clip-path="url(#clip_912_330_124_62)" />
+  <text class="t-node" x="974" y="354.8" text-anchor="middle">数据掩码</text>
+  <rect class="chip-io" x="947" y="364.72" width="54" height="19" rx="5" />
+  <text class="t-mono" x="974" y="378.02" text-anchor="middle">1ch</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_1050_330_128_62"><rect x="1050" y="330" width="128" height="62" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="1050" y="330" width="128" height="62" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="1050" y="330" width="4" height="62" clip-path="url(#clip_1050_330_128_62)" />
+  <text class="t-node" x="1114" y="354.8" text-anchor="middle">log n<tspan baseline-shift="sub" font-size="78%">0</tspan></text>
+  <rect class="chip-io" x="1087" y="364.72" width="54" height="19" rx="5" />
+  <text class="t-mono" x="1114" y="378.02" text-anchor="middle">1ch</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_1192_330_192_62"><rect x="1192" y="330" width="192" height="62" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="1192" y="330" width="192" height="62" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="1192" y="330" width="4" height="62" clip-path="url(#clip_1192_330_192_62)" />
+  <text class="t-node" x="1288" y="354.8" text-anchor="middle">条件编码</text>
+  <rect class="chip-io" x="1261" y="364.72" width="54" height="19" rx="5" />
+  <text class="t-mono" x="1288" y="378.02" text-anchor="middle">16ch</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_360_408_720_38"><rect x="360" y="408" width="720" height="38" rx="10" /></clipPath></defs>
+  <rect class="card-prep" x="360" y="408" width="720" height="38" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-prep" x="360" y="408" width="4" height="38" clip-path="url(#clip_360_408_720_38)" />
+  <text class="t-node" x="720" y="431.18" text-anchor="middle">通道拼接 31ch（dim=2） → raw_evidence [B, 2, 31, S, K]</text>
+</g>
+<path class="wire-main" d="M 480 226 L 480 297" />
+<circle class="dot-main" cx="480" cy="297" r="3.3" />
+<path class="wire-main" d="M 480 297 L 125 297 Q 119 297 119 303 L 119 330" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 480 297 L 546 297 Q 552 297 552 303 L 552 330" marker-end="url(#arrow-main)" />
+<circle class="dot-main" cx="552" cy="297" r="3.3" />
+<path class="wire-main" d="M 552 297 L 1108 297 Q 1114 297 1114 303 L 1114 330" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 643 84 L 643 308" />
+<circle class="dot-main" cx="643" cy="308" r="3.3" />
+<path class="wire-main" d="M 643 308 L 269 308 Q 263 308 263 314 L 263 330" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 643 308 L 596 308 Q 590 308 590 314 L 590 330" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 831 106 L 831 319" />
+<circle class="dot-main" cx="831" cy="319" r="3.3" />
+<path class="wire-main" d="M 831 319 L 411.95 319 Q 407 319 407 323.95 L 407 330" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 831 319 L 788.95 319 Q 784 319 784 323.95 L 784 330" marker-end="url(#arrow-main)" />
+<circle class="dot-main" cx="784" cy="319" r="3.3" />
+<path class="wire-main" d="M 1015 115 L 1015 268 Q 1015 274 1009 274 L 980 274 Q 974 274 974 280 L 974 330" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 1288 226 L 1288 330" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 119 392 L 119 396.4 Q 119 400 122.6 400 L 1284.4 400 Q 1288 400 1288 396.4 L 1288 392" />
+<path class="wire-main" d="M 263 392 L 263 400" />
+<circle class="dot-main" cx="263" cy="400" r="2.9" />
+<path class="wire-main" d="M 407 392 L 407 400" />
+<circle class="dot-main" cx="407" cy="400" r="2.9" />
+<path class="wire-main" d="M 571 392 L 571 400" />
+<circle class="dot-main" cx="571" cy="400" r="2.9" />
+<path class="wire-main" d="M 784 392 L 784 400" />
+<circle class="dot-main" cx="784" cy="400" r="2.9" />
+<path class="wire-main" d="M 974 392 L 974 400" />
+<circle class="dot-main" cx="974" cy="400" r="2.9" />
+<path class="wire-main" d="M 1114 392 L 1114 400" />
+<circle class="dot-main" cx="1114" cy="400" r="2.9" />
+<circle class="dot-main" cx="720" cy="400" r="3.3" />
+<path class="wire-main" d="M 720 400 L 720 408" marker-end="url(#arrow-main)" />
+<rect class="box-cont" x="36" y="486" width="1368" height="192" rx="13" />
+<circle cx="60" cy="508" r="10" fill="var(--cont-badge)" />
+<text class="t-badge-num" x="60" y="511.8" text-anchor="middle">4</text>
+<text class="t-cont-title" x="77" y="512.5" text-anchor="start">稀疏导频多尺度空洞卷积扩散与证据拼接 (self.pilot_encoder，PilotEncoder)</text>
+<g class="node-card" data-tip="初始局部特征提取">
+  <defs><clipPath id="clip_108_528_256_70"><rect x="108" y="528" width="256" height="70" rx="10" /></clipPath></defs>
+  <rect class="card-comp" x="108" y="528" width="256" height="70" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-comp" x="108" y="528" width="4" height="70" clip-path="url(#clip_108_528_256_70)" />
+  <rect class="chip-comp" x="319.4" y="534" width="37.6" height="15" rx="4" />
+  <text class="t-tag" fill="var(--comp-accent)" x="338.2" y="544.6" text-anchor="middle">Conv</text>
+  <text class="t-node" x="236" y="549" text-anchor="middle">重排 &amp; 输入卷积块</text>
+  <text class="t-sub" x="236" y="565.8" text-anchor="middle">2×(SepConv3×3 d=1 + GN(8) + SiLU)</text>
+  <rect class="chip-comp" x="118" y="574" width="236" height="18" rx="5" />
+  <text class="t-mono" x="236" y="586.6" text-anchor="middle">[B·2, 31, S, K] → ConvBlock(31→32)</text>
+</g>
+<g class="node-card" data-tip="3 级残差空洞卷积将稀疏导频线索扩散至整个网格">
+  <defs><clipPath id="clip_396_528_398_70"><rect x="396" y="528" width="398" height="70" rx="10" /></clipPath></defs>
+  <rect class="card-comp" x="396" y="528" width="398" height="70" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-comp" x="396" y="528" width="4" height="70" clip-path="url(#clip_396_528_398_70)" />
+  <rect class="chip-comp" x="730.2" y="534" width="56.8" height="15" rx="4" />
+  <text class="t-tag" fill="var(--comp-accent)" x="758.6" y="544.6" text-anchor="middle">Dilated</text>
+  <text class="t-node" x="595" y="549" text-anchor="middle">多尺度空洞卷积残差扩散 (×3)</text>
+  <text class="t-sub" x="595" y="565.8" text-anchor="middle">递增空洞率覆盖符号间与子载波间稀疏导频间隔</text>
+  <rect class="chip-comp" x="406" y="574" width="378" height="18" rx="5" />
+  <text class="t-mono" x="595" y="586.6" text-anchor="middle">for d in (1, 2, 4): state ← state + ConvBlock(32→32, d)</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_826_528_270_70"><rect x="826" y="528" width="270" height="70" rx="10" /></clipPath></defs>
+  <rect class="card-comp" x="826" y="528" width="270" height="70" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-comp" x="826" y="528" width="4" height="70" clip-path="url(#clip_826_528_270_70)" />
+  <rect class="chip-comp" x="1051.4" y="534" width="37.6" height="15" rx="4" />
+  <text class="t-tag" fill="var(--comp-accent)" x="1070.2" y="544.6" text-anchor="middle">Norm</text>
+  <text class="t-node" x="961" y="549" text-anchor="middle">输出归一化 &amp; 视图还原</text>
+  <text class="t-sub" x="961" y="565.8" text-anchor="middle">GroupNorm(8, 32) → SiLU</text>
+  <rect class="chip-comp" x="875" y="574" width="172" height="18" rx="5" />
+  <text class="t-mono" x="961" y="586.6" text-anchor="middle">reshape [B, 2, 32, S, K]</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_1128_528_256_70"><rect x="1128" y="528" width="256" height="70" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="1128" y="528" width="256" height="70" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="1128" y="528" width="4" height="70" clip-path="url(#clip_1128_528_256_70)" />
+  <rect class="chip-io" x="1341" y="534" width="36" height="15" rx="4" />
+  <text class="t-tag" fill="var(--io-accent)" x="1359" y="544.6" text-anchor="middle">OUT</text>
+  <text class="t-node" x="1256" y="549" text-anchor="middle">导频扩散特征</text>
+  <text class="t-sub" x="1256" y="565.8" text-anchor="middle">pilot_features</text>
+  <rect class="chip-io" x="1196" y="574" width="120" height="18" rx="5" />
+  <text class="t-mono" x="1256" y="586.6" text-anchor="middle">[B, 2, 32, S, K]</text>
+</g>
+<path class="wire-main" d="M 364 563 L 396 563" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 794 563 L 826 563" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 1096 563 L 1128 563" marker-end="url(#arrow-main)" />
+<g class="node-card">
+  <defs><clipPath id="clip_280_616_880_48"><rect x="280" y="616" width="880" height="48" rx="10" /></clipPath></defs>
+  <rect class="card-prep" x="280" y="616" width="880" height="48" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-prep" x="280" y="616" width="4" height="48" clip-path="url(#clip_280_616_880_48)" />
+  <rect class="chip-prep" x="1117" y="622" width="36" height="15" rx="4" />
+  <text class="t-tag" fill="var(--prep-accent)" x="1135" y="632.6" text-anchor="middle">CAT</text>
+  <text class="t-node" x="720" y="635.2" text-anchor="middle">增强固定证据拼接 (Evidence Concat)</text>
+  <rect class="chip-prep" x="438.2" y="642.88" width="563.6" height="19" rx="5" />
+  <text class="t-mono" x="720" y="656.18" text-anchor="middle">concat[raw_evidence(31) || pilot_features(32)] (dim=2) → evidence [B, 2, 63, S, K]</text>
+</g>
+<path class="wire-main" d="M 720 446 L 720 466 Q 720 472 714 472 L 68 472 Q 62 472 62 478 L 62 563" />
+<circle class="dot-main" cx="62" cy="563" r="3.3" />
+<path class="wire-main" d="M 62 563 L 108 563" marker-end="url(#arrow-main)" />
+<path class="wire-evi" d="M 62 563 L 62 634 Q 62 640 68 640 L 280 640" marker-end="url(#arrow-evi)" />
+<rect class="box-pill" x="110" y="628" width="134" height="22" rx="11" filter="url(#card-shadow)" />
+<text class="t-pill" x="177" y="642.74" text-anchor="middle">raw_evidence 31ch</text>
+<path class="wire-main" d="M 1256 598 L 1256 634 Q 1256 640 1250 640 L 1160 640" marker-end="url(#arrow-main)" />
+<rect class="box-pill" x="1188" y="628" width="56" height="22" rx="11" filter="url(#card-shadow)" />
+<text class="t-pill" x="1216" y="642.74" text-anchor="middle">32ch</text>
+<rect class="box-cont" x="36" y="706" width="1368" height="134" rx="13" />
+<circle cx="60" cy="728" r="10" fill="var(--cont-badge)" />
+<text class="t-badge-num" x="60" y="731.8" text-anchor="middle">5</text>
+<text class="t-cont-title" x="77" y="732.5" text-anchor="start">调制阶数稀疏路由状态初始化 (self.state_inits，5 套独立 ConvBlock(63→64))</text>
+<rect class="chip-comp" x="615.4" y="719" width="202.8" height="19" rx="5" />
+<text class="t-mono" x="716.8" y="732" text-anchor="middle">训练分开更新 / 推理仅激活命中分支</text>
+<g class="node-card">
+  <defs><clipPath id="clip_76_752_194_72"><rect x="76" y="752" width="194" height="72" rx="10" /></clipPath></defs>
+  <rect class="card-route" x="76" y="752" width="194" height="72" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-route" x="76" y="752" width="4" height="72" clip-path="url(#clip_76_752_194_72)" />
+  <rect class="chip-route" x="212.6" y="758" width="50.4" height="15" rx="4" />
+  <text class="t-tag" fill="var(--route-accent)" x="237.8" y="768.6" text-anchor="middle">Routed</text>
+  <text class="t-node" x="89" y="773.6" text-anchor="start">按 qm 稀疏路由器</text>
+  <text class="t-sub" x="173" y="790.88" text-anchor="middle">仅抽取批内出现的 qm</text>
+  <rect class="chip-route" x="115.5" y="800" width="115" height="18" rx="5" />
+  <text class="t-mono" x="173" y="812.6" text-anchor="middle">未命中分支完全跳过</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_310_752_152_72"><rect x="310" y="752" width="152" height="72" rx="10" /></clipPath></defs>
+  <rect class="card-route" x="310" y="752" width="152" height="72" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-route" x="310" y="752" width="4" height="72" clip-path="url(#clip_310_752_152_72)" />
+  <text class="t-mono" style="font-size:11.6px;font-weight:700" x="386" y="773.6" text-anchor="middle">state_inits["2"]</text>
+  <text class="t-sub" x="386" y="790.88" text-anchor="middle">QPSK (Q<tspan baseline-shift="sub" font-size="78%">m</tspan>=2)</text>
+  <rect class="chip-route" x="323.75" y="800" width="124.5" height="18" rx="5" />
+  <text class="t-mono" x="386" y="812.6" text-anchor="middle">ConvBlock(63→64)</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_478_752_152_72"><rect x="478" y="752" width="152" height="72" rx="10" /></clipPath></defs>
+  <rect class="card-route" x="478" y="752" width="152" height="72" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-route" x="478" y="752" width="4" height="72" clip-path="url(#clip_478_752_152_72)" />
+  <text class="t-mono" style="font-size:11.6px;font-weight:700" x="554" y="773.6" text-anchor="middle">state_inits["4"]</text>
+  <text class="t-sub" x="554" y="790.88" text-anchor="middle">16QAM (Q<tspan baseline-shift="sub" font-size="78%">m</tspan>=4)</text>
+  <rect class="chip-route" x="491.75" y="800" width="124.5" height="18" rx="5" />
+  <text class="t-mono" x="554" y="812.6" text-anchor="middle">ConvBlock(63→64)</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_646_752_152_72"><rect x="646" y="752" width="152" height="72" rx="10" /></clipPath></defs>
+  <rect class="card-route" x="646" y="752" width="152" height="72" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-route" x="646" y="752" width="4" height="72" clip-path="url(#clip_646_752_152_72)" />
+  <text class="t-mono" style="font-size:11.6px;font-weight:700" x="722" y="773.6" text-anchor="middle">state_inits["6"]</text>
+  <text class="t-sub" x="722" y="790.88" text-anchor="middle">64QAM (Q<tspan baseline-shift="sub" font-size="78%">m</tspan>=6)</text>
+  <rect class="chip-route" x="659.75" y="800" width="124.5" height="18" rx="5" />
+  <text class="t-mono" x="722" y="812.6" text-anchor="middle">ConvBlock(63→64)</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_814_752_152_72"><rect x="814" y="752" width="152" height="72" rx="10" /></clipPath></defs>
+  <rect class="card-route" x="814" y="752" width="152" height="72" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-route" x="814" y="752" width="4" height="72" clip-path="url(#clip_814_752_152_72)" />
+  <text class="t-mono" style="font-size:11.6px;font-weight:700" x="890" y="773.6" text-anchor="middle">state_inits["8"]</text>
+  <text class="t-sub" x="890" y="790.88" text-anchor="middle">256QAM (Q<tspan baseline-shift="sub" font-size="78%">m</tspan>=8)</text>
+  <rect class="chip-route" x="827.75" y="800" width="124.5" height="18" rx="5" />
+  <text class="t-mono" x="890" y="812.6" text-anchor="middle">ConvBlock(63→64)</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_982_752_152_72"><rect x="982" y="752" width="152" height="72" rx="10" /></clipPath></defs>
+  <rect class="card-route" x="982" y="752" width="152" height="72" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-route" x="982" y="752" width="4" height="72" clip-path="url(#clip_982_752_152_72)" />
+  <text class="t-mono" style="font-size:11.6px;font-weight:700" x="1058" y="773.6" text-anchor="middle">state_inits["10"]</text>
+  <text class="t-sub" x="1058" y="790.88" text-anchor="middle">1024QAM (Q<tspan baseline-shift="sub" font-size="78%">m</tspan>=10)</text>
+  <rect class="chip-route" x="995.75" y="800" width="124.5" height="18" rx="5" />
+  <text class="t-mono" x="1058" y="812.6" text-anchor="middle">ConvBlock(63→64)</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_1176_752_208_72"><rect x="1176" y="752" width="208" height="72" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="1176" y="752" width="208" height="72" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="1176" y="752" width="4" height="72" clip-path="url(#clip_1176_752_208_72)" />
+  <rect class="chip-io" x="1341" y="758" width="36" height="15" rx="4" />
+  <text class="t-tag" fill="var(--io-accent)" x="1359" y="768.6" text-anchor="middle">OUT</text>
+  <text class="t-node" x="1189" y="773.6" text-anchor="start">逆置换还原批序 → State<tspan baseline-shift="sub" font-size="78%">0</tspan></text>
+  <text class="t-sub" x="1280" y="790.88" text-anchor="middle">单调制批零拷贝直通</text>
+  <rect class="chip-io" x="1220" y="800" width="120" height="18" rx="5" />
+  <text class="t-mono" x="1280" y="812.6" text-anchor="middle">[B, 2, 64, S, K]</text>
+</g>
+<path class="wire-main" d="M 720 664 L 720 686 Q 720 692 714 692 L 60 692 Q 54 692 54 698 L 54 782 Q 54 788 60 788 L 76 788" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 270 788 L 284 788 Q 290 788 290 782 L 290 748 Q 290 742 296 742 L 1058 742" />
+<circle class="dot-main" cx="290" cy="788" r="3.3" />
+<circle class="dot-main" cx="386" cy="742" r="2.9" />
+<path class="wire-main" d="M 386 742 L 386 752" marker-end="url(#arrow-main)" />
+<circle class="dot-main" cx="554" cy="742" r="2.9" />
+<path class="wire-main" d="M 554 742 L 554 752" marker-end="url(#arrow-main)" />
+<circle class="dot-main" cx="722" cy="742" r="2.9" />
+<path class="wire-main" d="M 722 742 L 722 752" marker-end="url(#arrow-main)" />
+<circle class="dot-main" cx="890" cy="742" r="2.9" />
+<path class="wire-main" d="M 890 742 L 890 752" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 1058 742 L 1058 752" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 386 824 L 386 828.4 Q 386 832 389.6 832 L 1148 832 Q 1154 832 1154 826 L 1154 794 Q 1154 788 1160 788 L 1176 788" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 554 824 L 554 832" />
+<circle class="dot-main" cx="554" cy="832" r="2.9" />
+<path class="wire-main" d="M 722 824 L 722 832" />
+<circle class="dot-main" cx="722" cy="832" r="2.9" />
+<path class="wire-main" d="M 890 824 L 890 832" />
+<circle class="dot-main" cx="890" cy="832" r="2.9" />
+<path class="wire-main" d="M 1058 824 L 1058 832" />
+<circle class="dot-main" cx="1058" cy="832" r="2.9" />
+<rect class="box-cont" x="36" y="874" width="1368" height="350" rx="13" />
+<circle cx="60" cy="896" r="10" fill="var(--cont-badge)" />
+<text class="t-badge-num" x="60" y="899.8" text-anchor="middle">6</text>
+<text class="t-cont-title" x="77" y="900.5" text-anchor="start">ReceiverIteration × 6 (self.iterations，2×2 层间联合检测与门控空洞卷积状态更新)</text>
+<rect class="box-sub" x="94" y="916" width="1292" height="258" rx="10" />
+<circle cx="118" cy="938" r="10" fill="var(--sub-badge)" />
+<text class="t-badge-num" x="118" y="941.8" text-anchor="middle">6a</text>
+<text class="t-sub-title" x="135" y="942.5" text-anchor="start">单步迭代层间消息交换与门控残差更新 (ReceiverIteration，每步不共享权重，dilation 周期取 1, 2, 4)</text>
+<rect class="box-pill" x="582" y="954" width="352" height="24" rx="12" filter="url(#card-shadow)" />
+<text class="t-pill" x="758" y="970.08" text-anchor="middle">来自 (4) 增强固定证据 evidence [B, 2, 63, S, K]</text>
+<g class="node-card">
+  <defs><clipPath id="clip_110_994_194_92"><rect x="110" y="994" width="194" height="92" rx="10" /></clipPath></defs>
+  <rect class="card-comp" x="110" y="994" width="194" height="92" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-comp" x="110" y="994" width="4" height="92" clip-path="url(#clip_110_994_194_92)" />
+  <rect class="chip-comp" x="261" y="1000" width="36" height="15" rx="4" />
+  <text class="t-tag" fill="var(--comp-accent)" x="279" y="1010.6" text-anchor="middle">1×1</text>
+  <text class="t-mono" style="font-size:11.6px;font-weight:700" x="207" y="1021.6" text-anchor="middle">message</text>
+  <text class="t-sub" x="207" y="1043.68" text-anchor="middle">Conv2d(64→64, 1×1) → SiLU</text>
+  <rect class="chip-comp" x="147" y="1062" width="120" height="18" rx="5" />
+  <text class="t-mono" x="207" y="1074.6" text-anchor="middle">[B, 2, 64, S, K]</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_326_994_212_92"><rect x="326" y="994" width="212" height="92" rx="10" /></clipPath></defs>
+  <rect class="card-comp" x="326" y="994" width="212" height="92" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-comp" x="326" y="994" width="4" height="92" clip-path="url(#clip_326_994_212_92)" />
+  <rect class="chip-comp" x="493.4" y="1000" width="37.6" height="15" rx="4" />
+  <text class="t-tag" fill="var(--comp-accent)" x="512.2" y="1010.6" text-anchor="middle">MIMO</text>
+  <text class="t-node" x="432" y="1021.6" text-anchor="middle">跨层干扰消息聚合</text>
+  <text class="t-sub" x="432" y="1043.68" text-anchor="middle">msg = (Σm - m<tspan baseline-shift="sub" font-size="78%">self</tspan>) / (L - 1)</text>
+  <rect class="chip-comp" x="372" y="1062" width="120" height="18" rx="5" />
+  <text class="t-mono" x="432" y="1074.6" text-anchor="middle">[B, 2, 64, S, K]</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_560_994_396_92"><rect x="560" y="994" width="396" height="92" rx="10" /></clipPath></defs>
+  <rect class="card-comp" x="560" y="994" width="396" height="92" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-comp" x="560" y="994" width="4" height="92" clip-path="url(#clip_560_994_396_92)" />
+  <rect class="chip-comp" x="911.4" y="1000" width="37.6" height="15" rx="4" />
+  <text class="t-tag" fill="var(--comp-accent)" x="930.2" y="1010.6" text-anchor="middle">Conv</text>
+  <text class="t-mono" style="font-size:11.6px;font-weight:700" x="758" y="1021.6" text-anchor="middle">update ConvBlock</text>
+  <text class="t-sub" x="758" y="1043.68" text-anchor="middle">concat[state||msg||evidence]=191ch · 2×(SepConv+GN+SiLU)</text>
+  <rect class="chip-comp" x="621" y="1062" width="274" height="18" rx="5" />
+  <text class="t-mono" x="758" y="1074.6" text-anchor="middle">ConvBlock(191→64, d = 1, 2, 4, 1, 2, 4)</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_978_994_184_92"><rect x="978" y="994" width="184" height="92" rx="10" /></clipPath></defs>
+  <rect class="card-gate" x="978" y="994" width="184" height="92" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-gate" x="978" y="994" width="4" height="92" clip-path="url(#clip_978_994_184_92)" />
+  <rect class="chip-gate" x="1117.4" y="1000" width="37.6" height="15" rx="4" />
+  <text class="t-tag" fill="var(--gate-accent)" x="1136.2" y="1010.6" text-anchor="middle">Gate</text>
+  <text class="t-mono" style="font-size:11.6px;font-weight:700" x="1070" y="1021.6" text-anchor="middle">gate</text>
+  <text class="t-sub" x="1070" y="1043.68" text-anchor="middle">Conv2d(64→64, 1×1) → Sigmoid</text>
+  <rect class="chip-gate" x="1041.25" y="1062" width="57.5" height="18" rx="5" />
+  <text class="t-mono" x="1070" y="1074.6" text-anchor="middle">g ⊙ Δ</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_1184_994_184_92"><rect x="1184" y="994" width="184" height="92" rx="10" /></clipPath></defs>
+  <rect class="card-gate" x="1184" y="994" width="184" height="92" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-gate" x="1184" y="994" width="4" height="92" clip-path="url(#clip_1184_994_184_92)" />
+  <rect class="chip-gate" x="1325" y="1000" width="36" height="15" rx="4" />
+  <text class="t-tag" fill="var(--gate-accent)" x="1343" y="1010.6" text-anchor="middle">Res</text>
+  <text class="t-node" x="1276" y="1021.6" text-anchor="middle">残差更新</text>
+  <text class="t-sub" x="1276" y="1043.68" text-anchor="middle">state ← state + g ⊙ Δ</text>
+  <rect class="chip-gate" x="1216" y="1062" width="120" height="18" rx="5" />
+  <text class="t-mono" x="1276" y="1074.6" text-anchor="middle">[B, 2, 64, S, K]</text>
+</g>
+<path class="wire-main" d="M 304 1040 L 326 1040" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 538 1040 L 560 1040" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 956 1040 L 978 1040" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 1162 1040 L 1184 1040" marker-end="url(#arrow-main)" />
+<path class="wire-evi-solid" d="M 758 978 L 758 994" marker-end="url(#arrow-evi)" />
+<rect class="box-pill" x="300" y="1114" width="878" height="36" rx="18" filter="url(#card-shadow)" />
+<text class="t-pill" x="739" y="1138.12" text-anchor="middle">6 步空洞率周期调度：iter 0 (d=1) → iter 1 (d=2) → iter 2 (d=4) → iter 3 (d=1) → iter 4 (d=2) → iter 5 (d=4)</text>
+<path class="wire-loop" d="M 1280 824 L 1280 854 Q 1280 860 1274 860 L 60 860 Q 54 860 54 866 L 54 1040" />
+<rect class="box-loop-pill" x="232" y="849" width="200" height="22" rx="11" filter="url(#card-shadow)" />
+<text class="t-loop-pill" x="332" y="863.74" text-anchor="middle">State<tspan baseline-shift="sub" font-size="78%">0</tspan> [B, 2, 64, S, K]</text>
+<circle class="dot-loop" cx="54" cy="1040" r="3.3" />
+<path class="wire-loop" d="M 54 1040 L 110 1040" marker-end="url(#arrow-loop)" />
+<path class="wire-loop" d="M 1276 1086 L 1276 1200 Q 1276 1206 1270 1206 L 60 1206 Q 54 1206 54 1200 L 54 1040" />
+<circle class="dot-loop" cx="1276" cy="1206" r="3.3" />
+<path class="wire-loop" d="M 54 1140 L 54 1085" marker-end="url(#arrow-loop)" />
+<rect class="box-loop-pill" x="474" y="1194" width="492" height="24" rx="12" filter="url(#card-shadow)" />
+<text class="t-loop-pill" x="720" y="1210.08" text-anchor="middle">×6 循环迭代（message → 跨层平均 → 空洞卷积更新 → Sigmoid 门控残差）</text>
+<rect class="box-cont" x="36" y="1260" width="430" height="164" rx="13" />
+<circle cx="60" cy="1282" r="10" fill="var(--cont-badge)" />
+<text class="t-badge-num" x="60" y="1285.8" text-anchor="middle">7a</text>
+<text class="t-cont-title" x="77" y="1286.5" text-anchor="start">调制路由符号头 (self.symbol_heads)</text>
+<g class="node-card">
+  <defs><clipPath id="clip_52_1298_398_46"><rect x="52" y="1298" width="398" height="46" rx="10" /></clipPath></defs>
+  <rect class="card-route" x="52" y="1298" width="398" height="46" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-route" x="52" y="1298" width="4" height="46" clip-path="url(#clip_52_1298_398_46)" />
+  <rect class="chip-route" x="392.6" y="1304" width="50.4" height="15" rx="4" />
+  <text class="t-tag" fill="var(--route-accent)" x="417.8" y="1314.6" text-anchor="middle">Routed</text>
+  <text class="t-node" x="251" y="1316.4" text-anchor="middle">按 qm 稀疏路由 (Q<tspan baseline-shift="sub" font-size="78%">m</tspan> ∈ {2,4,6,8,10})</text>
+  <text class="t-sub" x="251" y="1331.12" text-anchor="middle">5 套独立头：训练分开更新 / 推理仅激活命中分支</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_52_1354_398_58"><rect x="52" y="1354" width="398" height="58" rx="10" /></clipPath></defs>
+  <rect class="card-comp" x="52" y="1354" width="398" height="58" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-comp" x="52" y="1354" width="4" height="58" clip-path="url(#clip_52_1354_398_58)" />
+  <rect class="chip-comp" x="405.4" y="1360" width="37.6" height="15" rx="4" />
+  <text class="t-tag" fill="var(--comp-accent)" x="424.2" y="1370.6" text-anchor="middle">Conv</text>
+  <text class="t-mono" style="font-size:11.6px;font-weight:700" x="251" y="1377.2" text-anchor="middle">ConvBlock(64→64) → Conv2d(64→3, 1×1)</text>
+  <text class="t-sub" x="251" y="1395.76" text-anchor="middle">ch 0..1 ⊙ data_mask → I/Q；ch 2 → clamp[-10, 6]</text>
+</g>
+<path class="wire-main" d="M 251 1344 L 251 1354" marker-end="url(#arrow-main)" />
+<rect class="box-cont" x="488" y="1260" width="470" height="164" rx="13" />
+<circle cx="512" cy="1282" r="10" fill="var(--cont-badge)" />
+<text class="t-badge-num" x="512" y="1285.8" text-anchor="middle">7b</text>
+<text class="t-cont-title" x="529" y="1286.5" text-anchor="start">调制路由比特头 (self.bit_heads)</text>
+<g class="node-card">
+  <defs><clipPath id="clip_504_1298_438_46"><rect x="504" y="1298" width="438" height="46" rx="10" /></clipPath></defs>
+  <rect class="card-route" x="504" y="1298" width="438" height="46" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-route" x="504" y="1298" width="4" height="46" clip-path="url(#clip_504_1298_438_46)" />
+  <rect class="chip-route" x="884.6" y="1304" width="50.4" height="15" rx="4" />
+  <text class="t-tag" fill="var(--route-accent)" x="909.8" y="1314.6" text-anchor="middle">Routed</text>
+  <text class="t-node" x="723" y="1316.4" text-anchor="middle">按 qm 稀疏路由 (Q<tspan baseline-shift="sub" font-size="78%">m</tspan> ∈ {2,4,6,8,10})</text>
+  <text class="t-sub" x="723" y="1331.12" text-anchor="middle">5 套独立头：训练分开更新 / 推理仅激活命中分支</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_504_1354_438_58"><rect x="504" y="1354" width="438" height="58" rx="10" /></clipPath></defs>
+  <rect class="card-comp" x="504" y="1354" width="438" height="58" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-comp" x="504" y="1354" width="4" height="58" clip-path="url(#clip_504_1354_438_58)" />
+  <rect class="chip-comp" x="897.4" y="1360" width="37.6" height="15" rx="4" />
+  <text class="t-tag" fill="var(--comp-accent)" x="916.2" y="1370.6" text-anchor="middle">Conv</text>
+  <text class="t-mono" style="font-size:11.6px;font-weight:700" x="723" y="1377.2" text-anchor="middle">ConvBlock(64→64) → Conv2d(64→Q<tspan baseline-shift="sub" font-size="78%">m</tspan>, 1×1)</text>
+  <text class="t-sub" x="723" y="1395.76" text-anchor="middle">右侧补零至 Q<tspan baseline-shift="sub" font-size="78%">max</tspan>=10，逆置换还原批序 ⊙ data_mask</text>
+</g>
+<path class="wire-main" d="M 723 1344 L 723 1354" marker-end="url(#arrow-main)" />
+<rect class="box-cont" x="980" y="1260" width="424" height="164" rx="13" />
+<circle cx="1004" cy="1282" r="10" fill="var(--cont-badge)" />
+<text class="t-badge-num" x="1004" y="1285.8" text-anchor="middle">7c</text>
+<text class="t-cont-title" x="1021" y="1286.5" text-anchor="start">共享信道头 (self.channel_head)</text>
+<g class="node-card">
+  <defs><clipPath id="clip_996_1298_392_46"><rect x="996" y="1298" width="392" height="46" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="996" y="1298" width="392" height="46" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="996" y="1298" width="4" height="46" clip-path="url(#clip_996_1298_392_46)" />
+  <rect class="chip-io" x="1330.6" y="1304" width="50.4" height="15" rx="4" />
+  <text class="t-tag" fill="var(--io-accent)" x="1355.8" y="1314.6" text-anchor="middle">Shared</text>
+  <text class="t-node" x="1192" y="1316.4" text-anchor="middle">跨调制共享（物理信道与 QAM 无关）</text>
+  <text class="t-sub" x="1192" y="1331.12" text-anchor="middle">输入最终隐状态 [B, 2, 64, S, K]</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_996_1354_392_58"><rect x="996" y="1354" width="392" height="58" rx="10" /></clipPath></defs>
+  <rect class="card-comp" x="996" y="1354" width="392" height="58" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-comp" x="996" y="1354" width="4" height="58" clip-path="url(#clip_996_1354_392_58)" />
+  <rect class="chip-comp" x="1343.4" y="1360" width="37.6" height="15" rx="4" />
+  <text class="t-tag" fill="var(--comp-accent)" x="1362.2" y="1370.6" text-anchor="middle">Conv</text>
+  <text class="t-mono" style="font-size:11.6px;font-weight:700" x="1192" y="1377.2" text-anchor="middle">ConvBlock(64→64) → Conv2d(64→4, 1×1)</text>
+  <text class="t-sub" x="1192" y="1395.76" text-anchor="middle">重排 [B,S,K,2,2,2] × rms（监督 ideal_channel）</text>
+</g>
+<path class="wire-main" d="M 1192 1344 L 1192 1354" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 1276 1206 L 1276 1236 Q 1276 1242 1270 1242 L 257 1242 Q 251 1242 251 1248 L 251 1260" marker-end="url(#arrow-main)" />
+<circle class="dot-main" cx="1276" cy="1242" r="3.3" />
+<circle class="dot-main" cx="723" cy="1242" r="3.3" />
+<path class="wire-main" d="M 723 1242 L 723 1260" marker-end="url(#arrow-main)" />
+<circle class="dot-main" cx="1192" cy="1242" r="3.3" />
+<path class="wire-main" d="M 1192 1242 L 1192 1260" marker-end="url(#arrow-main)" />
+<g class="node-card">
+  <defs><clipPath id="clip_36_1456_206_70"><rect x="36" y="1456" width="206" height="70" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="36" y="1456" width="206" height="70" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="36" y="1456" width="4" height="70" clip-path="url(#clip_36_1456_206_70)" />
+  <text class="t-node" x="139" y="1477" text-anchor="middle">equalized_symbols</text>
+  <text class="t-sub" x="139" y="1493.8" text-anchor="middle">sym_out ⊙ data_mask</text>
+  <rect class="chip-io" x="82.25" y="1502" width="113.5" height="18" rx="5" />
+  <text class="t-mono" x="139" y="1514.6" text-anchor="middle">[B, S, K, 2, 2]</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_260_1456_206_70"><rect x="260" y="1456" width="206" height="70" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="260" y="1456" width="206" height="70" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="260" y="1456" width="4" height="70" clip-path="url(#clip_260_1456_206_70)" />
+  <text class="t-node" x="363" y="1477" text-anchor="middle">log_symbol_var</text>
+  <text class="t-sub" x="363" y="1493.8" text-anchor="middle">clamp[-10.0, 6.0]</text>
+  <rect class="chip-io" x="316" y="1502" width="94" height="18" rx="5" />
+  <text class="t-mono" x="363" y="1514.6" text-anchor="middle">[B, S, K, 2]</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_488_1456_470_70"><rect x="488" y="1456" width="470" height="70" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="488" y="1456" width="470" height="70" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="488" y="1456" width="4" height="70" clip-path="url(#clip_488_1456_470_70)" />
+  <text class="t-node" x="723" y="1477" text-anchor="middle">bit_logits（正值表示 bit 1；infer 导出 bit_llr_positive_one）</text>
+  <text class="t-sub" x="723" y="1493.8" text-anchor="middle">logits ⊙ data_mask（非数据位与超出 Q<tspan baseline-shift="sub" font-size="78%">m</tspan> 槽位已置零）</text>
+  <rect class="chip-io" x="663" y="1502" width="120" height="18" rx="5" />
+  <text class="t-mono" x="723" y="1514.6" text-anchor="middle">[B, S, K, 2, 10]</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_980_1456_424_70"><rect x="980" y="1456" width="424" height="70" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="980" y="1456" width="424" height="70" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="980" y="1456" width="4" height="70" clip-path="url(#clip_980_1456_424_70)" />
+  <text class="t-node" x="1192" y="1477" text-anchor="middle">refined_channel</text>
+  <text class="t-sub" x="1192" y="1493.8" text-anchor="middle">ch_out × rms（恢复原始物理幅度）</text>
+  <rect class="chip-io" x="1125.5" y="1502" width="133" height="18" rx="5" />
+  <text class="t-mono" x="1192" y="1514.6" text-anchor="middle">[B, S, K, 2, 2, 2]</text>
+</g>
+<path class="wire-main" d="M 251 1412 L 251 1440" />
+<circle class="dot-main" cx="251" cy="1440" r="3.3" />
+<path class="wire-main" d="M 251 1440 L 145 1440 Q 139 1440 139 1446 L 139 1456" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 251 1440 L 357 1440 Q 363 1440 363 1446 L 363 1456" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 723 1412 L 723 1456" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 1192 1412 L 1192 1456" marker-end="url(#arrow-main)" />
+<text class="t-note" x="720" y="1554" text-anchor="middle">注：ConvBlock(C_in→C_out, d) = 2×(SeparableConv2d(k=3, dilation=d) + GroupNorm(≤8) + SiLU)；state_inits / symbol_heads / bit_heads 按 qm 稀疏路由，未命中分支梯度为 None。</text>
+        </svg>
+      </div>
     </div>
   </section>
 
@@ -664,14 +1071,14 @@
           <tr><th>子模块</th><th>参数量</th><th>占比</th><th>说明</th></tr>
         </thead>
         <tbody>
-          <tr><td class="mono">iterations</td><td class="mono">163,914</td><td class="mono">49.1%</td><td>6 × ReceiverIteration (dilation = 1, 2, 4, 1, 2, 4)</td></tr>
-          <tr><td class="mono">bit_heads</td><td class="mono">50,590</td><td class="mono">15.1%</td><td>5 套调制专属头 ConvBlock(64→64)+Conv1×1(64→Q<sub>m</sub>)</td></tr>
-          <tr><td class="mono">symbol_heads</td><td class="mono">49,615</td><td class="mono">14.9%</td><td>5 套独立符号头 ConvBlock(64→64)+Conv1×1(64→3)</td></tr>
-          <tr><td class="mono">state_inits</td><td class="mono">48,275</td><td class="mono">14.5%</td><td>5 套独立状态初始化 ConvBlock(63→64)，按 qm 路由</td></tr>
-          <tr><td class="mono">pilot_encoder</td><td class="mono">11,287</td><td class="mono">3.4%</td><td>PilotEncoder (ConvBlock(31→32) + d=1,2,4 残差扩散)</td></tr>
-          <tr><td class="mono">channel_head</td><td class="mono">9,988</td><td class="mono">3.0%</td><td>跨调制共享信道头 ConvBlock(64→64)+Conv1×1(64→4)</td></tr>
-          <tr><td class="mono">condition</td><td class="mono">336</td><td class="mono">0.1%</td><td>条件编码 MLP (3→16→16，含 qm/10, code_rate, num_rbs/275)</td></tr>
-          <tr><td><strong>总计</strong></td><td class="mono"><strong>334,005</strong></td><td class="mono"><strong>100.0%</strong></td><td>向后兼容卷积图神经接收机 (joint_dmrs_cgnn_v1)</td></tr>
+          <tr><td class="mono">iterations</td><td class="mono">163,914</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:49.1%"></div></div><span class="pct-text mono">49.1%</span></div></td><td>6 × ReceiverIteration (dilation = 1, 2, 4, 1, 2, 4)</td></tr>
+          <tr><td class="mono">bit_heads</td><td class="mono">50,590</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:15.1%"></div></div><span class="pct-text mono">15.1%</span></div></td><td>5 套调制专属头 ConvBlock(64→64)+Conv1×1(64→Q<sub>m</sub>)</td></tr>
+          <tr><td class="mono">symbol_heads</td><td class="mono">49,615</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:14.9%"></div></div><span class="pct-text mono">14.9%</span></div></td><td>5 套独立符号头 ConvBlock(64→64)+Conv1×1(64→3)</td></tr>
+          <tr><td class="mono">state_inits</td><td class="mono">48,275</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:14.5%"></div></div><span class="pct-text mono">14.5%</span></div></td><td>5 套独立状态初始化 ConvBlock(63→64)，按 qm 路由</td></tr>
+          <tr><td class="mono">pilot_encoder</td><td class="mono">11,287</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:3.4%"></div></div><span class="pct-text mono">3.4%</span></div></td><td>PilotEncoder (ConvBlock(31→32) + d=1,2,4 残差扩散)</td></tr>
+          <tr><td class="mono">channel_head</td><td class="mono">9,988</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:3.0%"></div></div><span class="pct-text mono">3.0%</span></div></td><td>跨调制共享信道头 ConvBlock(64→64)+Conv1×1(64→4)</td></tr>
+          <tr><td class="mono">condition</td><td class="mono">336</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:0.1%"></div></div><span class="pct-text mono">0.1%</span></div></td><td>条件编码 MLP (3→16→16，含 qm/10, code_rate, num_rbs/275)</td></tr>
+          <tr><td><strong>总计</strong></td><td class="mono"><strong>334,005</strong></td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:100%"></div></div><span class="pct-text mono"><strong>100.0%</strong></span></div></td><td>向后兼容卷积图神经接收机 (joint_dmrs_cgnn_v1)</td></tr>
         </tbody>
       </table>
     </div>
@@ -682,10 +1089,10 @@
           <tr><th>维度</th><th>joint_dmrs_cgnn_v1（本图）</th></tr>
         </thead>
         <tbody>
-          <tr><td>空间/时频建模</td><td>深度可分离 2D 空洞卷积 (<span class="mono">dilation ∈ {1,2,4}</span>) + GroupNorm；张量布局 <span class="mono">[B, L, C, S, K]</span>。</td></tr>
-          <tr><td>原始证据通道</td><td>31ch（无 <span class="mono">intra_rb_pos</span>），距离采用 <span class="mono">Δt/(S-1), Δf/(K-1)</span>；条件输入含 <span class="mono">num_rbs/275</span>。</td></tr>
-          <tr><td>调制稀疏路由</td><td>与 <span class="mono">rb_axial_bilstm_v1</span> 一致，共享按 <span class="mono">qm</span> 稀疏路由的 <span class="mono">state_inits / symbol_heads / bit_heads</span> 设计。</td></tr>
-          <tr><td>LLR 符号约定</td><td><span class="mono">bit_logits</span> 正值表示 bit 1（<span class="mono">infer.py</span> 导出字段名 <span class="mono">bit_llr_positive_one</span>）。</td></tr>
+          <tr><td><strong>空间/时频建模</strong></td><td>深度可分离 2D 空洞卷积 (<span class="mono">dilation ∈ {1,2,4}</span>) + GroupNorm；张量布局 <span class="mono">[B, L, C, S, K]</span>。</td></tr>
+          <tr><td><strong>原始证据通道</strong></td><td>31ch（无 <span class="mono">intra_rb_pos</span>），距离采用 <span class="mono">Δt/(S-1), Δf/(K-1)</span>；条件输入含 <span class="mono">num_rbs/275</span>。</td></tr>
+          <tr><td><strong>调制稀疏路由</strong></td><td>与 <span class="mono">rb_axial_bilstm_v1</span> 一致，共享按 <span class="mono">qm</span> 稀疏路由的 <span class="mono">state_inits / symbol_heads / bit_heads</span> 设计。</td></tr>
+          <tr><td><strong>LLR 符号约定</strong></td><td><span class="mono">bit_logits</span> 正值表示 bit 1（<span class="mono">infer.py</span> 导出字段名 <span class="mono">bit_llr_positive_one</span>）。</td></tr>
         </tbody>
       </table>
     </div>
@@ -694,27 +1101,92 @@
 
 <script>
   (function () {
+    const root = document.documentElement;
     const stage = document.getElementById("diagram-stage");
+    const svg = document.getElementById("arch-svg");
+    const statusEl = document.getElementById("hover-status");
+    const defaultHint = "悬停模块可高亮查看详情";
     let scale = 100;
-    function applyZoom() {
+
+    // Theme switching
+    const themeBtns = document.querySelectorAll("[data-theme-set]");
+    themeBtns.forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const mode = btn.getAttribute("data-theme-set");
+        if (mode === "auto") {
+          root.removeAttribute("data-theme");
+        } else {
+          root.setAttribute("data-theme", mode);
+        }
+        themeBtns.forEach(function (b) { b.classList.toggle("active", b === btn); });
+      });
+    });
+
+    // Zoom controls
+    function setScale(nextScale, activeBtnId) {
+      scale = nextScale;
       stage.style.width = scale + "%";
+      ["zoom-fit", "zoom-100"].forEach(function (id) {
+        document.getElementById(id).classList.toggle("active", id === activeBtnId);
+      });
     }
     document.getElementById("zoom-in").addEventListener("click", function () {
-      scale = Math.min(200, scale + 20);
-      applyZoom();
+      setScale(Math.min(220, scale + 20), "");
     });
     document.getElementById("zoom-out").addEventListener("click", function () {
-      scale = Math.max(60, scale - 20);
-      applyZoom();
+      setScale(Math.max(60, scale - 20), "");
     });
-    document.getElementById("zoom-reset").addEventListener("click", function () {
-      scale = 100;
-      applyZoom();
+    document.getElementById("zoom-fit").addEventListener("click", function () {
+      setScale(100, "zoom-fit");
     });
+    document.getElementById("zoom-100").addEventListener("click", function () {
+      stage.style.width = "1440px";
+      ["zoom-fit", "zoom-100"].forEach(function (id) {
+        document.getElementById(id).classList.toggle("active", id === "zoom-100");
+      });
+    });
+
+    // Hover highlight
+    svg.querySelectorAll(".node-card").forEach(function (node) {
+      node.addEventListener("mouseenter", function () {
+        svg.classList.add("dim-others");
+        node.classList.add("is-hot");
+        const tip = node.getAttribute("data-tip");
+        if (tip && statusEl) statusEl.textContent = tip;
+      });
+      node.addEventListener("mouseleave", function () {
+        svg.classList.remove("dim-others");
+        node.classList.remove("is-hot");
+        if (statusEl) statusEl.textContent = defaultHint;
+      });
+    });
+
+    // Standalone SVG export: resolve all var(--...) values for active theme
     document.getElementById("download-svg").addEventListener("click", function () {
-      const svg = document.getElementById("arch-svg");
-      const serializer = new XMLSerializer();
-      const source = '<?xml version="1.0" encoding="UTF-8"?>\n' + serializer.serializeToString(svg);
+      const clone = svg.cloneNode(true);
+      clone.classList.remove("dim-others");
+      const cs = getComputedStyle(root);
+      const varNames = [
+        "--canvas-bg", "--canvas-dot", "--fg", "--fg-sub", "--fg-muted",
+        "--io-fill", "--io-edge", "--io-accent", "--io-chip",
+        "--prep-fill", "--prep-edge", "--prep-accent", "--prep-chip",
+        "--comp-fill", "--comp-edge", "--comp-accent", "--comp-chip",
+        "--gate-fill", "--gate-edge", "--gate-accent", "--gate-chip",
+        "--route-fill", "--route-edge", "--route-accent", "--route-chip",
+        "--cont-fill", "--cont-edge", "--cont-badge",
+        "--sub-fill", "--sub-edge", "--sub-badge",
+        "--pill-fill", "--pill-edge", "--pill-fg",
+        "--loop-pill-fill", "--loop-pill-edge", "--loop-pill-fg",
+        "--wire-main", "--wire-evi", "--wire-loop"
+      ];
+      let serialized = new XMLSerializer().serializeToString(clone);
+      varNames.forEach(function (v) {
+        const val = cs.getPropertyValue(v).trim();
+        if (val) {
+          serialized = serialized.split("var(" + v + ")").join(val);
+        }
+      });
+      const source = '<?xml version="1.0" encoding="UTF-8"?>\n' + serialized;
       const blob = new Blob([source], { type: "image/svg+xml;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");

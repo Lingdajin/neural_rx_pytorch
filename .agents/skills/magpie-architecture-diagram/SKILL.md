@@ -32,14 +32,14 @@ description: >-
 3. 若为全新模型架构图，则不传 `id`，发布为新 Artifact。
 
 ### 3. 编写自包含 HTML+SVG 结构图并保存本地副本至 `doc/`
-1. 遵循 [Artifact 结构图设计规范](./references/artifact_design_guidelines.md) 编写单文件自包含 HTML（`<!doctype html>`），使用内联 CSS 与高清晰内联 `<svg>`（或 HTML+SVG 混合结构图布局）：
-   - 支持 `prefers-color-scheme: light / dark` 自适应明暗配色；
-   - 区分输入/输出/证据分项、核心计算模块、一级堆叠容器与二级子阶段容器的视觉语义；
-   - 采用正交折线、分叉/汇合圆点与跨级提示胶囊，确保**任何连线不穿过标题或模块正文**、无文本截断或重叠；
-   - 使用标准 HTML 下标/上标（`<sub>`、`<sup>`）或 `<tspan dy="..." font-size="...">` 清晰表达数学符号（如 `N_RB`、`log n_0`、`Q_m`），避免缺字形的生僻 Unicode 字符。
+1. 遵循 [Artifact 结构图设计规范](./references/artifact_design_guidelines.md) 编写单文件自包含 HTML（`<!doctype html>`），使用内联 CSS、内联 `<svg>` 与轻量 Vanilla JS：
+   - **明暗双模与现代视觉层次**：支持 `prefers-color-scheme: light / dark` 自动适配与顶栏手动切换，采用 6 类低饱和语义配色（输入输出 `Sky`、预处理/条件 `Teal`、核心计算 `Indigo`、门控残差 `Amber`、稀疏路由 `Violet`、容器/胶囊 `Slate/Cyan`），配合 SVG 点阵底纹、柔和卡片投影、左侧强调条与等宽张量芯片；
+   - **信息骨架与交互体验**：顶部摘要卡含关键指标徽章与操作栏（主题切换、缩放、独立可用 SVG 导出），画布上方附带节点/线型图例栏，底部元信息网格展示子模块参数量占比条与物理层约束；
+   - **零穿越圆角正交走线**：使用圆角正交折线（`Q` 圆角拐角）区分主数据流、跨级注入与循环回流，结合双左侧专用轨道、带描边晕环的分叉汇合圆点与跨级提示胶囊，确保**任何连线不穿过标题或模块正文**、无文本截断或重叠；
+   - **规范数学排版**：使用标准 HTML 下标/上标（`<sub>`、`<sup>`）或 SVG `<tspan baseline-shift="sub" ...>` 清晰表达数学符号（如 `N_RB`、`log n_0`、`Q_m`），避免缺字形的生僻 Unicode 字符。
 2. 将完整自包含 HTML 写入项目根目录 `doc/`（若目录不存在则先创建）：
-   - 文件路径：`doc/<model_slug>_architecture.html`（例如 `doc/rb_bilstm_architecture.html`、`doc/joint_dmrs_cgnn_architecture.html`）。
-   - 确保该本地 HTML 文件不依赖外部 CDN 资源，可在任意本地浏览器中离线直接打开。
+   - 文件路径：`doc/<model_slug>_architecture.html`（例如 `doc/axial_rb_lstm_architecture.html`、`doc/joint_dmrs_cgnn_architecture.html`）。
+   - 确保该本地 HTML 文件零外部 CDN 依赖，可在任意本地浏览器中离线直接打开。
 
 ### 4. 调用 `nasmagpie` MCP 发布 Artifact
 1. 调用 `nasmagpie` MCP 服务器的 `magpie-artifacts__publish_artifact` 工具：
