@@ -1,129 +1,231 @@
 # PyTorch 版 2x2 MIMO PDSCH 神经接收机
 
-本目录是独立于原 TensorFlow/Sionna PUSCH 运行环境的新实现。模型保留了
-CGNN 的主要结构：状态初始化、层间消息聚合、多轮卷积状态更新和读出头，
-并针对 MATLAB 采集的 PDSCH 数据改为监督训练。原 TensorFlow 权重不能直接
-加载，需要使用 PDSCH 数据重新训练。
+[English README](README.md)
 
-模型以 `Qm`、目标码率和 RB 数作为条件输入，卷积权重不依赖固定带宽；不同
-RB 的网格会在 batch 内补零并用 `data_mask` 屏蔽，因此一个检查点可以覆盖
-多种 MCS 和 RB 配置。
+本仓库是面向 **2x2 MIMO 5G NR PDSCH** 的自适应神经接收机 PyTorch 实现，可与现有
+MATLAB 链路级 PDSCH 接收流程无缝协同。单个检查点即可覆盖多种 MCS、调制阶数
+（`Qm ∈ {2, 4, 6, 8, 10}`，最高支持 1024-QAM）以及动态 RB 带宽分配（`1..275` RB）。
 
-联合模型直接输入接收网格 `rx_grid`、已知的逐层 `dmrs_grid/dmrs_mask` 与调度
-信息。扩张卷积导频编码器先传播稀疏 DM-RS 观测，再由 CGNN 层间迭代同时完成
-信道推断、均衡符号和 bit logit 预测。前向路径不使用传统 `channel_est` 或 LMMSE。
+神经网络仅以原始接收资源网格（`rx_grid`）、层专属已知导频（`dmrs_grid`、`dmrs_mask`）、
+数据掩码（`data_mask`）、复噪声方差（`noise_var`）与调度参数（`qm`、`code_rate`、
+`num_rbs`）作为前向输入，**严禁将传统信道估计 `channel_est` 或传统均衡输出
+`traditional_eq` 传入网络前向**。模型联合输出：
 
-## 1. 安装
+- `equalized_symbols`：神经均衡后的复数星座符号（`[B, S, K, 2, 2]`）；
+- `bit_logits`：编码软比特 logits（`[B, S, K, 2, 10]`，**正值表示 bit 1**）；
+- `log_symbol_var`：逐符号对数方差不确定度（`[B, S, K, 2]`）；
+- `refined_channel`：恢复 RMS 物理尺度后的内部有效信道估计（`[B, S, K, 2, 2, 2]`）。
 
-建议使用 Python 3.10，并安装与本机 CUDA 对应的 PyTorch：
+速率恢复、LDPC 译码、解扰与 CRC 校验等标准敏感模块保留在 MATLAB 侧，不通过神经网络复现。
+
+## 1. 支持的模型架构
+
+仓库内置两套 2x2 MIMO PDSCH 接收机架构，共享统一的 8 项前向输入与 4 项输出契约，均采用
+**按调制阶数 `Qm ∈ {2, 4, 6, 8, 10}` 稀疏路由**的 `state_inits` / `symbol_heads` / `bit_heads`
+（训练时未命中分支梯度保持 `None`，推理时完全跳过未命中分支），并均支持**逐轮共享读出
+深监督与推理阶段自由截断迭代深度**：
+
+| 架构标识 (`architecture`) | 模型类与源码路径 | 默认配置参数量 | 核心骨干与特点 | 默认迭代轮次 | 交互式结构图 |
+| :--- | :--- | ---: | :--- | :---: | :--- |
+| `rb_axial_bilstm_v1`（默认主模型） | `AxialRBLSTMReceiver` (`neural_rx_pytorch/lstm_receiver.py`) | 1,018,737 (1.019 M) | 全程零 2D 卷积：`AxialPilotPropagator` → 65ch 增强证据 → `TimeAxisBiLSTM` + RB 级 `FrequencyRBBiLSTM`（12 子载波打包）+ `PointwiseInterLayerBlock` | `num_blocks = 3`（可截断至 `1..3` 轮） | [doc/axial_rb_lstm_architecture.html](doc/axial_rb_lstm_architecture.html) |
+| `joint_dmrs_cgnn_v1`（向后兼容模型） | `NeuralPDSCHReceiver` (`neural_rx_pytorch/model.py`) | 334,005 (0.334 M) | 深度可分离空洞 2D 卷积 CGNN：`PilotEncoder`（`d=1,2,4`）→ 63ch 增强证据 → `ReceiverIteration`（`d=1,2,4,1,2,4`） | `num_iterations = 6`（可截断至 `1..6` 轮） | [doc/joint_dmrs_cgnn_architecture.html](doc/joint_dmrs_cgnn_architecture.html) |
+
+### 关键结构特性
+
+- **任意 RB 带宽自适应与零补零污染（`rb_axial_bilstm_v1`）**：采用固定尺度最近导频距离（`Δt/14`、`Δf/12`）、RB 内周期正余弦位置编码（`k mod 12`）、逐 RE `LayerNorm`、默认关闭 `use_num_rbs_condition` 防止过拟合离散 RB 档位，并结合 `pack_padded_sequence`（同 RB/同符号桶走数学等价的连续 cuDNN 快路径），确保混合 RB 批次的补零区域在前向与反传中严格隔离。
+- **逐轮共享读出深监督与推理深度自由截断（两种模型均支持）**：
+  - **训练阶段**（默认 `model.deep_supervision = true`）：在每一轮迭代之后均接入**跨轮共享**的多任务读出头（`symbol_heads`、`bit_heads`、`channel_head`，**零新增参数**，保持检查点权重键兼容），返回顶层末轮输出及逐轮列表 `iteration_outputs`。
+  - **全轮损失累加**：`ReceiverLoss` 对每一轮读出分别计算四项掩码损失（比特 BCE + 符号归一化 MSE + 理想信道监督 + 导频一致性）并默认等权累加（`loss.iteration_loss_reduction = "sum"`，亦支持 `"mean"` 与自定义 `loss.iteration_loss_weights`），同时在 `history.csv` 中记录每轮独立损失 `iter_1_loss..iter_T_loss`。
+  - **推理/评估截断**：单次训练完成的大模型在 `eval()` 阶段可通过 Python 参数 `num_iterations=k`（`1 <= k <= max_iterations`）或命令行 `--num-iterations k` 自由截断迭代深度；截断后跳过所有后续迭代块，且仅在第 `k` 轮执行一次读出，按算力预算灵活权衡延迟与精度。
+
+查看任意配置文件的精确参数量与子模块占比：
+
+```bash
+python count_model_params.py --config config/default_2x2.json --breakdown
+```
+
+## 2. 安装
+
+建议使用 Python 3.10 及以上版本（本机已验证 Python 3.13 + PyTorch 2.9 + CUDA 13.0），
+并安装与本机 CUDA 对应的 PyTorch：
 
 ```bash
 cd neural_rx_pytorch
 python -m venv .venv
+# Windows: .venv\Scripts\activate
+# Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-## 2. MATLAB 数据
+## 3. MATLAB 数据准备
 
-使用 `matlab/writeNeuralRxH5.m` 写 HDF5 文件。大数据集可拆成多个 `.h5`
-分片，训练时传入目录即可流式读取，不会一次载入全部数据。
+使用 `matlab/writeNeuralRxH5.m` 导出 HDF5 文件。大数据集可拆分为多个 `.h5` 分片，训练时
+传入目录或通配符即可流式读取，无需一次载入全部数据。
 
-必需的训练数据如下：
+| 字段 | MATLAB 逻辑形状 | 用途与约束 |
+| :--- | :--- | :--- |
+| `rx_grid` | `[N,S,K,2,2]` | 推理/训练必需：两根接收天线频域网格，末维实部/虚部 |
+| `dmrs_grid` | `[N,S,K,2,2]` | 推理/训练必需：每层已知发送 DM-RS，非导频 RE 为零 |
+| `dmrs_mask` | `[N,S,K,2]` | 推理/训练必需：每层 DM-RS 位置布尔掩码 |
+| `data_mask` | `[N,S,K,2]` | 推理/训练必需：PDSCH 数据 RE 为 1，导频/PTRS/补零为 0 |
+| `tx_symbols` | `[N,S,K,2,2]` | 训练/评估必需：层映射后的参考发送 QAM 符号 |
+| `coded_bits` | `[N,S,K,2,Qmax]` | 训练/评估必需：速率匹配和加扰后的 QAM mapper 输入 bit |
+| `ideal_channel` | `[N,S,K,2,2,2]` | 训练必需：理想信道监督真值（绝不作为网络输入） |
+| `traditional_eq` | `[N,S,K,2,2]` | 可选：MATLAB 传统接收机均衡符号（仅用于 EVM 基线对比） |
+| `channel_est` | `[N,S,K,2,2,2]` | 可选：外部信道估计（仅在缺少 `traditional_eq` 时算诊断 LMMSE） |
 
-| 字段 | MATLAB 逻辑形状 | 说明 |
-| --- | --- | --- |
-| `rx_grid` | `[N,S,K,2,2]` | 两根接收天线的频域网格，末维为实部/虚部 |
-| `dmrs_grid` | `[N,S,K,2,2]` | 每层已知发送 DM-RS，末维实部/虚部，其他 RE 为零 |
-| `dmrs_mask` | `[N,S,K,2]` | 每层 DM-RS 位置 |
-| `data_mask` | `[N,S,K,2]` | PDSCH 数据 RE 为 1，导频/PTRS/补零为 0 |
-| `tx_symbols` | `[N,S,K,2,2]` | 层映射后的发送 QAM 符号 |
-| `coded_bits` | `[N,S,K,2,Qmax]` | 速率匹配和加扰后的 mapper 输入 bit |
-| `traditional_eq` | `[N,S,K,2,2]` | 可选，MATLAB 传统接收机均衡符号 |
-| `channel_est` | `[N,S,K,2,2,2]` | 可选教师/诊断信道；不是模型输入 |
+每个样本还需提供 `mcs_index`、`qm`、`code_rate`、`num_rbs` 和 `noise_var`；建议同时提供
+`snr_db` 以支持按 SNR 分层划分和分场景指标统计。完整约定见 [DATA_FORMAT.md](DATA_FORMAT.md)，
+数据采集规划见 [DATA_COLLECTION_GUIDE_zh.md](DATA_COLLECTION_GUIDE_zh.md)。
 
-每个样本还需提供 `mcs_index`、`qm`、`code_rate`、`num_rbs` 和
-`noise_var`；建议额外提供 `snr_db`。完整定义与 bit 顺序要求见
-[DATA_FORMAT.md](DATA_FORMAT.md)；样本数量与分布规划见
-[DATA_COLLECTION_GUIDE_zh.md](DATA_COLLECTION_GUIDE_zh.md)。
-特别注意：`coded_bits` 不是传输块原始 bit，
-必须与对应 `tx_symbols` 的 QAM mapper 输入逐 RE 对齐。
+> **特别注意**：`coded_bits` 不是传输块原始信息比特，必须与对应 `tx_symbols` 的 QAM mapper
+> 输入逐 RE 严格对齐。
 
-## 3. 训练与续训
+## 4. 数据审计、训练与续训
 
-训练前建议先审计全部数据：
-
-```bash
-python inspect_dataset.py --data dataset_h5 --output dataset_report.json
-```
-
-只有报告状态为 `PASS` 或已确认 `WARN` 原因后再开始训练。
+训练前建议先审计全部数据，确认状态为 `PASS`（或明确 `WARN` 原因）：
 
 ```bash
-python train.py --data data --output-dir runs/pdsch_2x2 --device cuda
+python inspect_dataset.py --data dataset_h5/*.h5 --output dataset_report.json
 ```
 
-训练脚本按 `(MCS,Qm,RB)` 分层生成固定的 80%/10%/10% 训练、验证和测试集。如果
-`snr_db` 是有足够重复样本的离散扫描值，还会自动按 SNR 分层，确保每个 SNR
-均进入三个子集；连续随机 SNR 则自动退回 `(MCS,Qm,RB)` 分层。划分文件带版本
-与数据集指纹，并检查全集覆盖、重复和交集；旧辅助模型的划分需重新生成。
-比例和网络参数可修改 `config/default_2x2.json`。主要输出为：
+使用默认配置 `config/default_2x2.json` 启动训练（默认 `rb_axial_bilstm_v1`、开启
+`deep_supervision: true`、多轮损失 `sum` 累加，并按 `max_rbs_per_batch: 2730`、
+`max_batch_size: 128` 自动按 RB 分桶动态配批）：
 
-- `best.pt`：验证 loss 最优检查点；
+```bash
+python train.py --data dataset_h5/*.h5 --output-dir runs/rb_lstm_2x2 --device cuda
+```
+
+通过命令行灵活覆盖动态 RB 预算或固定批大小（无需修改 JSON）：
+
+```bash
+# 按总 RB 预算动态配批
+python train.py --data dataset_h5 --output-dir runs/rb_lstm_2x2 \
+  --epochs 50 --max-rbs-per-batch 2730 --max-batch-size 128 \
+  --num-workers 12 --prefetch-factor 4 --device cuda
+
+# 按固定 batch_size 运行（未同时传 --max-rbs-per-batch 时自动关闭动态 RB 预算）
+python train.py --data dataset_h5 --output-dir runs/rb_lstm_2x2 \
+  --epochs 80 --batch-size 16 --num-workers 8 --device cuda
+```
+
+训练脚本按 `(MCS, Qm, RB, SNR)` 分层生成固定的 80%/10%/10% 划分（若 `snr_db` 为连续随机
+值则自动退回 `(MCS, Qm, RB)` 分层），并绑定数据集指纹。训练期验证阶段同步启用全轮读出，
+使 `train_loss` 与 `validation_loss` 处于同一累加尺度，确保选出的 `best.pt` 兼顾各截断深度。
+主要输出文件：
+
+- `best.pt`：验证集累加损失最优检查点；
 - `last.pt`：最近一轮完整训练状态；
-- `loss.png` 和 `history.csv`：训练曲线与所有指标；
-- `splits.npz`：固定数据划分及数据集指纹；
-- `split_report.json`：每个 MCS/Qm/RB/SNR 场景在三子集中的样本数；
+- `loss.png` 与 `history.csv`：训练/验证曲线及逐轮损失（`train_iter_1_loss..`、`validation_iter_1_loss..`）、BER、EVM 记录；
+- `splits.npz` 与 `split_report.json`：带数据集指纹的固定划分及各场景样本统计；
 - `config.json`：本次训练配置副本。
 
-续训命令：
+断点续训命令（续训与评估时切勿增删或重排数据分片）：
 
 ```bash
-python train.py --data data --output-dir runs/pdsch_2x2 \
-  --config runs/pdsch_2x2/config.json \
-  --resume runs/pdsch_2x2/last.pt --device cuda
+python train.py --data dataset_h5 --output-dir runs/rb_lstm_2x2 \
+  --config runs/rb_lstm_2x2/config.json \
+  --resume runs/rb_lstm_2x2/last.pt --device cuda
 ```
 
-## 4. 验证和测试
+## 5. 验证与测试（支持自由截断迭代深度）
+
+全深度评估验证集 / 测试集：
 
 ```bash
-python validate.py --data data \
-  --checkpoint runs/pdsch_2x2/best.pt \
-  --splits runs/pdsch_2x2/splits.npz \
-  --config runs/pdsch_2x2/config.json \
+python validate.py --data dataset_h5 \
+  --checkpoint runs/rb_lstm_2x2/best.pt \
+  --splits runs/rb_lstm_2x2/splits.npz \
+  --config runs/rb_lstm_2x2/config.json \
   --split validation --output-dir results/validation
+
+python validate.py --data dataset_h5 \
+  --checkpoint runs/rb_lstm_2x2/best.pt \
+  --splits runs/rb_lstm_2x2/splits.npz \
+  --config runs/rb_lstm_2x2/config.json \
+  --split test --output-dir results/test
 ```
 
-将 `--split validation` 改成 `--split test` 可运行最终测试集。输出包含 coded
-BER、有效 bit 数/错误数、零误码时的 95% 上界、两种 EVM，以及按
-MCS/Qm/RB/SNR 的 CSV 明细。
-
-这里的 BER 是 LDPC 前的 coded BER。正式性能结论应将网络输出 LLR 接回已有
-MATLAB PDSCH 解扰、速率恢复、LDPC 和 CRC 流程，绘制各 MCS/RB/SNR 下的 BLER。
-
-## 5. 导出 EVM/星座数据
+使用**同一个已训练检查点**自由截断迭代深度（例如对 3 块 `rb_axial_bilstm_v1` 截断至 1 轮
+或 2 轮，或对 6 轮 `joint_dmrs_cgnn_v1` 截断至 `1..6` 任意轮次）：
 
 ```bash
-python export_constellation.py --data data \
-  --checkpoint runs/pdsch_2x2/best.pt \
-  --splits runs/pdsch_2x2/splits.npz \
-  --config runs/pdsch_2x2/config.json \
-  --split test --output results/constellation.mat
+python validate.py --data dataset_h5 \
+  --checkpoint runs/rb_lstm_2x2/best.pt \
+  --splits runs/rb_lstm_2x2/splits.npz \
+  --config runs/rb_lstm_2x2/config.json \
+  --split test --num-iterations 1 --output-dir results/test_iter1
 ```
 
-输出 `.mat` 和 `.npz`，包含 `reference`、`neural`、`traditional` 三组复数星座
-点以及两种 EVM。数据中存在 `traditional_eq` 时优先使用真实 MATLAB 传统
-均衡结果；否则仅在可选 `channel_est` 存在时计算诊断 LMMSE 基线。该基线不会
-进入联合模型前向路径。
+输出 `summary.json`（含 `architecture`、`num_iterations`、`max_iterations`、全局损失、
+coded BER、精确误码数/总比特数、零误码 95% 置信上界及神经/传统 EVM）和按
+`(mcs_index, qm, num_rbs, snr_db)` 分组的 `metrics_by_scenario.csv`。
 
-## 6. MATLAB 调用
+> 这里的 BER 是 LDPC 译码前的 coded BER；正式链路性能结论应将网络输出 LLR 接回 MATLAB
+> PDSCH 解扰、速率恢复、LDPC 译码与 CRC 流程，统计各 MCS/RB/SNR 与各截断深度下的 BLER。
 
-运行 `matlab/exampleCallNeuralRx.m`。示例将 MATLAB 的接收频域网格、已知 DM-RS 和
-调度信息写入临时 HDF5，调用 `infer.py`，再读取：
+## 6. 导出 EVM 与星座点
+
+```bash
+# 全深度导出
+python export_constellation.py --data dataset_h5 \
+  --checkpoint runs/rb_lstm_2x2/best.pt \
+  --splits runs/rb_lstm_2x2/splits.npz \
+  --config runs/rb_lstm_2x2/config.json \
+  --split test --output results/constellation.mat
+
+# 截断迭代深度导出（示例：仅运行前 2 轮）
+python export_constellation.py --data dataset_h5 \
+  --checkpoint runs/rb_lstm_2x2/best.pt \
+  --splits runs/rb_lstm_2x2/splits.npz \
+  --config runs/rb_lstm_2x2/config.json \
+  --split test --num-iterations 2 --output results/constellation_iter2.mat
+```
+
+输出 `.mat` 和 `.npz`，包含 `reference`、`neural`、`traditional` 三组复数星座点及两种 EVM。
+
+## 7. 推理与 MATLAB 调用
+
+命令行直接执行推理（可通过 `--num-iterations` 自由指定截断深度）：
+
+```bash
+python infer.py --input capture_infer.h5 \
+  --checkpoint runs/rb_lstm_2x2/best.pt \
+  --config runs/rb_lstm_2x2/config.json \
+  --output results/infer_out.mat --device cuda --num-iterations 2
+```
+
+在 Python 中直接按需截断推理深度：
+
+```python
+model.eval()
+with torch.no_grad():
+    # 自由截断至前 k 轮迭代（1 <= k <= model.max_iterations），跳过后续迭代块
+    outputs = model(
+        rx_grid, dmrs_grid, dmrs_mask, noise_var,
+        data_mask, qm, code_rate, num_rbs,
+        num_iterations=2,
+    )
+```
+
+MATLAB 端可运行 [matlab/exampleCallNeuralRx.m](matlab/exampleCallNeuralRx.m)，将接收频域网格、
+已知 DM-RS 和调度信息写入临时 HDF5 后调用 `infer.py`，并读回：
 
 - `equalized_symbols`：神经接收机均衡星座；
 - `refined_channel`：网络内部推断的有效信道；
-- `bit_llr_positive_one`：软 bit，正值表示 bit 1；
-- `data_mask`：有效数据 RE 掩码。
+- `bit_llr_positive_one`：软比特 LLR，**正值表示 bit 1**（若 MATLAB 下游 LDPC 译码器约定正值表示 bit 0，请在 MATLAB 侧取负）；
+- `log_symbol_variance`：符号对数方差；
+- `data_mask`、`dmrs_mask`、`mcs_index`、`qm`、`num_rbs` 与 `num_iterations`。
 
-文件桥接便于验证接口，不适合逐 slot 实时运行。完成数值对齐后，应改为常驻
-Python 服务或另行导出部署模型，以免重复启动 Python 进程。
+文件桥接适合接口联调与离线验证；完成数值对齐后，实时高吞吐链路建议改为常驻 Python 服务
+或导出部署模型，避免逐 slot 重复启动 Python 进程。
+
+## 8. 冒烟测试
+
+在不依赖 MATLAB 或实测 RF 数据的情况下运行端到端单元测试（覆盖两套模型、变长 RB 补零
+隔离、稀疏调制路由、逐轮深监督损失累加与推理截断）：
+
+```bash
+python -m unittest discover -s tests -v
+```

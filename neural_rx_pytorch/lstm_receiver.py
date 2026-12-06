@@ -606,6 +606,10 @@ class AxialRBLSTMReceiver(nn.Module):
     + 按调制阶数稀疏路由的独立状态初始化 (``state_inits``) + 堆叠双轴 BiLSTM 跨层迭代块
     + 按调制阶数稀疏路由的符号头/比特头与跨调制共享信道头”构成，并严格兼容仓库既有的
     8 项前向输入与 4 项输出字典契约（含 ``ideal_channel`` 信道标签监督）。
+
+    支持逐轮深监督读出与推理期迭代截断：训练启用 ``deep_supervision`` 时，在每个
+    ``AxialRBLSTMBlock`` 迭代块之后均接入共享读出头并输出 ``iteration_outputs`` 供损失
+    累加；推理阶段可通过 ``num_iterations`` 自由截断迭代深度并仅在截断轮执行一次读出。
     """
 
     architecture = AXIAL_RBLSTM_ARCHITECTURE
@@ -631,6 +635,7 @@ class AxialRBLSTMReceiver(nn.Module):
         use_num_rbs_condition: bool = False,
         gradient_checkpointing: bool = False,
         validate_masks: bool = True,
+        deep_supervision: bool = True,
     ) -> None:
         """初始化双轴解耦纯 BiLSTM 神经接收机。
 
@@ -644,7 +649,7 @@ class AxialRBLSTMReceiver(nn.Module):
             pilot_rb_subcarrier_dim: 导频传播频域 RB 打包前单子载波投影维度。
             pilot_rb_lstm_hidden: 导频传播频域 RB-BiLSTM 单向隐维。
             pilot_time_lstm_hidden: 导频传播时间轴 BiLSTM 单向隐维。
-            num_blocks: 双轴 BiLSTM 块的堆叠数量。
+            num_blocks: 双轴 BiLSTM 块的堆叠数量（最大迭代轮次）。
             time_lstm_hidden: 主干时间轴单向 BiLSTM 隐状态维度。
             rb_subcarrier_dim: 主干 RB 打包前单子载波投影维度 ``d_rb``（RB Token 维为 ``12*d_rb``）。
             rb_lstm_hidden: 主干频域 RB 级单向 BiLSTM 隐状态维度。
@@ -656,6 +661,8 @@ class AxialRBLSTMReceiver(nn.Module):
             gradient_checkpointing: 训练时是否对导频传播模块与双轴块启用梯度检查点以节省大带宽显存。
             validate_masks: 训练阶段是否每批执行全网格 ``data_mask``/``dmrs_mask`` 同步校验；
                 评估与推理阶段始终执行校验，训练阶段关闭可消除多余的 CPU-GPU 同步停顿。
+            deep_supervision: 训练模式下默认是否在每轮双轴块之后均接入共享读出层并
+                返回 ``iteration_outputs`` 列表，默认开启以支持推理期自由截断深度。
 
         Raises:
             ValueError: MIMO 规模非 2x2、调制阶数越界或块数/导频通道数非正时抛出。
@@ -678,6 +685,7 @@ class AxialRBLSTMReceiver(nn.Module):
         self.use_num_rbs_condition = bool(use_num_rbs_condition)
         self.gradient_checkpointing = bool(gradient_checkpointing)
         self.validate_masks = bool(validate_masks)
+        self.deep_supervision = bool(deep_supervision)
 
         cond_in_dim = 3 if self.use_num_rbs_condition else 2
         self.condition = nn.Sequential(
@@ -743,6 +751,11 @@ class AxialRBLSTMReceiver(nn.Module):
         )
         self.channel_head = PointwiseHead(hidden_channels, 2 * num_rx_antennas)
 
+    @property
+    def max_iterations(self) -> int:
+        """返回模型包含的最大迭代深度（``AxialRBLSTMBlock`` 总轮数）。"""
+        return len(self.blocks)
+
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "AxialRBLSTMReceiver":
         """从模型配置字典构建双轴纯 BiLSTM 接收机。
@@ -755,6 +768,85 @@ class AxialRBLSTMReceiver(nn.Module):
         """
         filtered = {key: value for key, value in config.items() if key != "architecture"}
         return cls(**filtered)
+
+    def _resolve_num_iterations(self, num_iterations: int | None) -> int:
+        """解析并校验本次前向实际执行的双轴迭代轮数。
+
+        Args:
+            num_iterations: 可选截断迭代深度；为 ``None`` 时执行全部双轴块。
+
+        Returns:
+            合法的迭代执行轮数，范围在 ``[1, max_iterations]``。
+
+        Raises:
+            ValueError: 当 ``num_iterations`` 非整数或超出 ``[1, max_iterations]`` 时抛出。
+        """
+        total = self.max_iterations
+        if num_iterations is None:
+            return total
+        if isinstance(num_iterations, bool) or not isinstance(num_iterations, int):
+            raise ValueError(
+                f"num_iterations must be an integer in [1, {total}], got {num_iterations!r}."
+            )
+        if num_iterations < 1 or num_iterations > total:
+            raise ValueError(
+                f"num_iterations must be in [1, {total}], got {num_iterations}."
+            )
+        return num_iterations
+
+    def _readout(
+        self,
+        state: Tensor,
+        active_groups: list[tuple[int, Tensor]],
+        inv_indices: Tensor | None,
+        valid_data_mask: Tensor,
+        active_grid_mask: Tensor,
+        rms: Tensor,
+    ) -> dict[str, Tensor]:
+        """从单轮主干隐状态经共享多任务读出头生成符号、比特 logits 与有效信道。
+
+        Args:
+            state: 当前轮双轴块输出的逐层隐状态，形状 ``[B, L, S, K, d]``。
+            active_groups: 按调制阶数分组的活跃样本索引列表。
+            inv_indices: 多调制批次顺序还原索引；单调制批次为 ``None``。
+            valid_data_mask: 有效数据 RE 布尔掩码，形状 ``[B, S, K, L]``。
+            active_grid_mask: 有效时频网格布尔掩码，形状 ``[B, S, K]``。
+            rms: 每样本接收网格 RMS 归一化因子，形状 ``[B]``。
+
+        Returns:
+            包含 ``equalized_symbols``、``bit_logits``、``log_symbol_var`` 与
+            ``refined_channel`` 的单轮输出字典，补零区域严格置零。
+        """
+        batch, _, symbols, subcarriers, _ = state.shape
+        # 符号头与比特头均按样本调制阶数 qm 稀疏路由；信道头跨调制共享。
+        symbol_output = self._route_symbol_heads(state, active_groups, inv_indices)
+        symbol_mask = valid_data_mask.to(symbol_output.dtype)
+        equalized = symbol_output[..., :2].permute(0, 2, 3, 1, 4) * symbol_mask[..., None]
+        log_symbol_var = (
+            symbol_output[..., 2].permute(0, 2, 3, 1).clamp(-10.0, 6.0) * symbol_mask
+        )
+
+        bit_logits = self._route_bit_heads(state, active_groups, inv_indices)
+        bit_logits = bit_logits * valid_data_mask.to(bit_logits.dtype)[..., None]
+
+        # 有效信道输出头：乘回每样本 RMS 恢复物理幅度，与 ideal_channel 对齐。
+        channel = (
+            self.channel_head(state)
+            .reshape(batch, self.num_layers, symbols, subcarriers, self.num_rx_antennas, 2)
+            .permute(0, 2, 3, 4, 1, 5)
+        )
+        channel = (
+            channel
+            * rms.to(channel.dtype)[:, None, None, None, None, None]
+            * active_grid_mask[:, :, :, None, None, None].to(channel.dtype)
+        )
+
+        return {
+            "equalized_symbols": equalized,
+            "bit_logits": bit_logits,
+            "log_symbol_var": log_symbol_var,
+            "refined_channel": channel,
+        }
 
     def _build_qm_routing_from_values(
         self, qm_values: list[int], device: torch.device
@@ -915,7 +1007,9 @@ class AxialRBLSTMReceiver(nn.Module):
         qm: Tensor,
         code_rate: Tensor,
         num_rbs: Tensor,
-    ) -> dict[str, Tensor]:
+        num_iterations: int | None = None,
+        return_all_iterations: bool | None = None,
+    ) -> dict[str, Any]:
         """执行端到端双轴 BiLSTM 联合信道估计、MIMO 均衡与软比特预测。
 
         Args:
@@ -927,17 +1021,31 @@ class AxialRBLSTMReceiver(nn.Module):
             qm: 每样本调制阶数，形状 ``[B]``。
             code_rate: 每样本目标码率，形状 ``[B]``。
             num_rbs: 每样本真实分配 RB 数，形状 ``[B]``（有效子载波为 ``12 * num_rbs``）。
+            num_iterations: 可选截断迭代深度（``1..max_iterations``）；为 ``None`` 时
+                执行全部双轴 BiLSTM 块。推理期传入较小值可跳过后续块并直接读出。
+            return_all_iterations: 是否在每轮双轴块后均接入共享读出层并返回
+                ``iteration_outputs`` 列表。为 ``None`` 时在训练模式且开启
+                ``deep_supervision`` 时自动启用，评估/推理模式下关闭以节省读出开销。
 
         Returns:
-            包含以下四项张量的字典：
+            包含以下输出键的字典（顶层 4 项始终对应最后执行轮次的结果）：
             - ``equalized_symbols``: 均衡复数符号 ``[B, S, K, 2, 2]``；
             - ``bit_logits``: 软比特 logits ``[B, S, K, 2, Qmax]``（正值表示 bit 1）；
             - ``log_symbol_var``: 符号对数不确定度 ``[B, S, K, 2]``；
-            - ``refined_channel``: 恢复 RMS 尺度后的有效信道估计 ``[B, S, K, 2, 2, 2]``。
+            - ``refined_channel``: 恢复 RMS 尺度后的有效信道估计 ``[B, S, K, 2, 2, 2]``；
+            - ``iteration_outputs``（仅在收集全轮读出时提供）: 长度为执行轮数的列表，
+              第 ``t-1`` 项为第 ``t`` 轮双轴块后经共享读出层得到的四项输出字典。
 
         Raises:
-            ValueError: 输入维度、掩码重叠、子载波非 12 倍数、RB 越界或调制非法时抛出。
+            ValueError: 输入维度、掩码重叠、子载波非 12 倍数、RB 越界、调制非法或
+                ``num_iterations`` 越界时抛出。
         """
+        steps = self._resolve_num_iterations(num_iterations)
+        collect_all = (
+            self.training and self.deep_supervision
+            if return_all_iterations is None
+            else bool(return_all_iterations)
+        )
         if rx_grid.ndim != 5 or rx_grid.shape[-2:] != (self.num_rx_antennas, 2):
             raise ValueError("rx_grid must have shape [B,S,K,2,2].")
         if rx_grid.shape[0] <= 0:
@@ -1134,7 +1242,10 @@ class AxialRBLSTMReceiver(nn.Module):
             evidence, active_mask_5d, active_groups, inv_indices
         )
 
-        for block in self.blocks:
+        valid_data_mask = data_bool & active_grid_mask[..., None]
+        # 仅执行前 steps 个双轴块；深监督开启时每轮后接入共享读出层，推理截断时仅在末轮读出一次。
+        iteration_outputs: list[dict[str, Tensor]] | None = [] if collect_all else None
+        for block in self.blocks[:steps]:
             if self.gradient_checkpointing and self.training and state.requires_grad:
                 state = grad_checkpoint(
                     block,
@@ -1155,35 +1266,27 @@ class AxialRBLSTMReceiver(nn.Module):
                     rb_lengths_cpu,
                     valid_rb_mask,
                 )
+            if iteration_outputs is not None:
+                iteration_outputs.append(
+                    self._readout(
+                        state,
+                        active_groups,
+                        inv_indices,
+                        valid_data_mask,
+                        active_grid_mask,
+                        rms,
+                    )
+                )
 
-        valid_data_mask = data_bool & active_grid_mask[..., None]
-
-        # 符号头与比特头均按样本调制阶数 qm 稀疏路由；信道头跨调制共享。
-        symbol_output = self._route_symbol_heads(state, active_groups, inv_indices)
-        symbol_mask = valid_data_mask.to(symbol_output.dtype)
-        equalized = symbol_output[..., :2].permute(0, 2, 3, 1, 4) * symbol_mask[..., None]
-        log_symbol_var = (
-            symbol_output[..., 2].permute(0, 2, 3, 1).clamp(-10.0, 6.0) * symbol_mask
+        if iteration_outputs is not None:
+            final_output: dict[str, Any] = dict(iteration_outputs[-1])
+            final_output["iteration_outputs"] = iteration_outputs
+            return final_output
+        return self._readout(
+            state,
+            active_groups,
+            inv_indices,
+            valid_data_mask,
+            active_grid_mask,
+            rms,
         )
-
-        bit_logits = self._route_bit_heads(state, active_groups, inv_indices)
-        bit_logits = bit_logits * valid_data_mask.to(bit_logits.dtype)[..., None]
-
-        # 有效信道输出头：乘回每样本 RMS 恢复物理幅度，与 ideal_channel 对齐。
-        channel = (
-            self.channel_head(state)
-            .reshape(batch, self.num_layers, symbols, subcarriers, self.num_rx_antennas, 2)
-            .permute(0, 2, 3, 4, 1, 5)
-        )
-        channel = (
-            channel
-            * rms.to(channel.dtype)[:, None, None, None, None, None]
-            * active_grid_mask[:, :, :, None, None, None].to(channel.dtype)
-        )
-
-        return {
-            "equalized_symbols": equalized,
-            "bit_logits": bit_logits,
-            "log_symbol_var": log_symbol_var,
-            "refined_channel": channel,
-        }

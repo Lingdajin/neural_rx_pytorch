@@ -295,8 +295,14 @@ def main() -> None:
             gradient_clip_norm=float(training["gradient_clip_norm"]),
             amp_enabled=amp_enabled,
         )
+        # 验证阶段保持与训练一致的深监督累加损失口径，便于直接对比曲线并选出各轮均衡最优权重。
         validation_metrics = run_epoch(
-            model, validation_loader, criterion, device, amp_enabled=amp_enabled
+            model,
+            validation_loader,
+            criterion,
+            device,
+            amp_enabled=amp_enabled,
+            return_all_iterations=bool(getattr(model, "deep_supervision", False)),
         )
         scheduler.step(validation_metrics["loss"])
         row: dict[str, float] = {"epoch": float(epoch), "lr": optimizer.param_groups[0]["lr"]}
@@ -327,8 +333,9 @@ def main() -> None:
         if improved:
             save_checkpoint(state, output_dir / "best.pt")
 
+        fieldnames = list(dict.fromkeys(key for item in history for key in item))
         with (output_dir / "history.csv").open("w", newline="", encoding="utf-8") as handle:
-            writer = csv.DictWriter(handle, fieldnames=list(history[0]))
+            writer = csv.DictWriter(handle, fieldnames=fieldnames)
             writer.writeheader()
             writer.writerows(history)
         plot_history(history, output_dir / "loss.png")

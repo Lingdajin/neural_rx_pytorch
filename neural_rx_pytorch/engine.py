@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from typing import Any
 
 import torch
 from torch import Tensor, nn
@@ -50,6 +51,8 @@ def run_epoch(
     scaler: torch.amp.GradScaler | None = None,
     gradient_clip_norm: float = 1.0,
     amp_enabled: bool = False,
+    num_iterations: int | None = None,
+    return_all_iterations: bool | None = None,
 ) -> dict[str, float]:
     """执行一个完整 epoch 的训练或评估，并汇总损失、BER 与 EVM 指标。
 
@@ -62,6 +65,9 @@ def run_epoch(
         scaler: 可选的混合精度梯度缩放器，仅在启用时参与反传与参数步进。
         gradient_clip_norm: 反向传播后全局梯度 L2 范数裁剪阈值。
         amp_enabled: 是否在 CUDA 设备上开启 float16 自动混合精度前向计算。
+        num_iterations: 可选截断迭代深度；为 ``None`` 时使用模型全部迭代轮次。
+        return_all_iterations: 可选开关，显式指定是否返回每轮读出列表以计算全轮累加损失；
+            为 ``None`` 时沿用模型自身在训练/评估模式下的默认策略。
 
     Returns:
         由 ``ReceiverMetricAccumulator.compute()`` 生成的平均损失、总 BER（含 95%
@@ -70,6 +76,11 @@ def run_epoch(
     training = optimizer is not None
     model.train(training)
     accumulator = ReceiverMetricAccumulator()
+    forward_kwargs: dict[str, Any] = {}
+    if num_iterations is not None:
+        forward_kwargs["num_iterations"] = num_iterations
+    if return_all_iterations is not None:
+        forward_kwargs["return_all_iterations"] = return_all_iterations
     context = torch.enable_grad if training else torch.no_grad
     with context():
         for batch in loader:
@@ -82,7 +93,9 @@ def run_epoch(
                 dtype=torch.float16,
                 enabled=amp_enabled and device.type == "cuda",
             ):
-                outputs = model(*(batch[name] for name in MODEL_INPUTS))
+                outputs = model(
+                    *(batch[name] for name in MODEL_INPUTS), **forward_kwargs
+                )
                 losses = criterion(outputs, batch)
             if training:
                 if scaler is not None and scaler.is_enabled():

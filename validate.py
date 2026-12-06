@@ -47,6 +47,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument(
+        "--num-iterations",
+        type=int,
+        default=None,
+        help="推理阶段截断迭代深度（1..max_iterations）；默认执行全部迭代轮次",
+    )
     return parser.parse_args()
 
 
@@ -78,6 +84,15 @@ def main() -> None:
     )
     model = build_receiver(config["model"]).to(device)
     checkpoint = load_model_checkpoint(args.checkpoint, model, device)
+    max_iterations = int(getattr(model, "max_iterations", 1))
+    used_iterations = (
+        max_iterations if args.num_iterations is None else int(args.num_iterations)
+    )
+    if used_iterations < 1 or used_iterations > max_iterations:
+        dataset.close()
+        raise ValueError(
+            f"--num-iterations must be in [1, {max_iterations}], got {used_iterations}."
+        )
     criterion = ReceiverLoss(**config["loss"])
 
     overall = ReceiverMetricAccumulator()
@@ -86,7 +101,10 @@ def main() -> None:
     with torch.no_grad():
         for batch in loader:
             batch = move_to_device(batch, device)
-            outputs = model(*(batch[name] for name in MODEL_INPUTS))
+            outputs = model(
+                *(batch[name] for name in MODEL_INPUTS),
+                num_iterations=used_iterations,
+            )
             losses = criterion(outputs, batch)
             # 按批完成前向后逐样本拆包统计，从而按 (mcs_index, qm, num_rbs, snr_db) 精确分组。
             for sample in range(batch["rx_grid"].shape[0]):
@@ -140,6 +158,8 @@ def main() -> None:
     summary = {
         "split": args.split,
         "architecture": get_model_architecture(model),
+        "num_iterations": used_iterations,
+        "max_iterations": max_iterations,
         "samples": len(indices),
         "checkpoint_epoch": int(checkpoint["epoch"]),
         "metrics": overall.compute(),

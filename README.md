@@ -2,33 +2,58 @@
 
 [中文使用说明](README_zh.md)
 
-This folder is independent of the original TensorFlow/Sionna PUSCH runtime. It
-contains a fully convolutional PyTorch receiver trained from MATLAB link-level
-captures. One checkpoint supports variable MCS and RB allocations by using
-`Qm`, code rate, and RB count as conditioning inputs and masking padded REs.
+This repository implements an adaptive **2x2 MIMO 5G NR PDSCH** neural receiver
+in PyTorch that integrates directly with an existing MATLAB link-level PDSCH
+chain. One checkpoint covers variable MCS, modulation orders
+(`Qm ∈ {2, 4, 6, 8, 10}`, up to 1024-QAM), and dynamic RB allocations
+(`1..275` RBs).
 
-The model consumes the raw received grid plus the known layer-specific DM-RS
-grid/mask. A dilated pilot encoder spreads sparse pilot evidence, then iterative
-convolutional graph blocks exchange messages between the two spatial layers.
-No traditional channel estimate or LMMSE result is used in the forward path.
-It predicts:
+The network consumes only the raw received resource grid (`rx_grid`), known
+layer-specific DM-RS (`dmrs_grid`, `dmrs_mask`), data mask (`data_mask`),
+complex noise variance (`noise_var`), and scheduling parameters (`qm`,
+`code_rate`, `num_rbs`). Neither traditional channel estimates (`channel_est`)
+nor LMMSE/traditional equalized outputs (`traditional_eq`) enter the neural
+forward path. It jointly outputs:
 
-- neural equalized constellation symbols;
-- coded-bit logits for up to 1024-QAM (`Qm <= 10`);
-- an internal effective-channel estimate for auxiliary supervision/diagnostics.
+- `equalized_symbols`: neural equalized constellation symbols (`[B, S, K, 2, 2]`);
+- `bit_logits`: coded-bit soft logits for up to 1024-QAM (`[B, S, K, 2, 10]`, **positive means bit 1**);
+- `log_symbol_var`: per-symbol log-variance estimate (`[B, S, K, 2]`);
+- `refined_channel`: RMS-rescaled internal effective channel estimate (`[B, S, K, 2, 2, 2]`).
 
-This is a structural CGNN migration (state initialization, inter-layer graph
-aggregation, iterative convolutional updates, and readout heads), adapted to
-supervised PDSCH capture data. TensorFlow checkpoints from the original PUSCH
-model are not weight-compatible; the PyTorch model must be trained anew.
+Standards-sensitive downstream stages (rate recovery, LDPC decoding,
+descrambling, and CRC) deliberately remain in MATLAB.
 
-It deliberately does not reproduce MATLAB's PDSCH channel estimation, rate
-recovery, LDPC decoder, or CRC. Those standards-sensitive stages remain in the
-existing MATLAB receiver.
+## Supported Model Architectures
+
+Both receiver architectures share the same 8-input / 4-output contract, enforce
+zero CSI leakage, use sparse per-modulation routing (`state_inits`,
+`symbol_heads`, `bit_heads`) across `Qm ∈ {2, 4, 6, 8, 10}` so unrouted
+branches are skipped at inference and receive `None` gradients during training,
+and support **per-iteration shared readout deep supervision with free
+inference-time depth truncation**.
+
+| Architecture ID | Class & Module | Default Config Params | Core Backbone | Default Iterations | Architecture Diagram |
+| :--- | :--- | ---: | :--- | :---: | :--- |
+| `rb_axial_bilstm_v1` *(default)* | `AxialRBLSTMReceiver` (`neural_rx_pytorch/lstm_receiver.py`) | 1,018,737 (1.019 M) | Zero-Conv2d axial BiLSTM: `AxialPilotPropagator` → 65ch evidence → `TimeAxisBiLSTM` + RB-level `FrequencyRBBiLSTM` (12-SC tokens) + `PointwiseInterLayerBlock` | `num_blocks = 3` (`1..3` truncatable) | [doc/axial_rb_lstm_architecture.html](doc/axial_rb_lstm_architecture.html) |
+| `joint_dmrs_cgnn_v1` *(legacy-compatible)* | `NeuralPDSCHReceiver` (`neural_rx_pytorch/model.py`) | 334,005 (0.334 M) | Depthwise-separable dilated 2D Conv CGNN: `PilotEncoder` (`d=1,2,4`) → 63ch evidence → `ReceiverIteration` (`d=1,2,4,1,2,4`) | `num_iterations = 6` (`1..6` truncatable) | [doc/joint_dmrs_cgnn_architecture.html](doc/joint_dmrs_cgnn_architecture.html) |
+
+Key design highlights of the default `rb_axial_bilstm_v1` model:
+- **Strict arbitrary-bandwidth generalization (`1..275` RBs)**: fixed-scale pilot distances (`Δt/14`, `Δf/12`), periodic intra-RB subcarrier encoding (`k mod 12`), pointwise `LayerNorm`, `use_num_rbs_condition=false` by default, and `pack_padded_sequence` (with a mathematically equivalent contiguous fast path for homogeneous RB/symbol buckets) prevent padding pollution in both forward and backward passes.
+- **Per-iteration shared readout & free truncation (both models)**:
+  - During training (`model.deep_supervision = true`), every iteration passes through the **shared** readout heads (`symbol_heads`, `bit_heads`, `channel_head`, **0 extra parameters**) and returns `iteration_outputs`.
+  - `ReceiverLoss` accumulates the multi-task masked loss across all iterations (default `loss.iteration_loss_reduction = "sum"`, also supporting `"mean"` and custom `loss.iteration_loss_weights`) and logs per-iteration losses `iter_1_loss..iter_T_loss` in `history.csv`.
+  - At inference or evaluation (`model.eval()`), pass `num_iterations=k` (`1 <= k <= max_iterations`) in Python or `--num-iterations k` on the CLI to execute only the first `k` iterations, skip all subsequent blocks, and invoke the readout heads once at step `k`.
+
+Inspect exact parameter counts for any config:
+
+```bash
+python count_model_params.py --config config/default_2x2.json --breakdown
+```
 
 ## Installation
 
-Python 3.10 is recommended. From this directory:
+Python 3.10+ (tested on Python 3.13 + PyTorch 2.9 + CUDA 13.0) is recommended.
+From this directory:
 
 ```bash
 python -m venv .venv
@@ -37,105 +62,178 @@ pip install -r requirements.txt
 ```
 
 On Windows, activate with `.venv\Scripts\activate`. Install the PyTorch wheel
-matching the installed CUDA version when GPU training is required.
+matching your CUDA version for GPU training.
 
-## Prepare MATLAB data
+## Prepare MATLAB Data
 
-Read [DATA_FORMAT.md](DATA_FORMAT.md), then call:
+Read [DATA_FORMAT.md](DATA_FORMAT.md) (and [DATA_COLLECTION_GUIDE_zh.md](DATA_COLLECTION_GUIDE_zh.md)),
+then export HDF5 shards from MATLAB:
 
 ```matlab
 writeNeuralRxH5('capture_0001.h5', data);
 ```
 
-The directory may contain many `.h5` shards. The complete capture does not
-need to fit in RAM.
+Multiple `.h5` shards can be placed in one directory and streamed lazily without
+loading the entire dataset into RAM.
 
-Required inference inputs are `rx_grid`, `dmrs_grid`, `dmrs_mask`, `data_mask`,
-`noise_var`, `qm`, `code_rate`, and `num_rbs`. `channel_est` and
-`traditional_eq` are optional training/evaluation-only fields.
+- **Required inference inputs**: `rx_grid`, `dmrs_grid`, `dmrs_mask`,
+  `data_mask`, `noise_var`, `qm`, `code_rate`, `num_rbs`.
+- **Required training targets**: `tx_symbols`, `coded_bits`, `ideal_channel`
+  (plus `mcs_index`, and optionally `snr_db` for SNR-stratified splits and
+  reporting).
+- **Optional evaluation-only baselines**: `traditional_eq` and `channel_est`
+  (never passed to the neural model).
 
-## Train
-
-Run commands from `neural_rx_pytorch/`:
+Audit the dataset before training:
 
 ```bash
-python train.py --data data/*.h5 --output-dir runs/pdsch_2x2 --device cuda
+python inspect_dataset.py --data dataset_h5/*.h5 --output dataset_report.json
 ```
 
-Override common settings without editing JSON:
+## Train & Resume
+
+Default training uses `config/default_2x2.json` (`rb_axial_bilstm_v1`,
+`deep_supervision: true`, `iteration_loss_reduction: "sum"`, and dynamic RB
+bucketing with `max_rbs_per_batch: 2730`, `max_batch_size: 128`):
 
 ```bash
-python train.py --data data --output-dir runs/pdsch_2x2 \
-  --epochs 80 --batch-size 24 --num-workers 8
+python train.py --data dataset_h5/*.h5 --output-dir runs/rb_lstm_2x2 --device cuda
 ```
 
-Outputs include `best.pt`, `last.pt`, `history.csv`, `loss.png`, `config.json`,
-`splits.npz`, and the auditable per-scenario `split_report.json`. Resume with:
+Override dynamic RB budget or fixed batch settings from the CLI without editing
+JSON:
 
 ```bash
-python train.py --data data --output-dir runs/pdsch_2x2 \
-  --resume runs/pdsch_2x2/last.pt
+# Dynamic RB budget batching
+python train.py --data dataset_h5 --output-dir runs/rb_lstm_2x2 \
+  --epochs 50 --max-rbs-per-batch 2730 --max-batch-size 128 \
+  --num-workers 12 --prefetch-factor 4 --device cuda
+
+# Fixed batch size (disables max_rbs_per_batch unless also specified)
+python train.py --data dataset_h5 --output-dir runs/rb_lstm_2x2 \
+  --epochs 80 --batch-size 16 --num-workers 8 --device cuda
 ```
 
-Do not change or reorder the dataset shards when resuming or evaluating: the
-saved split file contains a dataset fingerprint and rejects a mismatch. New
-runs stratify by MCS, Qm, RB, and discrete SNR. Legacy assisted-model split and
-checkpoint files are rejected explicitly.
+Outputs include `best.pt`, `last.pt`, `history.csv` (including
+`train_iter_1_loss..train_iter_T_loss` and `validation_iter_1_loss..validation_iter_T_loss`),
+`loss.png`, `config.json`, `splits.npz`, and `split_report.json`.
 
-## Validate and test
+Resume training from `last.pt`:
 
 ```bash
-python validate.py --data data \
-  --checkpoint runs/pdsch_2x2/best.pt \
-  --splits runs/pdsch_2x2/splits.npz \
-  --config runs/pdsch_2x2/config.json \
+python train.py --data dataset_h5 --output-dir runs/rb_lstm_2x2 \
+  --config runs/rb_lstm_2x2/config.json \
+  --resume runs/rb_lstm_2x2/last.pt --device cuda
+```
+
+Do not add, remove, or reorder dataset shards when resuming or evaluating:
+`splits.npz` stores a dataset fingerprint and rejects mismatches.
+
+## Validate and Test (Full Depth & Truncated Depth)
+
+Evaluate on the held-out validation or test split at full depth:
+
+```bash
+python validate.py --data dataset_h5 \
+  --checkpoint runs/rb_lstm_2x2/best.pt \
+  --splits runs/rb_lstm_2x2/splits.npz \
+  --config runs/rb_lstm_2x2/config.json \
   --split validation --output-dir results/validation
 
-python validate.py --data data \
-  --checkpoint runs/pdsch_2x2/best.pt \
-  --splits runs/pdsch_2x2/splits.npz \
-  --config runs/pdsch_2x2/config.json \
+python validate.py --data dataset_h5 \
+  --checkpoint runs/rb_lstm_2x2/best.pt \
+  --splits runs/rb_lstm_2x2/splits.npz \
+  --config runs/rb_lstm_2x2/config.json \
   --split test --output-dir results/test
 ```
 
-`summary.json` contains aggregate loss, coded-bit BER, exact bit error/count,
-zero-error 95% BER upper bound, neural EVM, and traditional EVM.
-`metrics_by_scenario.csv` gives MCS/Qm/RB/SNR breakdowns when the optional
-`snr_db` metadata is available.
-Post-LDPC BLER should be measured by passing the logits through the MATLAB
-decoder; coded BER alone is not a substitute for BLER.
-
-## Export constellation points
+Evaluate the **same checkpoint** at a truncated iteration depth
+(`1..max_iterations`, e.g. `1` or `2` blocks for `rb_axial_bilstm_v1`, or `1..6`
+iterations for `joint_dmrs_cgnn_v1`) to trade off compute vs. accuracy:
 
 ```bash
-python export_constellation.py --data data \
-  --checkpoint runs/pdsch_2x2/best.pt \
-  --splits runs/pdsch_2x2/splits.npz \
-  --config runs/pdsch_2x2/config.json \
-  --split test --output results/constellation.mat
+python validate.py --data dataset_h5 \
+  --checkpoint runs/rb_lstm_2x2/best.pt \
+  --splits runs/rb_lstm_2x2/splits.npz \
+  --config runs/rb_lstm_2x2/config.json \
+  --split test --num-iterations 1 --output-dir results/test_iter1
 ```
 
-The `.mat` and `.npz` outputs contain reference, neural, and traditional
-complex points plus EVM values and MCS/RB/layer metadata. If the source file
-has `traditional_eq`, it is used; otherwise a diagnostic LMMSE result can be
-computed only when optional `channel_est` is present. Neither baseline enters
-the neural forward path.
+`summary.json` reports `architecture`, `num_iterations`, `max_iterations`,
+aggregate loss, coded-bit BER, exact bit error/count, zero-error 95% BER upper
+bound, neural EVM, and traditional EVM. `metrics_by_scenario.csv` provides
+`(mcs_index, qm, num_rbs, snr_db)` breakdowns. Post-LDPC BLER should be measured
+by feeding the logits back into the MATLAB decoder.
 
-## Call from MATLAB
+## Export Constellation Points
 
-See [matlab/exampleCallNeuralRx.m](matlab/exampleCallNeuralRx.m). It writes one
-inference HDF5 batch, invokes `infer.py`, and loads equalized symbols and bit
-logits back into MATLAB. For high-throughput integration, keep a Python service
-alive or export the model after validating this file-based reference path; a
-new Python process per slot is intended only as a clear integration example.
+```bash
+python export_constellation.py --data dataset_h5 \
+  --checkpoint runs/rb_lstm_2x2/best.pt \
+  --splits runs/rb_lstm_2x2/splits.npz \
+  --config runs/rb_lstm_2x2/config.json \
+  --split test --output results/constellation.mat
 
-## Practical acceptance criteria
+# Optional: truncate iteration depth during constellation export
+python export_constellation.py --data dataset_h5 \
+  --checkpoint runs/rb_lstm_2x2/best.pt \
+  --splits runs/rb_lstm_2x2/splits.npz \
+  --config runs/rb_lstm_2x2/config.json \
+  --split test --num-iterations 2 --output results/constellation_iter2.mat
+```
 
-Before deployment, evaluate held-out channels for every supported MCS and RB:
+The `.mat` and `.npz` outputs contain `reference`, `neural`, and `traditional`
+complex points, EVM percentages, and MCS/RB/layer metadata.
+
+## Inference & Calling from MATLAB
+
+Run standalone inference from the CLI (full depth or truncated depth):
+
+```bash
+python infer.py --input capture_infer.h5 \
+  --checkpoint runs/rb_lstm_2x2/best.pt \
+  --config runs/rb_lstm_2x2/config.json \
+  --output results/infer_out.mat --device cuda --num-iterations 2
+```
+
+Or invoke directly in Python with runtime depth control:
+
+```python
+model.eval()
+with torch.no_grad():
+    # Truncate to the first k iterations (1 <= k <= model.max_iterations)
+    outputs = model(
+        rx_grid, dmrs_grid, dmrs_mask, noise_var,
+        data_mask, qm, code_rate, num_rbs,
+        num_iterations=2,
+    )
+```
+
+For MATLAB integration, see [matlab/exampleCallNeuralRx.m](matlab/exampleCallNeuralRx.m).
+It writes an HDF5 batch, invokes `infer.py`, and loads `equalized_symbols`,
+`refined_channel`, `bit_llr_positive_one` (positive = bit 1; negate in MATLAB if
+your LDPC decoder expects positive = bit 0), `log_symbol_variance`, `data_mask`,
+and `num_iterations`. For high-throughput production links, keep a persistent
+Python service or export the model after validating the file-based reference
+path.
+
+## Smoke Tests
+
+Run the self-contained end-to-end test suite (no MATLAB or RF captures needed):
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+## Practical Acceptance Criteria
+
+Before deployment, evaluate held-out channels for every supported MCS, RB
+allocation, and target truncation depth:
 
 1. coded-bit BCE/BER and pre-decoder EVM;
 2. post-LDPC BER/BLER and CRC in MATLAB;
 3. traditional and neural receivers evaluated on the same received grids and
    transmitted references (only the traditional branch uses its estimator);
-4. unseen SNR, Doppler, delay profiles, and RF impairments;
-5. runtime and memory at the maximum RB allocation.
+4. unseen SNR, RB counts, Doppler, delay profiles, and RF impairments;
+5. runtime and memory across truncation depths (`1..max_iterations`) at maximum
+   RB allocation.

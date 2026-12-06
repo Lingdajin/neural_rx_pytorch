@@ -1052,6 +1052,410 @@ class ReceiverSmokeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             _ = model(rx, dmrs, dmrs_mask, noise_var, overlapping_data_mask, qm, code_rate, num_rbs_tensor)
 
+    def test_deep_supervision_loss_accumulation_and_inference_truncation(self) -> None:
+        """验证两种模型逐轮读出、全轮损失精确累加、早轮梯度反传与推理期自由截断深度。"""
+        torch.manual_seed(2026)
+        batch_size, symbols, num_rbs_val = 2, 4, 2
+        subcarriers = num_rbs_val * 12
+        rx = torch.randn(batch_size, symbols, subcarriers, 2, 2)
+        dmrs_mask = torch.zeros(batch_size, symbols, subcarriers, 2, dtype=torch.bool)
+        dmrs_mask[:, 1, 0::2, 0] = True
+        dmrs_mask[:, 1, 1::2, 1] = True
+        dmrs = torch.zeros(batch_size, symbols, subcarriers, 2, 2)
+        dmrs[..., 0][dmrs_mask] = 1.0
+        data_mask = ~dmrs_mask
+        tx = torch.randn(batch_size, symbols, subcarriers, 2, 2)
+        coded_bits = torch.randint(0, 2, (batch_size, symbols, subcarriers, 2, 4)).float()
+        ideal_h = torch.randn(batch_size, symbols, subcarriers, 2, 2, 2)
+        noise_var = torch.full((batch_size,), 0.1)
+        qm = torch.tensor([2, 4], dtype=torch.long)
+        code_rate = torch.full((batch_size,), 0.5)
+        num_rbs = torch.full((batch_size,), num_rbs_val, dtype=torch.long)
+        batch = {
+            "rx_grid": rx,
+            "dmrs_grid": dmrs,
+            "dmrs_mask": dmrs_mask,
+            "data_mask": data_mask,
+            "tx_symbols": tx,
+            "coded_bits": coded_bits,
+            "ideal_channel": ideal_h,
+            "noise_var": noise_var,
+            "qm": qm,
+            "code_rate": code_rate,
+            "num_rbs": num_rbs,
+        }
+
+        models_and_iter_lists = [
+            (
+                AxialRBLSTMReceiver(
+                    max_bits_per_symbol=4,
+                    hidden_channels=8,
+                    condition_channels=4,
+                    pilot_channels=4,
+                    pilot_rb_subcarrier_dim=2,
+                    pilot_rb_lstm_hidden=4,
+                    pilot_time_lstm_hidden=4,
+                    num_blocks=3,
+                    time_lstm_hidden=4,
+                    rb_subcarrier_dim=2,
+                    rb_lstm_hidden=6,
+                    rb_lstm_layers=1,
+                    max_num_rbs=4,
+                    supported_qm=(2, 4),
+                    deep_supervision=True,
+                ),
+                "blocks",
+            ),
+            (
+                NeuralPDSCHReceiver(
+                    max_bits_per_symbol=4,
+                    hidden_channels=8,
+                    condition_channels=4,
+                    pilot_channels=4,
+                    num_iterations=3,
+                    max_num_rbs=4,
+                    supported_qm=(2, 4),
+                    deep_supervision=True,
+                ),
+                "iterations",
+            ),
+        ]
+
+        criterion_sum = ReceiverLoss(
+            bit_weight=1.0,
+            symbol_weight=0.2,
+            channel_weight=0.05,
+            pilot_weight=0.05,
+            iteration_loss_reduction="sum",
+        )
+        criterion_mean = ReceiverLoss(
+            bit_weight=1.0,
+            symbol_weight=0.2,
+            channel_weight=0.05,
+            pilot_weight=0.05,
+            iteration_loss_weights=(0.2, 0.3, 0.5),
+            iteration_loss_reduction="mean",
+        )
+
+        for model, iter_attr in models_and_iter_lists:
+            with self.subTest(model=type(model).__name__):
+                self.assertEqual(model.max_iterations, 3)
+
+                # 1. 训练模式：自动输出 3 轮读出，总损失严格等于逐轮单步损失之和。
+                model.train()
+                train_out = model(
+                    rx, dmrs, dmrs_mask, noise_var, data_mask, qm, code_rate, num_rbs
+                )
+                self.assertIn("iteration_outputs", train_out)
+                self.assertEqual(len(train_out["iteration_outputs"]), 3)
+                for key in ("equalized_symbols", "bit_logits", "log_symbol_var", "refined_channel"):
+                    torch.testing.assert_close(
+                        train_out[key], train_out["iteration_outputs"][-1][key]
+                    )
+
+                losses_sum = criterion_sum(train_out, batch)
+                manual_totals: dict[str, torch.Tensor] = {}
+                for step_idx, step_out in enumerate(train_out["iteration_outputs"], start=1):
+                    step_loss = criterion_sum(step_out, batch)
+                    torch.testing.assert_close(
+                        losses_sum[f"iter_{step_idx}_loss"], step_loss["loss"]
+                    )
+                    for key in ("loss", "bit_loss", "symbol_loss", "channel_loss", "pilot_loss"):
+                        manual_totals[key] = (
+                            step_loss[key]
+                            if key not in manual_totals
+                            else manual_totals[key] + step_loss[key]
+                        )
+                for key, expected in manual_totals.items():
+                    torch.testing.assert_close(losses_sum[key], expected)
+
+                # 验证加权平均模式。
+                losses_mean = criterion_mean(train_out, batch)
+                expected_weighted = (
+                    0.2 * losses_sum["iter_1_loss"]
+                    + 0.3 * losses_sum["iter_2_loss"]
+                    + 0.5 * losses_sum["iter_3_loss"]
+                )
+                torch.testing.assert_close(losses_mean["loss"], expected_weighted)
+
+                # 2. 验证仅对第 1 轮加权时，梯度可直达第 1 轮迭代模块与共享读出头，后两轮模块无梯度。
+                criterion_only_first = ReceiverLoss(
+                    iteration_loss_weights=(1.0, 0.0, 0.0),
+                    iteration_loss_reduction="sum",
+                )
+                model.zero_grad(set_to_none=True)
+                first_only_loss = criterion_only_first(train_out, batch)["loss"]
+                first_only_loss.backward()
+                iter_modules = getattr(model, iter_attr)
+                self.assertTrue(
+                    any(
+                        p.grad is not None and p.grad.abs().sum().item() > 0.0
+                        for p in iter_modules[0].parameters()
+                    )
+                )
+                for later_idx in (1, 2):
+                    self.assertTrue(
+                        all(
+                            p.grad is None or p.grad.abs().sum().item() == 0.0
+                            for p in iter_modules[later_idx].parameters()
+                        )
+                    )
+
+                # 3. 推理模式：自由截断为 1/2/3 轮，跳过后续块且结果与全轮对应中间读出一致。
+                model.eval()
+                with torch.no_grad():
+                    all_eval = model(
+                        rx,
+                        dmrs,
+                        dmrs_mask,
+                        noise_var,
+                        data_mask,
+                        qm,
+                        code_rate,
+                        num_rbs,
+                        return_all_iterations=True,
+                    )
+                    for depth in (1, 2, 3):
+                        iter_calls = [0, 0, 0]
+                        channel_head_calls = [0]
+                        handles = [
+                            iter_modules[idx].register_forward_hook(
+                                lambda _m, _i, _o, idx=idx: iter_calls.__setitem__(
+                                    idx, iter_calls[idx] + 1
+                                )
+                            )
+                            for idx in range(3)
+                        ]
+                        handles.append(
+                            model.channel_head.register_forward_hook(
+                                lambda _m, _i, _o: channel_head_calls.__setitem__(
+                                    0, channel_head_calls[0] + 1
+                                )
+                            )
+                        )
+                        try:
+                            trunc_out = model(
+                                rx,
+                                dmrs,
+                                dmrs_mask,
+                                noise_var,
+                                data_mask,
+                                qm,
+                                code_rate,
+                                num_rbs,
+                                num_iterations=depth,
+                            )
+                        finally:
+                            for handle in handles:
+                                handle.remove()
+
+                        self.assertNotIn("iteration_outputs", trunc_out)
+                        self.assertEqual(
+                            iter_calls, [1 if idx < depth else 0 for idx in range(3)]
+                        )
+                        self.assertEqual(channel_head_calls[0], 1)
+                        for key in (
+                            "equalized_symbols",
+                            "bit_logits",
+                            "log_symbol_var",
+                            "refined_channel",
+                        ):
+                            torch.testing.assert_close(
+                                trunc_out[key],
+                                all_eval["iteration_outputs"][depth - 1][key],
+                                atol=1e-6,
+                                rtol=1e-6,
+                            )
+
+                    # 4. 非法截断深度必须抛出 ValueError。
+                    for bad_depth in (0, -1, 4, True):
+                        with self.assertRaises(ValueError):
+                            _ = model(
+                                rx,
+                                dmrs,
+                                dmrs_mask,
+                                noise_var,
+                                data_mask,
+                                qm,
+                                code_rate,
+                                num_rbs,
+                                num_iterations=bad_depth,  # type: ignore[arg-type]
+                            )
+
+                # 5. 关闭 deep_supervision 时，训练模式不输出 iteration_outputs。
+                model.deep_supervision = False
+                model.train()
+                no_ds_out = model(
+                    rx, dmrs, dmrs_mask, noise_var, data_mask, qm, code_rate, num_rbs
+                )
+                self.assertNotIn("iteration_outputs", no_ds_out)
+                model.deep_supervision = True
+
+    def test_cli_inference_truncation_entrypoints(self) -> None:
+        """验证 validate/export/infer 命令行入口支持 --num-iterations 截断深度推理。"""
+        from scipy.io import loadmat
+
+        import export_constellation
+        import infer
+        import train
+        import validate
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data_path = root / "synthetic.h5"
+            inference_data_path = root / "synthetic_inference.h5"
+            config_path = root / "config.json"
+            run_dir = root / "run"
+            create_dataset(data_path)
+            create_dataset(inference_data_path, include_channel_est=False)
+            config = {
+                "model": {
+                    "architecture": AXIAL_RBLSTM_ARCHITECTURE,
+                    "num_rx_antennas": 2,
+                    "num_layers": 2,
+                    "max_bits_per_symbol": 4,
+                    "hidden_channels": 8,
+                    "condition_channels": 4,
+                    "pilot_channels": 4,
+                    "pilot_rb_subcarrier_dim": 2,
+                    "pilot_rb_lstm_hidden": 4,
+                    "pilot_time_lstm_hidden": 4,
+                    "num_blocks": 2,
+                    "time_lstm_hidden": 4,
+                    "rb_subcarrier_dim": 4,
+                    "rb_lstm_hidden": 8,
+                    "rb_lstm_layers": 1,
+                    "max_num_rbs": 275,
+                    "supported_qm": [2, 4],
+                    "use_num_rbs_condition": False,
+                    "gradient_checkpointing": False,
+                    "deep_supervision": True,
+                },
+                "training": {
+                    "epochs": 1,
+                    "batch_size": 4,
+                    "num_workers": 0,
+                    "learning_rate": 0.001,
+                    "weight_decay": 0.0,
+                    "gradient_clip_norm": 1.0,
+                    "early_stop_patience": 2,
+                    "amp": False,
+                    "seed": 42,
+                },
+                "split": {"train": 0.5, "validation": 0.25, "test": 0.25},
+                "loss": {
+                    "bit_weight": 1.0,
+                    "symbol_weight": 0.2,
+                    "channel_weight": 0.05,
+                    "pilot_weight": 0.05,
+                    "iteration_loss_reduction": "sum",
+                },
+            }
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "train.py",
+                    "--data",
+                    str(data_path),
+                    "--config",
+                    str(config_path),
+                    "--output-dir",
+                    str(run_dir),
+                    "--device",
+                    "cpu",
+                ],
+            ):
+                train.main()
+
+            history_text = (run_dir / "history.csv").read_text(encoding="utf-8")
+            self.assertIn("train_iter_1_loss", history_text)
+            self.assertIn("train_iter_2_loss", history_text)
+            self.assertIn("validation_iter_1_loss", history_text)
+            self.assertIn("validation_iter_2_loss", history_text)
+
+            validation_dir = root / "validation_depth1"
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "validate.py",
+                    "--data",
+                    str(data_path),
+                    "--checkpoint",
+                    str(run_dir / "best.pt"),
+                    "--splits",
+                    str(run_dir / "splits.npz"),
+                    "--config",
+                    str(run_dir / "config.json"),
+                    "--output-dir",
+                    str(validation_dir),
+                    "--device",
+                    "cpu",
+                    "--num-workers",
+                    "0",
+                    "--num-iterations",
+                    "1",
+                ],
+            ):
+                validate.main()
+            summary = json.loads((validation_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["num_iterations"], 1)
+            self.assertEqual(summary["max_iterations"], 2)
+
+            constellation_path = root / "constellation_depth1.mat"
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "export_constellation.py",
+                    "--data",
+                    str(data_path),
+                    "--checkpoint",
+                    str(run_dir / "best.pt"),
+                    "--splits",
+                    str(run_dir / "splits.npz"),
+                    "--config",
+                    str(run_dir / "config.json"),
+                    "--output",
+                    str(constellation_path),
+                    "--device",
+                    "cpu",
+                    "--max-samples",
+                    "2",
+                    "--num-iterations",
+                    "1",
+                ],
+            ):
+                export_constellation.main()
+            self.assertTrue(constellation_path.is_file())
+
+            inference_path = root / "inference_depth1.mat"
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "infer.py",
+                    "--input",
+                    str(inference_data_path),
+                    "--checkpoint",
+                    str(run_dir / "best.pt"),
+                    "--config",
+                    str(run_dir / "config.json"),
+                    "--output",
+                    str(inference_path),
+                    "--device",
+                    "cpu",
+                    "--num-iterations",
+                    "1",
+                ],
+            ):
+                infer.main()
+            mat = loadmat(inference_path)
+            self.assertEqual(int(mat["num_iterations"].ravel()[0]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

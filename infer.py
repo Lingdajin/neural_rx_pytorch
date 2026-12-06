@@ -28,6 +28,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output", required=True, help="MAT v5 result file")
     parser.add_argument("--config", default=str(ROOT / "config" / "default_2x2.json"))
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    parser.add_argument(
+        "--num-iterations",
+        type=int,
+        default=None,
+        help="Truncated inference iteration depth (1..max_iterations); defaults to all iterations",
+    )
     return parser.parse_args()
 
 
@@ -53,9 +59,21 @@ def main() -> None:
     batch = move_to_device(next(iter(loader)), device)
     model = build_receiver(config["model"]).to(device)
     load_model_checkpoint(args.checkpoint, model, device)
+    max_iterations = int(getattr(model, "max_iterations", 1))
+    used_iterations = (
+        max_iterations if args.num_iterations is None else int(args.num_iterations)
+    )
+    if used_iterations < 1 or used_iterations > max_iterations:
+        dataset.close()
+        raise ValueError(
+            f"--num-iterations must be in [1, {max_iterations}], got {used_iterations}."
+        )
     model.eval()
     with torch.no_grad():
-        outputs = model(*(batch[name] for name in MODEL_INPUTS))
+        outputs = model(
+            *(batch[name] for name in MODEL_INPUTS),
+            num_iterations=used_iterations,
+        )
     result = {
         "equalized_symbols": as_complex(outputs["equalized_symbols"]),
         "refined_channel": as_complex(outputs["refined_channel"]),
@@ -66,6 +84,7 @@ def main() -> None:
         "mcs_index": batch["mcs_index"].cpu().numpy(),
         "qm": batch["qm"].cpu().numpy(),
         "num_rbs": batch["num_rbs"].cpu().numpy(),
+        "num_iterations": np.asarray([used_iterations], dtype=np.int32),
     }
     output = Path(args.output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)

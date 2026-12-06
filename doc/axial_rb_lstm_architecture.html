@@ -383,12 +383,13 @@
         <h1>AxialRBLSTMReceiver 模型结构图</h1>
         <span class="arch-pill mono">rb_axial_bilstm_v1</span>
       </div>
-      <p>2×2 MIMO 5G NR PDSCH 双轴解耦纯 BiLSTM 联合接收机 — 稀疏导频双轴传播 · 65ch 增强证据 · 按调制阶数稀疏路由初始化与解码</p>
+      <p>2×2 MIMO 5G NR PDSCH 双轴解耦纯 BiLSTM 联合接收机 — 稀疏导频双轴传播 · 65ch 增强证据 · 按调制阶数稀疏路由 · 逐轮共享读出深监督与推理深度截断</p>
       <div class="badges">
         <span class="badge">总参数量 1,018,737 (1.019 M)</span>
         <span class="badge">零 2D 卷积 (0 Conv2d)</span>
         <span class="badge">自适应带宽 1..275 RB</span>
         <span class="badge">调制路由 Q<sub>m</sub> ∈ {2, 4, 6, 8, 10}</span>
+        <span class="badge">逐轮深监督 + 推理截断 (1..3 轮)</span>
         <span class="badge">无 CSI 输入泄露</span>
       </div>
     </div>
@@ -424,7 +425,7 @@
     </div>
     <div class="diagram-scroll">
       <div class="diagram-stage" id="diagram-stage">
-        <svg id="arch-svg" class="svg-root" viewBox="0 0 1440 1694" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="AxialRBLSTMReceiver 模型结构图">
+        <svg id="arch-svg" class="svg-root" viewBox="0 0 1440 1840" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="AxialRBLSTMReceiver 模型结构图">
           <defs>
             <style id="svg-inline-style">
   .svg-root { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
@@ -494,8 +495,8 @@
               <path d="M 0 1.4 L 9 5 L 0 8.6 z" fill="var(--wire-loop)" />
             </marker>
           </defs>
-          <rect width="1440" height="1694" rx="12" fill="var(--canvas-bg)" />
-          <rect width="1440" height="1694" rx="12" fill="url(#dot-grid)" />
+          <rect width="1440" height="1840" rx="12" fill="var(--canvas-bg)" />
+          <rect width="1440" height="1840" rx="12" fill="url(#dot-grid)" />
 <g class="node-card" data-tip="接收频域资源网格 I/Q [B, S, K, 2, 2]">
   <defs><clipPath id="clip_36_24_166_60"><rect x="36" y="24" width="166" height="60" rx="10" /></clipPath></defs>
   <rect class="card-io" x="36" y="24" width="166" height="60" rx="10" filter="url(#card-shadow)" />
@@ -874,9 +875,9 @@
 <rect class="box-cont" x="36" y="874" width="1368" height="474" rx="13" />
 <circle cx="60" cy="896" r="10" fill="var(--cont-badge)" />
 <text class="t-badge-num" x="60" y="899.8" text-anchor="middle">6</text>
-<text class="t-cont-title" x="77" y="900.5" text-anchor="start">AxialRBLSTMBlock × 3 (self.blocks，纯 BiLSTM + 逐 RE 跨层 MLP，零 2D 卷积)</text>
-<rect class="chip-comp" x="645" y="887" width="73" height="19" rx="5" />
-<text class="t-mono" x="681.5" y="900" text-anchor="middle">梯度检查点</text>
+<text class="t-cont-title" x="77" y="900.5" text-anchor="start">AxialRBLSTMBlock × 3 (self.blocks，纯 BiLSTM + 逐 RE 跨层 MLP，支持 num_iterations ∈ [1, 3] 截断)</text>
+<rect class="chip-comp" x="775" y="887" width="73" height="19" rx="5" />
+<text class="t-mono" x="811.5" y="900" text-anchor="middle">梯度检查点</text>
 <rect class="box-sub" x="94" y="914" width="1292" height="116" rx="10" />
 <circle cx="118" cy="936" r="10" fill="var(--sub-badge)" />
 <text class="t-badge-num" x="118" y="939.8" text-anchor="middle">6a</text>
@@ -892,14 +893,14 @@
   <rect class="chip-comp" x="134" y="994" width="218" height="18" rx="5" />
   <text class="t-mono" x="243" y="1006.6" text-anchor="middle">LN(64) → Linear(64→48) → SiLU</text>
 </g>
-<g class="node-card" data-tip="单批次序列超 32768 时分块等价调用 cuDNN BiLSTM">
+<g class="node-card" data-tip="单批次序列超 131072 时分块等价调用 cuDNN BiLSTM">
   <defs><clipPath id="clip_408_952_334_66"><rect x="408" y="952" width="334" height="66" rx="10" /></clipPath></defs>
   <rect class="card-comp" x="408" y="952" width="334" height="66" rx="10" filter="url(#card-shadow)" />
   <rect class="acc-comp" x="408" y="952" width="4" height="66" clip-path="url(#clip_408_952_334_66)" />
   <rect class="chip-comp" x="684.6" y="958" width="50.4" height="15" rx="4" />
   <text class="t-tag" fill="var(--comp-accent)" x="709.8" y="968.6" text-anchor="middle">BiLSTM</text>
   <text class="t-node" x="575" y="971.8" text-anchor="middle">时间轴双向 LSTM</text>
-  <text class="t-sub" x="575" y="987.64" text-anchor="middle">变长符号 pack / 大带宽分块 ≤ 32768</text>
+  <text class="t-sub" x="575" y="987.64" text-anchor="middle">变长符号 pack / 大带宽分块 ≤ 131072</text>
   <rect class="chip-comp" x="479" y="994" width="192" height="18" rx="5" />
   <text class="t-mono" x="575" y="1006.6" text-anchor="middle">1层 BiLSTM(48 → 48×2 = 96)</text>
 </g>
@@ -950,7 +951,7 @@
   <rect class="chip-comp" x="696.6" y="1094" width="50.4" height="15" rx="4" />
   <text class="t-tag" fill="var(--comp-accent)" x="721.8" y="1104.6" text-anchor="middle">BiLSTM</text>
   <text class="t-node" x="594" y="1110.8" text-anchor="middle">跨 RB 变长 BiLSTM</text>
-  <text class="t-sub" x="594" y="1129.04" text-anchor="middle">pack_padded(num_rbs) → pad_packed</text>
+  <text class="t-sub" x="594" y="1129.04" text-anchor="middle">混 RB 批 pack_padded / 同 RB 批直通快路径</text>
   <rect class="chip-comp" x="491.5" y="1140" width="205" height="18" rx="5" />
   <text class="t-mono" x="594" y="1152.6" text-anchor="middle">1层 BiLSTM(192 → 80×2 = 160)</text>
 </g>
@@ -1051,126 +1052,150 @@
 <path class="wire-loop" d="M 1271 1302 L 1271 1326 Q 1271 1332 1265 1332 L 60 1332 Q 54 1332 54 1326 L 54 985" />
 <circle class="dot-loop" cx="1271" cy="1332" r="3.3" />
 <path class="wire-loop" d="M 54 1170 L 54 1110" marker-end="url(#arrow-loop)" />
-<rect class="box-loop-pill" x="496" y="1320" width="448" height="24" rx="12" filter="url(#card-shadow)" />
-<text class="t-loop-pill" x="720" y="1336.08" text-anchor="middle">×3 循环 （TimeAxisBiLSTM → FrequencyRBBiLSTM → PointwiseInterLayer）</text>
-<rect class="box-cont" x="36" y="1384" width="430" height="164" rx="13" />
-<circle cx="60" cy="1406" r="10" fill="var(--cont-badge)" />
-<text class="t-badge-num" x="60" y="1409.8" text-anchor="middle">7a</text>
-<text class="t-cont-title" x="77" y="1410.5" text-anchor="start">调制路由符号头 (self.symbol_heads)</text>
+<rect class="box-loop-pill" x="440" y="1320" width="560" height="24" rx="12" filter="url(#card-shadow)" />
+<text class="t-loop-pill" x="720" y="1336.08" text-anchor="middle">×k 循环（训练 k=3 每轮后接入读出；推理自由截断 k ∈ {1, 2, 3} 跳过后续块）</text>
+<path class="wire-main" d="M 1271 1332 L 1271 1368" marker-end="url(#arrow-main)" />
+<g class="node-card" data-tip="训练开启 deep_supervision=True 时每轮均调用 _readout；推理仅在截断轮 k 执行一次读出，零额外参数">
+  <defs><clipPath id="clip_140_1368_1180_54"><rect x="140" y="1368" width="1180" height="54" rx="10" /></clipPath></defs>
+  <rect class="card-gate" x="140" y="1368" width="1180" height="54" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-gate" x="140" y="1368" width="4" height="54" clip-path="url(#clip_140_1368_1180_54)" />
+  <rect class="chip-gate" x="1218" y="1374" width="94" height="15" rx="4" />
+  <text class="t-tag" fill="var(--gate-accent)" x="1265" y="1384.6" text-anchor="middle">DeepSup / Trunc</text>
+  <text class="t-node" x="730" y="1389.2" text-anchor="middle">逐轮共享读出调度 (_readout) · 零新增参数</text>
+  <rect class="chip-gate" x="210" y="1397.8" width="1040" height="19" rx="5" />
+  <text class="t-mono" x="730" y="1411.1" text-anchor="middle">训练 (deep_supervision=True): t=1..3 每轮 state<tspan baseline-shift="sub" font-size="78%">t</tspan> 均接入 7a/7b/7c → iteration_outputs[0..2]  |  推理 (eval): 仅在截断轮 k 读出一次</text>
+</g>
+<path class="wire-main" d="M 723 1422 L 723 1440" />
+<circle class="dot-main" cx="723" cy="1440" r="3.3" />
+<path class="wire-main" d="M 723 1440 L 257 1440 Q 251 1440 251 1446 L 251 1456" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 723 1440 L 723 1456" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 723 1440 L 1186 1440 Q 1192 1440 1192 1446 L 1192 1456" marker-end="url(#arrow-main)" />
+<rect class="box-cont" x="36" y="1456" width="430" height="164" rx="13" />
+<circle cx="60" cy="1478" r="10" fill="var(--cont-badge)" />
+<text class="t-badge-num" x="60" y="1481.8" text-anchor="middle">7a</text>
+<text class="t-cont-title" x="77" y="1482.5" text-anchor="start">共享调制路由符号头 (self.symbol_heads)</text>
 <g class="node-card">
-  <defs><clipPath id="clip_52_1422_398_46"><rect x="52" y="1422" width="398" height="46" rx="10" /></clipPath></defs>
-  <rect class="card-route" x="52" y="1422" width="398" height="46" rx="10" filter="url(#card-shadow)" />
-  <rect class="acc-route" x="52" y="1422" width="4" height="46" clip-path="url(#clip_52_1422_398_46)" />
-  <rect class="chip-route" x="392.6" y="1428" width="50.4" height="15" rx="4" />
-  <text class="t-tag" fill="var(--route-accent)" x="417.8" y="1438.6" text-anchor="middle">Routed</text>
-  <text class="t-node" x="251" y="1440.4" text-anchor="middle">按 qm 稀疏路由 (Q<tspan baseline-shift="sub" font-size="78%">m</tspan> ∈ {2,4,6,8,10})</text>
-  <text class="t-sub" x="251" y="1455.12" text-anchor="middle">5 套独立头：训练分开更新 / 推理仅激活命中分支</text>
+  <defs><clipPath id="clip_52_1494_398_46"><rect x="52" y="1494" width="398" height="46" rx="10" /></clipPath></defs>
+  <rect class="card-route" x="52" y="1494" width="398" height="46" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-route" x="52" y="1494" width="4" height="46" clip-path="url(#clip_52_1494_398_46)" />
+  <rect class="chip-route" x="392.6" y="1500" width="50.4" height="15" rx="4" />
+  <text class="t-tag" fill="var(--route-accent)" x="417.8" y="1510.6" text-anchor="middle">Routed</text>
+  <text class="t-node" x="251" y="1512.4" text-anchor="middle">按 qm 稀疏路由 (Q<tspan baseline-shift="sub" font-size="78%">m</tspan> ∈ {2,4,6,8,10})</text>
+  <text class="t-sub" x="251" y="1527.12" text-anchor="middle">5 套独立头（跨迭代共享）：训练分开更新 / 推理仅激活命中分支</text>
 </g>
 <g class="node-card">
-  <defs><clipPath id="clip_52_1478_398_58"><rect x="52" y="1478" width="398" height="58" rx="10" /></clipPath></defs>
-  <rect class="card-comp" x="52" y="1478" width="398" height="58" rx="10" filter="url(#card-shadow)" />
-  <rect class="acc-comp" x="52" y="1478" width="4" height="58" clip-path="url(#clip_52_1478_398_58)" />
-  <rect class="chip-comp" x="407" y="1484" width="36" height="15" rx="4" />
-  <text class="t-tag" fill="var(--comp-accent)" x="425" y="1494.6" text-anchor="middle">MLP</text>
-  <text class="t-mono" style="font-size:11.6px;font-weight:700" x="251" y="1501.2" text-anchor="middle">LN(64)→Linear(64→64)→SiLU→Linear(64→3)</text>
-  <text class="t-sub" x="251" y="1519.76" text-anchor="middle">ch 0..1 ⊙ valid_data_mask → I/Q；ch 2 → clamp[-10, 6]</text>
+  <defs><clipPath id="clip_52_1550_398_58"><rect x="52" y="1550" width="398" height="58" rx="10" /></clipPath></defs>
+  <rect class="card-comp" x="52" y="1550" width="398" height="58" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-comp" x="52" y="1550" width="4" height="58" clip-path="url(#clip_52_1550_398_58)" />
+  <rect class="chip-comp" x="407" y="1556" width="36" height="15" rx="4" />
+  <text class="t-tag" fill="var(--comp-accent)" x="425" y="1566.6" text-anchor="middle">MLP</text>
+  <text class="t-mono" style="font-size:11.6px;font-weight:700" x="251" y="1573.2" text-anchor="middle">LN(64)→Linear(64→64)→SiLU→Linear(64→3)</text>
+  <text class="t-sub" x="251" y="1591.76" text-anchor="middle">ch 0..1 ⊙ valid_data_mask → I/Q；ch 2 → clamp[-10, 6]</text>
 </g>
-<path class="wire-main" d="M 251 1468 L 251 1478" marker-end="url(#arrow-main)" />
-<rect class="box-cont" x="488" y="1384" width="470" height="164" rx="13" />
-<circle cx="512" cy="1406" r="10" fill="var(--cont-badge)" />
-<text class="t-badge-num" x="512" y="1409.8" text-anchor="middle">7b</text>
-<text class="t-cont-title" x="529" y="1410.5" text-anchor="start">调制路由比特头 (self.bit_heads)</text>
+<path class="wire-main" d="M 251 1540 L 251 1550" marker-end="url(#arrow-main)" />
+<rect class="box-cont" x="488" y="1456" width="470" height="164" rx="13" />
+<circle cx="512" cy="1478" r="10" fill="var(--cont-badge)" />
+<text class="t-badge-num" x="512" y="1481.8" text-anchor="middle">7b</text>
+<text class="t-cont-title" x="529" y="1482.5" text-anchor="start">共享调制路由比特头 (self.bit_heads)</text>
 <g class="node-card">
-  <defs><clipPath id="clip_504_1422_438_46"><rect x="504" y="1422" width="438" height="46" rx="10" /></clipPath></defs>
-  <rect class="card-route" x="504" y="1422" width="438" height="46" rx="10" filter="url(#card-shadow)" />
-  <rect class="acc-route" x="504" y="1422" width="4" height="46" clip-path="url(#clip_504_1422_438_46)" />
-  <rect class="chip-route" x="884.6" y="1428" width="50.4" height="15" rx="4" />
-  <text class="t-tag" fill="var(--route-accent)" x="909.8" y="1438.6" text-anchor="middle">Routed</text>
-  <text class="t-node" x="723" y="1440.4" text-anchor="middle">按 qm 稀疏路由 (Q<tspan baseline-shift="sub" font-size="78%">m</tspan> ∈ {2,4,6,8,10})</text>
-  <text class="t-sub" x="723" y="1455.12" text-anchor="middle">5 套独立头：训练分开更新 / 推理仅激活命中分支</text>
-</g>
-<g class="node-card">
-  <defs><clipPath id="clip_504_1478_438_58"><rect x="504" y="1478" width="438" height="58" rx="10" /></clipPath></defs>
-  <rect class="card-comp" x="504" y="1478" width="438" height="58" rx="10" filter="url(#card-shadow)" />
-  <rect class="acc-comp" x="504" y="1478" width="4" height="58" clip-path="url(#clip_504_1478_438_58)" />
-  <rect class="chip-comp" x="899" y="1484" width="36" height="15" rx="4" />
-  <text class="t-tag" fill="var(--comp-accent)" x="917" y="1494.6" text-anchor="middle">MLP</text>
-  <text class="t-mono" style="font-size:11.6px;font-weight:700" x="723" y="1501.2" text-anchor="middle">LN(64)→Linear(64→64)→SiLU→Linear(64→Q<tspan baseline-shift="sub" font-size="78%">m</tspan>)</text>
-  <text class="t-sub" x="723" y="1519.76" text-anchor="middle">右侧补零至 Q<tspan baseline-shift="sub" font-size="78%">max</tspan>=10，逆置换还原批序 ⊙ mask</text>
-</g>
-<path class="wire-main" d="M 723 1468 L 723 1478" marker-end="url(#arrow-main)" />
-<rect class="box-cont" x="980" y="1384" width="424" height="164" rx="13" />
-<circle cx="1004" cy="1406" r="10" fill="var(--cont-badge)" />
-<text class="t-badge-num" x="1004" y="1409.8" text-anchor="middle">7c</text>
-<text class="t-cont-title" x="1021" y="1410.5" text-anchor="start">共享信道头 (self.channel_head)</text>
-<g class="node-card">
-  <defs><clipPath id="clip_996_1422_392_46"><rect x="996" y="1422" width="392" height="46" rx="10" /></clipPath></defs>
-  <rect class="card-io" x="996" y="1422" width="392" height="46" rx="10" filter="url(#card-shadow)" />
-  <rect class="acc-io" x="996" y="1422" width="4" height="46" clip-path="url(#clip_996_1422_392_46)" />
-  <rect class="chip-io" x="1330.6" y="1428" width="50.4" height="15" rx="4" />
-  <text class="t-tag" fill="var(--io-accent)" x="1355.8" y="1438.6" text-anchor="middle">Shared</text>
-  <text class="t-node" x="1192" y="1440.4" text-anchor="middle">跨调制共享（物理信道与 QAM 无关）</text>
-  <text class="t-sub" x="1192" y="1455.12" text-anchor="middle">输入主干最终隐状态 [B, 2, S, K, 64]</text>
+  <defs><clipPath id="clip_504_1494_438_46"><rect x="504" y="1494" width="438" height="46" rx="10" /></clipPath></defs>
+  <rect class="card-route" x="504" y="1494" width="438" height="46" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-route" x="504" y="1494" width="4" height="46" clip-path="url(#clip_504_1494_438_46)" />
+  <rect class="chip-route" x="884.6" y="1500" width="50.4" height="15" rx="4" />
+  <text class="t-tag" fill="var(--route-accent)" x="909.8" y="1510.6" text-anchor="middle">Routed</text>
+  <text class="t-node" x="723" y="1512.4" text-anchor="middle">按 qm 稀疏路由 (Q<tspan baseline-shift="sub" font-size="78%">m</tspan> ∈ {2,4,6,8,10})</text>
+  <text class="t-sub" x="723" y="1527.12" text-anchor="middle">5 套独立头（跨迭代共享）：训练分开更新 / 推理仅激活命中分支</text>
 </g>
 <g class="node-card">
-  <defs><clipPath id="clip_996_1478_392_58"><rect x="996" y="1478" width="392" height="58" rx="10" /></clipPath></defs>
-  <rect class="card-comp" x="996" y="1478" width="392" height="58" rx="10" filter="url(#card-shadow)" />
-  <rect class="acc-comp" x="996" y="1478" width="4" height="58" clip-path="url(#clip_996_1478_392_58)" />
-  <rect class="chip-comp" x="1345" y="1484" width="36" height="15" rx="4" />
-  <text class="t-tag" fill="var(--comp-accent)" x="1363" y="1494.6" text-anchor="middle">MLP</text>
-  <text class="t-mono" style="font-size:11.6px;font-weight:700" x="1009" y="1501.2" text-anchor="start">LN(64)→Linear(64→64)→SiLU→Linear(64→4)</text>
-  <text class="t-sub" x="1192" y="1519.76" text-anchor="middle">重排 [B,S,K,2,2,2] × rms ⊙ mask（监督 ideal_channel）</text>
+  <defs><clipPath id="clip_504_1550_438_58"><rect x="504" y="1550" width="438" height="58" rx="10" /></clipPath></defs>
+  <rect class="card-comp" x="504" y="1550" width="438" height="58" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-comp" x="504" y="1550" width="4" height="58" clip-path="url(#clip_504_1550_438_58)" />
+  <rect class="chip-comp" x="899" y="1556" width="36" height="15" rx="4" />
+  <text class="t-tag" fill="var(--comp-accent)" x="917" y="1566.6" text-anchor="middle">MLP</text>
+  <text class="t-mono" style="font-size:11.6px;font-weight:700" x="723" y="1573.2" text-anchor="middle">LN(64)→Linear(64→64)→SiLU→Linear(64→Q<tspan baseline-shift="sub" font-size="78%">m</tspan>)</text>
+  <text class="t-sub" x="723" y="1591.76" text-anchor="middle">右侧补零至 Q<tspan baseline-shift="sub" font-size="78%">max</tspan>=10，逆置换还原批序 ⊙ mask</text>
 </g>
-<path class="wire-main" d="M 1192 1468 L 1192 1478" marker-end="url(#arrow-main)" />
-<path class="wire-main" d="M 1271 1332 L 1271 1360 Q 1271 1366 1265 1366 L 257 1366 Q 251 1366 251 1372 L 251 1384" marker-end="url(#arrow-main)" />
-<circle class="dot-main" cx="1271" cy="1366" r="3.3" />
-<circle class="dot-main" cx="723" cy="1366" r="3.3" />
-<path class="wire-main" d="M 723 1366 L 723 1384" marker-end="url(#arrow-main)" />
-<circle class="dot-main" cx="1192" cy="1366" r="3.3" />
-<path class="wire-main" d="M 1192 1366 L 1192 1384" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 723 1540 L 723 1550" marker-end="url(#arrow-main)" />
+<rect class="box-cont" x="980" y="1456" width="424" height="164" rx="13" />
+<circle cx="1004" cy="1478" r="10" fill="var(--cont-badge)" />
+<text class="t-badge-num" x="1004" y="1481.8" text-anchor="middle">7c</text>
+<text class="t-cont-title" x="1021" y="1482.5" text-anchor="start">共享信道头 (self.channel_head)</text>
+<g class="node-card">
+  <defs><clipPath id="clip_996_1494_392_46"><rect x="996" y="1494" width="392" height="46" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="996" y="1494" width="392" height="46" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="996" y="1494" width="4" height="46" clip-path="url(#clip_996_1494_392_46)" />
+  <rect class="chip-io" x="1330.6" y="1500" width="50.4" height="15" rx="4" />
+  <text class="t-tag" fill="var(--io-accent)" x="1355.8" y="1510.6" text-anchor="middle">Shared</text>
+  <text class="t-node" x="1192" y="1512.4" text-anchor="middle">跨调制与跨迭代共享（物理信道与 QAM 无关）</text>
+  <text class="t-sub" x="1192" y="1527.12" text-anchor="middle">输入第 t 轮隐状态 [B, 2, S, K, 64]</text>
+</g>
+<g class="node-card">
+  <defs><clipPath id="clip_996_1550_392_58"><rect x="996" y="1550" width="392" height="58" rx="10" /></clipPath></defs>
+  <rect class="card-comp" x="996" y="1550" width="392" height="58" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-comp" x="996" y="1550" width="4" height="58" clip-path="url(#clip_996_1550_392_58)" />
+  <rect class="chip-comp" x="1345" y="1556" width="36" height="15" rx="4" />
+  <text class="t-tag" fill="var(--comp-accent)" x="1363" y="1566.6" text-anchor="middle">MLP</text>
+  <text class="t-mono" style="font-size:11.6px;font-weight:700" x="1009" y="1573.2" text-anchor="start">LN(64)→Linear(64→64)→SiLU→Linear(64→4)</text>
+  <text class="t-sub" x="1192" y="1591.76" text-anchor="middle">重排 [B,S,K,2,2,2] × rms ⊙ mask（监督 ideal_channel）</text>
+</g>
+<path class="wire-main" d="M 1192 1540 L 1192 1550" marker-end="url(#arrow-main)" />
 <g class="node-card" data-tip="均衡后的复数星座符号估计">
-  <defs><clipPath id="clip_36_1580_206_70"><rect x="36" y="1580" width="206" height="70" rx="10" /></clipPath></defs>
-  <rect class="card-io" x="36" y="1580" width="206" height="70" rx="10" filter="url(#card-shadow)" />
-  <rect class="acc-io" x="36" y="1580" width="4" height="70" clip-path="url(#clip_36_1580_206_70)" />
-  <text class="t-node" x="139" y="1601" text-anchor="middle">equalized_symbols</text>
-  <text class="t-sub" x="139" y="1617.8" text-anchor="middle">sym_out ⊙ valid_data_mask</text>
-  <rect class="chip-io" x="82.25" y="1626" width="113.5" height="18" rx="5" />
-  <text class="t-mono" x="139" y="1638.6" text-anchor="middle">[B, S, K, 2, 2]</text>
+  <defs><clipPath id="clip_36_1652_206_70"><rect x="36" y="1652" width="206" height="70" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="36" y="1652" width="206" height="70" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="36" y="1652" width="4" height="70" clip-path="url(#clip_36_1652_206_70)" />
+  <text class="t-node" x="139" y="1673" text-anchor="middle">equalized_symbols</text>
+  <text class="t-sub" x="139" y="1689.8" text-anchor="middle">sym_out ⊙ valid_data_mask</text>
+  <rect class="chip-io" x="82.25" y="1698" width="113.5" height="18" rx="5" />
+  <text class="t-mono" x="139" y="1710.6" text-anchor="middle">[B, S, K, 2, 2]</text>
 </g>
 <g class="node-card" data-tip="符号对数不确定度预测">
-  <defs><clipPath id="clip_260_1580_206_70"><rect x="260" y="1580" width="206" height="70" rx="10" /></clipPath></defs>
-  <rect class="card-io" x="260" y="1580" width="206" height="70" rx="10" filter="url(#card-shadow)" />
-  <rect class="acc-io" x="260" y="1580" width="4" height="70" clip-path="url(#clip_260_1580_206_70)" />
-  <text class="t-node" x="363" y="1601" text-anchor="middle">log_symbol_var</text>
-  <text class="t-sub" x="363" y="1617.8" text-anchor="middle">clamp[-10, 6] ⊙ mask</text>
-  <rect class="chip-io" x="316" y="1626" width="94" height="18" rx="5" />
-  <text class="t-mono" x="363" y="1638.6" text-anchor="middle">[B, S, K, 2]</text>
+  <defs><clipPath id="clip_260_1652_206_70"><rect x="260" y="1652" width="206" height="70" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="260" y="1652" width="206" height="70" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="260" y="1652" width="4" height="70" clip-path="url(#clip_260_1652_206_70)" />
+  <text class="t-node" x="363" y="1673" text-anchor="middle">log_symbol_var</text>
+  <text class="t-sub" x="363" y="1689.8" text-anchor="middle">clamp[-10, 6] ⊙ mask</text>
+  <rect class="chip-io" x="316" y="1698" width="94" height="18" rx="5" />
+  <text class="t-mono" x="363" y="1710.6" text-anchor="middle">[B, S, K, 2]</text>
 </g>
 <g class="node-card" data-tip="软比特 LLR 输出，正值对应 bit 1">
-  <defs><clipPath id="clip_488_1580_470_70"><rect x="488" y="1580" width="470" height="70" rx="10" /></clipPath></defs>
-  <rect class="card-io" x="488" y="1580" width="470" height="70" rx="10" filter="url(#card-shadow)" />
-  <rect class="acc-io" x="488" y="1580" width="4" height="70" clip-path="url(#clip_488_1580_470_70)" />
-  <text class="t-node" x="723" y="1601" text-anchor="middle">bit_logits（正值表示 bit 1；infer 导出 bit_llr_positive_one）</text>
-  <text class="t-sub" x="723" y="1617.8" text-anchor="middle">logits ⊙ valid_data_mask（非数据位与超出 Q<tspan baseline-shift="sub" font-size="78%">m</tspan> 槽位已置零）</text>
-  <rect class="chip-io" x="663" y="1626" width="120" height="18" rx="5" />
-  <text class="t-mono" x="723" y="1638.6" text-anchor="middle">[B, S, K, 2, 10]</text>
+  <defs><clipPath id="clip_488_1652_470_70"><rect x="488" y="1652" width="470" height="70" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="488" y="1652" width="470" height="70" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="488" y="1652" width="4" height="70" clip-path="url(#clip_488_1652_470_70)" />
+  <text class="t-node" x="723" y="1673" text-anchor="middle">bit_logits（正值表示 bit 1；infer 导出 bit_llr_positive_one）</text>
+  <text class="t-sub" x="723" y="1689.8" text-anchor="middle">logits ⊙ valid_data_mask（非数据位与超出 Q<tspan baseline-shift="sub" font-size="78%">m</tspan> 槽位已置零）</text>
+  <rect class="chip-io" x="663" y="1698" width="120" height="18" rx="5" />
+  <text class="t-mono" x="723" y="1710.6" text-anchor="middle">[B, S, K, 2, 10]</text>
 </g>
 <g class="node-card" data-tip="恢复 RMS 物理尺度后的有效 MIMO 信道估计">
-  <defs><clipPath id="clip_980_1580_424_70"><rect x="980" y="1580" width="424" height="70" rx="10" /></clipPath></defs>
-  <rect class="card-io" x="980" y="1580" width="424" height="70" rx="10" filter="url(#card-shadow)" />
-  <rect class="acc-io" x="980" y="1580" width="4" height="70" clip-path="url(#clip_980_1580_424_70)" />
-  <text class="t-node" x="1192" y="1601" text-anchor="middle">refined_channel</text>
-  <text class="t-sub" x="1192" y="1617.8" text-anchor="middle">ch_out × rms ⊙ active_grid_mask</text>
-  <rect class="chip-io" x="1125.5" y="1626" width="133" height="18" rx="5" />
-  <text class="t-mono" x="1192" y="1638.6" text-anchor="middle">[B, S, K, 2, 2, 2]</text>
+  <defs><clipPath id="clip_980_1652_424_70"><rect x="980" y="1652" width="424" height="70" rx="10" /></clipPath></defs>
+  <rect class="card-io" x="980" y="1652" width="424" height="70" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-io" x="980" y="1652" width="4" height="70" clip-path="url(#clip_980_1652_424_70)" />
+  <text class="t-node" x="1192" y="1673" text-anchor="middle">refined_channel</text>
+  <text class="t-sub" x="1192" y="1689.8" text-anchor="middle">ch_out × rms ⊙ active_grid_mask</text>
+  <rect class="chip-io" x="1125.5" y="1698" width="133" height="18" rx="5" />
+  <text class="t-mono" x="1192" y="1710.6" text-anchor="middle">[B, S, K, 2, 2, 2]</text>
 </g>
-<path class="wire-main" d="M 251 1536 L 251 1564" />
-<circle class="dot-main" cx="251" cy="1564" r="3.3" />
-<path class="wire-main" d="M 251 1564 L 145 1564 Q 139 1564 139 1570 L 139 1580" marker-end="url(#arrow-main)" />
-<path class="wire-main" d="M 251 1564 L 357 1564 Q 363 1564 363 1570 L 363 1580" marker-end="url(#arrow-main)" />
-<path class="wire-main" d="M 723 1536 L 723 1580" marker-end="url(#arrow-main)" />
-<path class="wire-main" d="M 1192 1536 L 1192 1580" marker-end="url(#arrow-main)" />
-<text class="t-note" x="720" y="1676" text-anchor="middle">注：全程零 2D 卷积、无 CSI 泄露；StateInitializer = 2×(Linear + LayerNorm + SiLU) ⊙ mask；state_inits / symbol_heads / bit_heads 按 qm 分开训练、推理仅激活命中分支。</text>
+<path class="wire-main" d="M 251 1608 L 251 1636" />
+<circle class="dot-main" cx="251" cy="1636" r="3.3" />
+<path class="wire-main" d="M 251 1636 L 145 1636 Q 139 1636 139 1642 L 139 1652" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 251 1636 L 357 1636 Q 363 1636 363 1642 L 363 1652" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 723 1608 L 723 1652" marker-end="url(#arrow-main)" />
+<path class="wire-main" d="M 1192 1608 L 1192 1652" marker-end="url(#arrow-main)" />
+<path class="wire-evi" d="M 139 1722 L 139 1732 Q 139 1736 143 1736 L 1188 1736 Q 1192 1736 1192 1732 L 1192 1722" />
+<path class="wire-evi" d="M 723 1722 L 723 1736" />
+<circle class="dot-evi" cx="723" cy="1736" r="3.1" />
+<path class="wire-evi-solid" d="M 723 1736 L 723 1750" marker-end="url(#arrow-evi)" />
+<g class="node-card" data-tip="ReceiverLoss 对每轮读出分别计算四项掩码损失并默认等权累加 (sum)，同时记录 iter_1_loss..iter_3_loss">
+  <defs><clipPath id="clip_36_1750_1368_56"><rect x="36" y="1750" width="1368" height="56" rx="10" /></clipPath></defs>
+  <rect class="card-prep" x="36" y="1750" width="1368" height="56" rx="10" filter="url(#card-shadow)" />
+  <rect class="acc-prep" x="36" y="1750" width="4" height="56" clip-path="url(#clip_36_1750_1368_56)" />
+  <rect class="chip-prep" x="1312" y="1756" width="84" height="15" rx="4" />
+  <text class="t-tag" fill="var(--prep-accent)" x="1354" y="1766.6" text-anchor="middle">Train Loss</text>
+  <text class="t-node" x="720" y="1772" text-anchor="middle">训练期逐轮多任务损失累加 (ReceiverLoss · iteration_loss_reduction="sum")</text>
+  <rect class="chip-prep" x="136" y="1781.5" width="1168" height="19" rx="5" />
+  <text class="t-mono" x="720" y="1794.8" text-anchor="middle">L<tspan baseline-shift="sub" font-size="78%">total</tspan> = Σ<tspan baseline-shift="sub" font-size="78%">t=1..3</tspan> w<tspan baseline-shift="sub" font-size="78%">t</tspan>·(1.0·L<tspan baseline-shift="sub" font-size="78%">bit</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan> + 0.2·L<tspan baseline-shift="sub" font-size="78%">sym</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan> + 0.05·L<tspan baseline-shift="sub" font-size="78%">ch</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan> + 0.05·L<tspan baseline-shift="sub" font-size="78%">pilot</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan>)  ·  推理期通过 --num-iterations k 自由截断</text>
+</g>
+<text class="t-note" x="720" y="1826" text-anchor="middle">注：全程零 2D 卷积、无 CSI 泄露；每轮迭代共享 7a/7b/7c 读出头（零额外参数），单次训练的大模型在推理阶段可通过 num_iterations ∈ [1, 3] 自由截断迭代深度。</text>
         </svg>
       </div>
     </div>
@@ -1205,6 +1230,7 @@
           <tr><td><strong>严禁 CSI 泄露</strong></td><td><span class="mono">channel_est</span>、<span class="mono">ideal_channel</span> 与 <span class="mono">traditional_eq</span> 绝不作为前向输入；<span class="mono">ideal_channel</span> 仅用于训练损失。</td></tr>
           <tr><td><strong>严格 RB 自适应</strong></td><td>固定尺度导频距离（Δt/14、Δf/12）+ RB 内周期编码 + 逐 RE LayerNorm + <span class="mono">pack_padded_sequence(num_rbs)</span>。</td></tr>
           <tr><td><strong>调制稀疏路由</strong></td><td><span class="mono">state_inits</span>、<span class="mono">symbol_heads</span> 与 <span class="mono">bit_heads</span> 共用 <span class="mono">_build_qm_routing</span>；未命中分支梯度为 <span class="mono">None</span>，推理完全跳过。</td></tr>
+          <tr><td><strong>逐轮深监督与截断</strong></td><td><span class="mono">deep_supervision=True</span> 时每轮双轴块后均经共享读出层并由 <span class="mono">ReceiverLoss</span> 累加全轮损失；推理期经 <span class="mono">num_iterations</span> / <span class="mono">--num-iterations</span> 自由截断深度（<span class="mono">1..3</span>）且跳过后续块。</td></tr>
           <tr><td><strong>LLR 符号约定</strong></td><td><span class="mono">bit_logits</span> 正值表示 bit 1（<span class="mono">infer.py</span> 导出字段名 <span class="mono">bit_llr_positive_one</span>）。</td></tr>
         </tbody>
       </table>

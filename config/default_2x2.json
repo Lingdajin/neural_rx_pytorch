@@ -19,7 +19,8 @@
     "supported_qm": [2, 4, 6, 8, 10],
     "use_num_rbs_condition": false,
     "gradient_checkpointing": false,
-    "validate_masks": false
+    "validate_masks": false,
+    "deep_supervision": true
   },
   "training": {
     "epochs": 50,
@@ -44,6 +45,7 @@
     "bit_weight": 1.0,
     "symbol_weight": 0.2,
     "channel_weight": 0.05,
-    "pilot_weight": 0.05
+    "pilot_weight": 0.05,
+    "iteration_loss_reduction": "sum"
   }
 }

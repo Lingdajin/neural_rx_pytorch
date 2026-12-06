@@ -264,7 +264,13 @@ class NeuralPDSCHReceiver(nn.Module):
     通过导频匹配滤波、时频导频距离编码、多尺度导频扩散、按调制阶数路由的独立状态
     初始化及迭代层间消息传递，并由按调制阶数路由的符号头与比特头以及共享信道头
     联合输出均衡符号、编码比特 logits（正值表示 bit 1）和精细化信道。
+
+    支持逐轮深监督读出与推理期迭代截断：训练启用 ``deep_supervision`` 时，在每一轮
+    ``ReceiverIteration`` 后均接入共享读出头并输出 ``iteration_outputs`` 供损失累加；
+    推理阶段可通过 ``num_iterations`` 自由截断迭代深度并仅在截断轮执行一次读出。
     """
+
+    architecture = "joint_dmrs_cgnn_v1"
 
     def __init__(
         self,
@@ -277,6 +283,7 @@ class NeuralPDSCHReceiver(nn.Module):
         num_iterations: int = 6,
         max_num_rbs: int = 275,
         supported_qm: list[int] | tuple[int, ...] = (2, 4, 6, 8, 10),
+        deep_supervision: bool = True,
     ) -> None:
         """初始化联合导频感知接收机各子模块及按调制阶数路由的初始化/输出分支。
 
@@ -287,23 +294,29 @@ class NeuralPDSCHReceiver(nn.Module):
             hidden_channels: 迭代隐状态通道数。
             condition_channels: 调制阶数、码率与 RB 数条件嵌入维度。
             pilot_channels: 导频编码器输出通道数。
-            num_iterations: 层间迭代交互更新步数。
+            num_iterations: 层间迭代交互更新步数，须为正整数。
             max_num_rbs: 最大 RB 数，用于条件特征归一化（5G NR 常见上限 275）。
             supported_qm: 支持的调制阶数集合（默认支持 QPSK 至 1024-QAM）。
+            deep_supervision: 训练模式下默认是否在每轮迭代后均接入共享读出层并
+                返回 ``iteration_outputs`` 列表，默认开启以支持推理期自由截断深度。
 
         Raises:
-            ValueError: 当天线/层数非 2x2 或 ``supported_qm`` 超出 ``max_bits_per_symbol`` 时抛出。
+            ValueError: 当天线/层数非 2x2、``supported_qm`` 超出 ``max_bits_per_symbol``
+                或 ``num_iterations`` 非正时抛出。
         """
         super().__init__()
         if num_rx_antennas != 2 or num_layers != 2:
             raise ValueError("This implementation is intentionally scoped to 2x2 MIMO.")
         if max(supported_qm) > max_bits_per_symbol:
             raise ValueError("supported_qm exceeds max_bits_per_symbol.")
+        if num_iterations <= 0:
+            raise ValueError("num_iterations must be positive.")
         self.num_rx_antennas = num_rx_antennas
         self.num_layers = num_layers
         self.max_bits_per_symbol = max_bits_per_symbol
         self.max_num_rbs = max_num_rbs
         self.supported_qm = tuple(int(value) for value in supported_qm)
+        self.deep_supervision = bool(deep_supervision)
 
         self.condition = nn.Sequential(
             nn.Linear(3, condition_channels),
@@ -365,10 +378,92 @@ class NeuralPDSCHReceiver(nn.Module):
             nn.Conv2d(hidden_channels, 2 * num_rx_antennas, 1),
         )
 
+    @property
+    def max_iterations(self) -> int:
+        """返回模型包含的最大迭代深度（``ReceiverIteration`` 总轮数）。"""
+        return len(self.iterations)
+
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "NeuralPDSCHReceiver":
         """根据配置字典中的 ``model`` 字段构建 ``NeuralPDSCHReceiver`` 实例。"""
-        return cls(**config)
+        filtered = {key: value for key, value in config.items() if key != "architecture"}
+        return cls(**filtered)
+
+    def _resolve_num_iterations(self, num_iterations: int | None) -> int:
+        """解析并校验本次前向实际执行的迭代深度。
+
+        Args:
+            num_iterations: 可选截断迭代深度；为 ``None`` 时执行全部轮次。
+
+        Returns:
+            合法的迭代执行轮数，范围在 ``[1, max_iterations]``。
+
+        Raises:
+            ValueError: 当 ``num_iterations`` 非整数或超出 ``[1, max_iterations]`` 时抛出。
+        """
+        total = self.max_iterations
+        if num_iterations is None:
+            return total
+        if isinstance(num_iterations, bool) or not isinstance(num_iterations, int):
+            raise ValueError(
+                f"num_iterations must be an integer in [1, {total}], got {num_iterations!r}."
+            )
+        if num_iterations < 1 or num_iterations > total:
+            raise ValueError(
+                f"num_iterations must be in [1, {total}], got {num_iterations}."
+            )
+        return num_iterations
+
+    def _readout(
+        self,
+        state: Tensor,
+        active_groups: list[tuple[int, Tensor]],
+        inv_indices: Tensor | None,
+        data_mask: Tensor,
+        rms: Tensor,
+    ) -> dict[str, Tensor]:
+        """从单轮隐状态经共享多任务读出头生成符号、比特 logits 与有效信道。
+
+        Args:
+            state: 当前轮迭代后的隐状态张量，形状 ``[B, L, C_h, S, K]``。
+            active_groups: 按调制阶数分组的活跃样本索引列表。
+            inv_indices: 多调制批次顺序还原索引；单调制批次为 ``None``。
+            data_mask: 数据 RE 有效掩码，形状 ``[B, S, K, L]``。
+            rms: 每样本接收网格 RMS 归一化因子，形状 ``[B]``。
+
+        Returns:
+            包含 ``equalized_symbols``、``bit_logits``、``log_symbol_var`` 与
+            ``refined_channel`` 的单轮输出字典。
+        """
+        batch, _, _, symbols, subcarriers = state.shape
+        # 符号头与比特头均按样本调制阶数稀疏路由；信道头保持跨调制共享。
+        symbol_output = self._route_layer_modules(
+            self.symbol_heads, state, active_groups, inv_indices
+        )
+        equalized = symbol_output[:, :, :2].permute(0, 3, 4, 1, 2)
+        equalized = equalized * data_mask[..., None].to(equalized.dtype)
+        log_symbol_var = symbol_output[:, :, 2].permute(0, 2, 3, 1).clamp(-10.0, 6.0)
+
+        bit_logits = self._route_bit_heads(state, active_groups, inv_indices)
+        bit_logits = bit_logits * data_mask[..., None].to(bit_logits.dtype)
+
+        flat_state = state.reshape(batch * self.num_layers, -1, symbols, subcarriers)
+        channel = self.channel_head(flat_state).reshape(
+            batch,
+            self.num_layers,
+            self.num_rx_antennas,
+            2,
+            symbols,
+            subcarriers,
+        ).permute(0, 4, 5, 2, 1, 3)
+        # 乘回输入归一化时提取的 RMS 因子，使信道估计恢复至与 rx_grid 一致的物理量纲。
+        channel = channel * rms[:, None, None, None, None, None]
+        return {
+            "equalized_symbols": equalized,
+            "bit_logits": bit_logits,
+            "log_symbol_var": log_symbol_var,
+            "refined_channel": channel,
+        }
 
     def _build_qm_routing(
         self, qm: Tensor, device: torch.device
@@ -507,7 +602,9 @@ class NeuralPDSCHReceiver(nn.Module):
         qm: Tensor,
         code_rate: Tensor,
         num_rbs: Tensor,
-    ) -> dict[str, Tensor]:
+        num_iterations: int | None = None,
+        return_all_iterations: bool | None = None,
+    ) -> dict[str, Any]:
         """执行联合信道特征提取、MIMO 均衡与软比特 LLR 预测。
 
         Args:
@@ -519,19 +616,32 @@ class NeuralPDSCHReceiver(nn.Module):
             qm: 每样本调制阶数，形状 ``[B]``。
             code_rate: 目标编码码率，形状 ``[B]``。
             num_rbs: 分配的 RB 数量，形状 ``[B]``。
+            num_iterations: 可选截断迭代深度（``1..max_iterations``）；为 ``None`` 时
+                执行全部迭代轮次。推理期传入较小值可跳过后续迭代模块并直接读出。
+            return_all_iterations: 是否在每一轮迭代后均接入共享读出层并返回
+                ``iteration_outputs`` 列表。为 ``None`` 时在训练模式且开启
+                ``deep_supervision`` 时自动启用，评估/推理模式下关闭以节省读出开销。
 
         Returns:
-            包含以下输出张量的字典：
+            包含以下输出键的字典（顶层 4 项始终对应最后执行轮次的结果）：
                 - ``equalized_symbols``: 均衡星座符号估计，形状 ``[B, S, K, 2, 2]``。
                 - ``bit_logits``: 编码比特 logits（正值表示 bit 1），形状
                   ``[B, S, K, 2, max_bits_per_symbol]``，非数据位已置零。
                 - ``log_symbol_var``: 符号对数方差预测，形状 ``[B, S, K, 2]``。
                 - ``refined_channel``: 恢复原始幅度的信道估计，形状 ``[B, S, K, 2, 2, 2]``。
+                - ``iteration_outputs``（仅在收集全轮读出时提供）: 长度为执行轮数的列表，
+                  第 ``t-1`` 项为第 ``t`` 轮迭代后经共享读出层得到的四项输出字典。
 
         Raises:
-            ValueError: 当输入维度不匹配、数据与导频掩码重叠、样本缺少 DM-RS 或包含
-                未配置的调制阶数时抛出。
+            ValueError: 当输入维度不匹配、数据与导频掩码重叠、样本缺少 DM-RS、包含
+                未配置的调制阶数或 ``num_iterations`` 越界时抛出。
         """
+        steps = self._resolve_num_iterations(num_iterations)
+        collect_all = (
+            self.training and self.deep_supervision
+            if return_all_iterations is None
+            else bool(return_all_iterations)
+        )
         if rx_grid.ndim != 5 or rx_grid.shape[-2:] != (self.num_rx_antennas, 2):
             raise ValueError("rx_grid must have shape [B,S,K,2,2].")
         if rx_grid.shape[0] <= 0:
@@ -621,34 +731,17 @@ class NeuralPDSCHReceiver(nn.Module):
         state = self._route_layer_modules(
             self.state_inits, evidence, active_groups, inv_indices
         )
-        for iteration in self.iterations:
+        # 仅执行前 steps 轮迭代；深监督开启时每轮后接入共享读出层，推理截断时仅在末轮读出一次。
+        iteration_outputs: list[dict[str, Tensor]] | None = [] if collect_all else None
+        for iteration in self.iterations[:steps]:
             state = iteration(state, evidence)
+            if iteration_outputs is not None:
+                iteration_outputs.append(
+                    self._readout(state, active_groups, inv_indices, data_mask, rms)
+                )
 
-        # 符号头与比特头均按样本调制阶数稀疏路由；通道头保持跨调制共享。
-        symbol_output = self._route_layer_modules(
-            self.symbol_heads, state, active_groups, inv_indices
-        )
-        equalized = symbol_output[:, :, :2].permute(0, 3, 4, 1, 2)
-        equalized = equalized * data_mask[..., None].to(equalized.dtype)
-        log_symbol_var = symbol_output[:, :, 2].permute(0, 2, 3, 1).clamp(-10.0, 6.0)
-
-        bit_logits = self._route_bit_heads(state, active_groups, inv_indices)
-        bit_logits = bit_logits * data_mask[..., None].to(bit_logits.dtype)
-
-        flat_state = state.reshape(batch * self.num_layers, -1, symbols, subcarriers)
-        channel = self.channel_head(flat_state).reshape(
-            batch,
-            self.num_layers,
-            self.num_rx_antennas,
-            2,
-            symbols,
-            subcarriers,
-        ).permute(0, 4, 5, 2, 1, 3)
-        # 乘回输入归一化时提取的 RMS 因子，使信道估计恢复至与 rx_grid 一致的物理量纲。
-        channel = channel * rms[:, None, None, None, None, None]
-        return {
-            "equalized_symbols": equalized,
-            "bit_logits": bit_logits,
-            "log_symbol_var": log_symbol_var,
-            "refined_channel": channel,
-        }
+        if iteration_outputs is not None:
+            final_output: dict[str, Any] = dict(iteration_outputs[-1])
+            final_output["iteration_outputs"] = iteration_outputs
+            return final_output
+        return self._readout(state, active_groups, inv_indices, data_mask, rms)
