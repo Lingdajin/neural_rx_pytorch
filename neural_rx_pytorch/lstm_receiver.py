@@ -1,10 +1,10 @@
-"""面向 2x2 MIMO 5G NR PDSCH 的双轴解耦纯 BiLSTM 神经接收机（路线 B）。
+"""面向 2x2 MIMO 5G NR PDSCH 的三轴解耦纯 BiLSTM 神经接收机（路线 B）。
 
 本模块实现 ``AxialRBLSTMReceiver``（架构标识 ``rb_axial_bilstm_v1``），全程不使用
 2D 卷积，由稀疏导频双向传播模块（``AxialPilotPropagator``）、证据拼接、按调制阶数
-稀疏路由的状态初始化模块字典（``state_inits``）、双轴纯 BiLSTM 堆叠块（时间轴 BiLSTM
-+ 频域 RB 级 BiLSTM + 逐 RE 跨层线性融合）以及纯 MLP 多任务输出头（按调制阶数稀疏
-路由的 ``symbol_heads`` 与 ``bit_heads``，加跨调制共享的 ``channel_head``）组成，
+稀疏路由的状态初始化模块字典（``state_inits``）、三轴纯 BiLSTM 堆叠块（时间轴 BiLSTM
++ 频域 RB 级 BiLSTM + 逐 RE 空间层轴 BiLSTM 跨层融合）以及纯 MLP 多任务输出头（按调制
+阶数稀疏路由的 ``symbol_heads`` 与 ``bit_heads``，加跨调制共享的 ``channel_head``）组成，
 通过将多 RB 拆分后按序列送入双向 LSTM 实现任意 RB 带宽自适应（支持 ``1..275`` RB）。
 
 设计约束与物理约定：
@@ -117,6 +117,61 @@ def _intra_rb_position_encoding(
     return encoding.to(dtype=dtype).view(1, 1, 1, subcarriers, 2)
 
 
+def _run_bilstm_chunked(
+    lstm: nn.LSTM,
+    sequences: Tensor,
+    lengths: Tensor | None = None,
+    total_length: int | None = None,
+) -> Tensor:
+    """按安全批上限分块执行 cuDNN BiLSTM，规避大带宽下 16 位批维网格限制。
+
+    在 ``num_rbs=273`` 等大带宽场景下，沿时间轴展开的 ``B*L*K`` 或沿空间层轴展开的
+    ``B*S*K`` 序列批维可超过 ``10^5``；按 ``MAX_CUDNN_LSTM_BATCH`` 分块调用可避免超出
+    cuDNN 批维网格限制并平滑瞬时工作区显存峰值，且数学结果与整批调用完全等价。
+
+    Args:
+        lstm: 待执行的双向 ``nn.LSTM`` 实例（``batch_first=True``）。
+        sequences: 输入序列张量，形状为 ``[N_seq, T, C]``。
+        lengths: 可选变长序列真实长度（CPU ``int64``，形状 ``[N_seq]``）；为 ``None`` 时
+            直接走等长连续 cuDNN 快路径。
+        total_length: 启用 ``lengths`` 打包时还原的目标总时间步长 ``T``。
+
+    Returns:
+        双向 LSTM 输出张量，形状为 ``[N_seq, T, 2 * hidden_size]``。
+    """
+    total_seqs = sequences.shape[0]
+    pad_len = sequences.shape[1] if total_length is None else total_length
+    if total_seqs <= MAX_CUDNN_LSTM_BATCH:
+        if lengths is None:
+            output, _ = lstm(sequences)
+            return output
+        packed = pack_padded_sequence(
+            sequences, lengths, batch_first=True, enforce_sorted=False
+        )
+        packed_out, _ = lstm(packed)
+        output, _ = pad_packed_sequence(
+            packed_out, batch_first=True, total_length=pad_len
+        )
+        return output
+
+    chunks: list[Tensor] = []
+    for start in range(0, total_seqs, MAX_CUDNN_LSTM_BATCH):
+        end = min(start + MAX_CUDNN_LSTM_BATCH, total_seqs)
+        sub_seq = sequences[start:end]
+        if lengths is None:
+            sub_out, _ = lstm(sub_seq)
+        else:
+            packed = pack_padded_sequence(
+                sub_seq, lengths[start:end], batch_first=True, enforce_sorted=False
+            )
+            packed_out, _ = lstm(packed)
+            sub_out, _ = pad_packed_sequence(
+                packed_out, batch_first=True, total_length=pad_len
+            )
+        chunks.append(sub_out)
+    return torch.cat(chunks, dim=0)
+
+
 class TimeAxisBiLSTM(nn.Module):
     """沿 OFDM 符号时间轴的双向 LSTM 残差模块。
 
@@ -145,48 +200,6 @@ class TimeAxisBiLSTM(nn.Module):
         self.out_proj = nn.Linear(2 * lstm_hidden, hidden_channels)
         # 采用近零 LayerScale 缩放，保证多层堆叠时的训练稳定性。
         self.gamma = nn.Parameter(torch.full((hidden_channels,), 0.1))
-
-    def _run_lstm_chunked(
-        self,
-        sequences: Tensor,
-        lengths: Tensor | None,
-        total_symbols: int,
-    ) -> Tensor:
-        """按安全批上限分块执行 cuDNN BiLSTM。
-
-        在 ``num_rbs=273`` 且 ``batch_size=16`` 时，``B*L*K`` 达 104,832；分块调用
-        可避免超出 cuDNN 16 位批维网格限制并平滑瞬时显存峰值，且数学结果完全等价。
-        """
-        total_seqs = sequences.shape[0]
-        if total_seqs <= MAX_CUDNN_LSTM_BATCH:
-            if lengths is None:
-                output, _ = self.lstm(sequences)
-                return output
-            packed = pack_padded_sequence(
-                sequences, lengths, batch_first=True, enforce_sorted=False
-            )
-            packed_out, _ = self.lstm(packed)
-            output, _ = pad_packed_sequence(
-                packed_out, batch_first=True, total_length=total_symbols
-            )
-            return output
-
-        chunks: list[Tensor] = []
-        for start in range(0, total_seqs, MAX_CUDNN_LSTM_BATCH):
-            end = min(start + MAX_CUDNN_LSTM_BATCH, total_seqs)
-            sub_seq = sequences[start:end]
-            if lengths is None:
-                sub_out, _ = self.lstm(sub_seq)
-            else:
-                packed = pack_padded_sequence(
-                    sub_seq, lengths[start:end], batch_first=True, enforce_sorted=False
-                )
-                packed_out, _ = self.lstm(packed)
-                sub_out, _ = pad_packed_sequence(
-                    packed_out, batch_first=True, total_length=total_symbols
-                )
-            chunks.append(sub_out)
-        return torch.cat(chunks, dim=0)
 
     def forward(
         self,
@@ -217,7 +230,7 @@ class TimeAxisBiLSTM(nn.Module):
             if valid_sym_lengths is not None
             else None
         )
-        lstm_out = self._run_lstm_chunked(projected, seq_lengths, symbols)
+        lstm_out = _run_bilstm_chunked(self.lstm, projected, seq_lengths, symbols)
         delta = self.out_proj(lstm_out) * self.gamma
         delta = delta.reshape(batch, layers, subcarriers, symbols, channels).permute(
             0, 1, 3, 2, 4
@@ -412,7 +425,7 @@ class StateInitializer(nn.Module):
     """由增强证据初始化主干隐状态的逐 RE 映射模块（无卷积）。
 
     接收“原始证据 + 稀疏导频传播特征”拼接后的增强证据 ``evidence``，通过两层
-    ``Linear + LayerNorm + SiLU`` 生成进入双轴 BiLSTM 堆叠块的初始状态 ``State0``。
+    ``Linear + LayerNorm + SiLU`` 生成进入三轴 BiLSTM 堆叠块的初始状态 ``State0``。
     """
 
     def __init__(self, evidence_channels: int, hidden_channels: int) -> None:
@@ -445,31 +458,50 @@ class StateInitializer(nn.Module):
         return self.net(evidence) * active_mask.to(dtype=evidence.dtype)
 
 
-class PointwiseInterLayerBlock(nn.Module):
-    """纯逐 RE 线性消息交换的 2x2 MIMO 空间层间融合块（无卷积）。
+class LayerAxisBiLSTM(nn.Module):
+    """沿 MIMO 空间发送层轴的逐 RE 双向 LSTM 跨层融合残差模块（无卷积）。
 
-    在同一 RE 上显式聚合另一空间层的隐状态，并与增强固定证据（原始证据 + 导频传播
-    特征）拼接后通过门控 MLP 更新当前层隐状态，实现纯非卷积架构下的 2x2 MIMO 层间
-    干扰消除。
+    在每个时频资源粒子 ``(b, s, k)`` 上独立构造长度为 ``L``（2x2 MIMO 下 ``L=2``）的
+    空间层序列：先将当前层迭代隐状态 ``state`` 与固定增强物理证据 ``evidence`` 线性融合
+    完成每轮数据一致性锚定，再沿层轴 ``L`` 执行双向 LSTM 扫描（前向 ``0 -> L-1`` 与反向
+    ``L-1 -> 0`` 分别对应正/逆序门控串行干扰消除 Bi-SIC），最后经 ``LayerNorm``、线性
+    回投影与 ``LayerScale`` 残差更新当前层隐状态。
     """
 
-    def __init__(self, hidden_channels: int, evidence_channels: int) -> None:
-        """初始化逐 RE 跨层线性融合块。
+    def __init__(
+        self,
+        hidden_channels: int,
+        evidence_channels: int,
+        lstm_hidden: int,
+        lstm_layers: int = 1,
+    ) -> None:
+        """初始化空间层轴双向 LSTM 跨层融合块。
 
         Args:
-            hidden_channels: 逐 RE 隐状态通道数 ``d``。
+            hidden_channels: 逐 RE 主干隐状态通道数 ``d``。
             evidence_channels: 拼接后的固定增强证据通道数 ``C_e``。
+            lstm_hidden: 空间层轴单向 BiLSTM 隐状态维度。
+            lstm_layers: 空间层轴 BiLSTM 堆叠层数。
         """
         super().__init__()
-        self.msg_norm = nn.LayerNorm(hidden_channels)
-        self.msg_proj = nn.Linear(hidden_channels, hidden_channels)
-        self.update_fc1 = nn.Linear(
-            hidden_channels * 2 + evidence_channels, hidden_channels
+        self.lstm_hidden = lstm_hidden
+        self.in_norm = nn.LayerNorm(hidden_channels)
+        # 拆分 state 与 evidence 两个线性分支相加，数学等价于拼接后单层 Linear，
+        # 但无需在显存中分配 [B, L, S, K, d + C_e] 的大型中间拼接张量。
+        self.state_proj = nn.Linear(hidden_channels, lstm_hidden)
+        self.evidence_proj = nn.Linear(evidence_channels, lstm_hidden, bias=False)
+        self.proj_norm = nn.LayerNorm(lstm_hidden)
+        self.lstm = nn.LSTM(
+            input_size=lstm_hidden,
+            hidden_size=lstm_hidden,
+            num_layers=lstm_layers,
+            batch_first=True,
+            bidirectional=True,
         )
-        self.update_norm1 = nn.LayerNorm(hidden_channels)
-        self.update_fc2 = nn.Linear(hidden_channels, hidden_channels)
-        self.update_norm2 = nn.LayerNorm(hidden_channels)
-        self.gate = nn.Linear(hidden_channels, hidden_channels)
+        self.out_norm = nn.LayerNorm(2 * lstm_hidden)
+        self.out_proj = nn.Linear(2 * lstm_hidden, hidden_channels)
+        # 采用近零 LayerScale 缩放，与时间轴/频域 RB 轴 BiLSTM 保持一致的多层残差稳定性。
+        self.gamma = nn.Parameter(torch.full((hidden_channels,), 0.1))
 
     def forward(
         self,
@@ -477,7 +509,11 @@ class PointwiseInterLayerBlock(nn.Module):
         evidence: Tensor,
         active_mask: Tensor,
     ) -> Tensor:
-        """执行逐 RE 层间消息交换与门控残差更新。
+        """在同一 RE 上沿空间层轴执行双向 LSTM 跨层干扰消除与残差更新。
+
+        时频维 ``(S, K)`` 被折叠进独立序列批维 ``B*S*K``，不同 RE 之间在层轴 BiLSTM 内
+        完全无耦合；配合输出端 ``active_mask`` 屏蔽，混合变长批次中的补零 RE 不会对有效
+        RE 的前向输出或反向梯度产生任何污染。
 
         Args:
             state: 当前逐层隐状态，形状为 ``[B, L, S, K, d]``。
@@ -487,26 +523,28 @@ class PointwiseInterLayerBlock(nn.Module):
         Returns:
             更新后的逐层隐状态，形状为 ``[B, L, S, K, d]``，补零位置严格为零。
         """
+        batch, layers, symbols, subcarriers, channels = state.shape
         mask = active_mask.to(dtype=state.dtype)
-        layers = state.shape[1]
-        message = F.silu(self.msg_proj(self.msg_norm(state))) * mask
-        if layers > 1:
-            other_message = (message.sum(dim=1, keepdim=True) - message) / (layers - 1)
-        else:
-            other_message = torch.zeros_like(message)
 
-        update_input = torch.cat((state, other_message, evidence), dim=-1)
-        delta = F.silu(self.update_norm1(self.update_fc1(update_input)))
-        delta = F.silu(self.update_norm2(self.update_fc2(delta)))
-        delta = torch.sigmoid(self.gate(delta)) * delta
+        fused = self.state_proj(self.in_norm(state)) + self.evidence_proj(evidence)
+        projected = F.silu(self.proj_norm(fused))
+
+        layer_tokens = projected.permute(0, 2, 3, 1, 4).reshape(
+            batch * symbols * subcarriers, layers, self.lstm_hidden
+        )
+        lstm_out = _run_bilstm_chunked(self.lstm, layer_tokens)
+        delta = self.out_proj(self.out_norm(lstm_out)) * self.gamma
+        delta = delta.reshape(batch, symbols, subcarriers, layers, channels).permute(
+            0, 3, 1, 2, 4
+        )
         return (state + delta) * mask
 
 
 class AxialRBLSTMBlock(nn.Module):
-    """路线 B 双轴解耦纯 BiLSTM 基础块。
+    """路线 B 三轴解耦纯 BiLSTM 基础块。
 
-    每个块顺序执行：时间轴 BiLSTM → 频域 RB 级 BiLSTM → 逐 RE 跨层线性融合，
-    全程不含任何 2D 卷积层。
+    每个块顺序执行：时间轴 BiLSTM → 频域 RB 级 BiLSTM → 逐 RE 空间层轴 BiLSTM，
+    沿“时间-频率-空间层”三个正交物理轴统一采用双向循环状态更新，全程不含任何 2D 卷积层。
     """
 
     def __init__(
@@ -517,8 +555,10 @@ class AxialRBLSTMBlock(nn.Module):
         rb_subcarrier_dim: int,
         rb_lstm_hidden: int,
         rb_lstm_layers: int,
+        layer_lstm_hidden: int = 48,
+        layer_lstm_layers: int = 1,
     ) -> None:
-        """初始化双轴解耦纯 BiLSTM 块。
+        """初始化三轴解耦纯 BiLSTM 块。
 
         Args:
             hidden_channels: 主干通道维度 ``d``。
@@ -527,6 +567,8 @@ class AxialRBLSTMBlock(nn.Module):
             rb_subcarrier_dim: RB 打包前单子载波投影维度 ``d_rb``。
             rb_lstm_hidden: 频域 RB 级单向 BiLSTM 隐维。
             rb_lstm_layers: 频域 RB 级 BiLSTM 层数。
+            layer_lstm_hidden: 空间层轴单向 BiLSTM 隐维。
+            layer_lstm_layers: 空间层轴 BiLSTM 层数。
         """
         super().__init__()
         self.time_bilstm = TimeAxisBiLSTM(hidden_channels, time_lstm_hidden)
@@ -536,9 +578,11 @@ class AxialRBLSTMBlock(nn.Module):
             rb_lstm_hidden=rb_lstm_hidden,
             rb_lstm_layers=rb_lstm_layers,
         )
-        self.inter_layer = PointwiseInterLayerBlock(
+        self.layer_bilstm = LayerAxisBiLSTM(
             hidden_channels=hidden_channels,
             evidence_channels=evidence_channels,
+            lstm_hidden=layer_lstm_hidden,
+            lstm_layers=layer_lstm_layers,
         )
 
     def forward(
@@ -550,7 +594,7 @@ class AxialRBLSTMBlock(nn.Module):
         rb_lengths_cpu: Tensor | None,
         valid_rb_mask: Tensor,
     ) -> Tensor:
-        """依次执行时间轴 BiLSTM、频域 RB-BiLSTM 与跨层线性交互。
+        """依次执行时间轴 BiLSTM、频域 RB-BiLSTM 与空间层轴 BiLSTM 跨层融合。
 
         Args:
             state: 逐层隐状态，形状为 ``[B, L, S, K, d]``。
@@ -565,7 +609,7 @@ class AxialRBLSTMBlock(nn.Module):
         """
         state = self.time_bilstm(state, active_mask, valid_sym_lengths)
         state = self.freq_rb_bilstm(state, active_mask, rb_lengths_cpu, valid_rb_mask)
-        state = self.inter_layer(state, evidence, active_mask)
+        state = self.layer_bilstm(state, evidence, active_mask)
         return state
 
 
@@ -600,12 +644,12 @@ class PointwiseHead(nn.Module):
 
 
 class AxialRBLSTMReceiver(nn.Module):
-    """基于路线 B 的 2x2 MIMO PDSCH 双轴解耦纯 BiLSTM 神经接收机。
+    """基于路线 B 的 2x2 MIMO PDSCH 三轴解耦纯 BiLSTM 神经接收机。
 
     该接收机全程不含任何 2D 卷积层，依次由“稀疏导频双轴 BiLSTM 传播 + 增强证据拼接
-    + 按调制阶数稀疏路由的独立状态初始化 (``state_inits``) + 堆叠双轴 BiLSTM 跨层迭代块
-    + 按调制阶数稀疏路由的符号头/比特头与跨调制共享信道头”构成，并严格兼容仓库既有的
-    8 项前向输入与 4 项输出字典契约（含 ``ideal_channel`` 信道标签监督）。
+    + 按调制阶数稀疏路由的独立状态初始化 (``state_inits``) + 堆叠三轴 BiLSTM 跨层迭代块
+    (时间轴 + 频域 RB 轴 + 空间层轴) + 按调制阶数稀疏路由的符号头/比特头与跨调制共享信道头”
+    构成，并严格兼容仓库既有的 8 项前向输入与 4 项输出字典契约（含 ``ideal_channel`` 信道标签监督）。
 
     支持逐轮深监督读出与推理期迭代截断：训练启用 ``deep_supervision`` 时，在每个
     ``AxialRBLSTMBlock`` 迭代块之后均接入共享读出头并输出 ``iteration_outputs`` 供损失
@@ -630,6 +674,8 @@ class AxialRBLSTMReceiver(nn.Module):
         rb_subcarrier_dim: int = 16,
         rb_lstm_hidden: int = 80,
         rb_lstm_layers: int = 1,
+        layer_lstm_hidden: int = 48,
+        layer_lstm_layers: int = 1,
         max_num_rbs: int = 275,
         supported_qm: list[int] | tuple[int, ...] = (2, 4, 6, 8, 10),
         use_num_rbs_condition: bool = False,
@@ -637,7 +683,7 @@ class AxialRBLSTMReceiver(nn.Module):
         validate_masks: bool = True,
         deep_supervision: bool = True,
     ) -> None:
-        """初始化双轴解耦纯 BiLSTM 神经接收机。
+        """初始化三轴解耦纯 BiLSTM 神经接收机。
 
         Args:
             num_rx_antennas: 接收天线数，当前限定为 2。
@@ -649,23 +695,25 @@ class AxialRBLSTMReceiver(nn.Module):
             pilot_rb_subcarrier_dim: 导频传播频域 RB 打包前单子载波投影维度。
             pilot_rb_lstm_hidden: 导频传播频域 RB-BiLSTM 单向隐维。
             pilot_time_lstm_hidden: 导频传播时间轴 BiLSTM 单向隐维。
-            num_blocks: 双轴 BiLSTM 块的堆叠数量（最大迭代轮次）。
+            num_blocks: 三轴 BiLSTM 块的堆叠数量（最大迭代轮次）。
             time_lstm_hidden: 主干时间轴单向 BiLSTM 隐状态维度。
             rb_subcarrier_dim: 主干 RB 打包前单子载波投影维度 ``d_rb``（RB Token 维为 ``12*d_rb``）。
             rb_lstm_hidden: 主干频域 RB 级单向 BiLSTM 隐状态维度。
             rb_lstm_layers: 每块内频域 RB-BiLSTM 层数。
+            layer_lstm_hidden: 主干空间层轴单向 BiLSTM 隐状态维度。
+            layer_lstm_layers: 每块内空间层轴 BiLSTM 层数。
             max_num_rbs: 最大支持 RB 数（5G NR 上限 275）。
             supported_qm: 支持的调制阶数集合，默认 ``(2, 4, 6, 8, 10)``。
             use_num_rbs_condition: 是否将 ``num_rbs / max_num_rbs`` 纳入条件 MLP。
                 默认关闭，避免对离散训练 RB 档位过拟合而影响未见 RB 外推。
-            gradient_checkpointing: 训练时是否对导频传播模块与双轴块启用梯度检查点以节省大带宽显存。
+            gradient_checkpointing: 训练时是否对导频传播模块与三轴块启用梯度检查点以节省大带宽显存。
             validate_masks: 训练阶段是否每批执行全网格 ``data_mask``/``dmrs_mask`` 同步校验；
                 评估与推理阶段始终执行校验，训练阶段关闭可消除多余的 CPU-GPU 同步停顿。
-            deep_supervision: 训练模式下默认是否在每轮双轴块之后均接入共享读出层并
+            deep_supervision: 训练模式下默认是否在每轮三轴块之后均接入共享读出层并
                 返回 ``iteration_outputs`` 列表，默认开启以支持推理期自由截断深度。
 
         Raises:
-            ValueError: MIMO 规模非 2x2、调制阶数越界或块数/导频通道数非正时抛出。
+            ValueError: MIMO 规模非 2x2、调制阶数越界或块数/导频通道数/层轴维度非正时抛出。
         """
         super().__init__()
         if num_rx_antennas != 2 or num_layers != 2:
@@ -676,6 +724,8 @@ class AxialRBLSTMReceiver(nn.Module):
             raise ValueError("num_blocks must be positive.")
         if pilot_channels <= 0:
             raise ValueError("pilot_channels must be positive.")
+        if layer_lstm_hidden <= 0 or layer_lstm_layers <= 0:
+            raise ValueError("layer_lstm_hidden and layer_lstm_layers must be positive.")
 
         self.num_rx_antennas = num_rx_antennas
         self.num_layers = num_layers
@@ -732,6 +782,8 @@ class AxialRBLSTMReceiver(nn.Module):
                 rb_subcarrier_dim=rb_subcarrier_dim,
                 rb_lstm_hidden=rb_lstm_hidden,
                 rb_lstm_layers=rb_lstm_layers,
+                layer_lstm_hidden=layer_lstm_hidden,
+                layer_lstm_layers=layer_lstm_layers,
             )
             for _ in range(num_blocks)
         )
@@ -758,7 +810,7 @@ class AxialRBLSTMReceiver(nn.Module):
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "AxialRBLSTMReceiver":
-        """从模型配置字典构建双轴纯 BiLSTM 接收机。
+        """从模型配置字典构建三轴纯 BiLSTM 接收机。
 
         Args:
             config: 模型配置字典（若含 ``architecture`` 字段将自动忽略）。
@@ -770,10 +822,10 @@ class AxialRBLSTMReceiver(nn.Module):
         return cls(**filtered)
 
     def _resolve_num_iterations(self, num_iterations: int | None) -> int:
-        """解析并校验本次前向实际执行的双轴迭代轮数。
+        """解析并校验本次前向实际执行的三轴迭代轮数。
 
         Args:
-            num_iterations: 可选截断迭代深度；为 ``None`` 时执行全部双轴块。
+            num_iterations: 可选截断迭代深度；为 ``None`` 时执行全部三轴块。
 
         Returns:
             合法的迭代执行轮数，范围在 ``[1, max_iterations]``。
@@ -806,7 +858,7 @@ class AxialRBLSTMReceiver(nn.Module):
         """从单轮主干隐状态经共享多任务读出头生成符号、比特 logits 与有效信道。
 
         Args:
-            state: 当前轮双轴块输出的逐层隐状态，形状 ``[B, L, S, K, d]``。
+            state: 当前轮三轴块输出的逐层隐状态，形状 ``[B, L, S, K, d]``。
             active_groups: 按调制阶数分组的活跃样本索引列表。
             inv_indices: 多调制批次顺序还原索引；单调制批次为 ``None``。
             valid_data_mask: 有效数据 RE 布尔掩码，形状 ``[B, S, K, L]``。
@@ -1010,7 +1062,7 @@ class AxialRBLSTMReceiver(nn.Module):
         num_iterations: int | None = None,
         return_all_iterations: bool | None = None,
     ) -> dict[str, Any]:
-        """执行端到端双轴 BiLSTM 联合信道估计、MIMO 均衡与软比特预测。
+        """执行端到端三轴 BiLSTM 联合信道估计、MIMO 均衡与软比特预测。
 
         Args:
             rx_grid: 接收频域资源网格，形状 ``[B, S, K, 2, 2]``（末维为 I/Q）。
@@ -1022,8 +1074,8 @@ class AxialRBLSTMReceiver(nn.Module):
             code_rate: 每样本目标码率，形状 ``[B]``。
             num_rbs: 每样本真实分配 RB 数，形状 ``[B]``（有效子载波为 ``12 * num_rbs``）。
             num_iterations: 可选截断迭代深度（``1..max_iterations``）；为 ``None`` 时
-                执行全部双轴 BiLSTM 块。推理期传入较小值可跳过后续块并直接读出。
-            return_all_iterations: 是否在每轮双轴块后均接入共享读出层并返回
+                执行全部三轴 BiLSTM 块。推理期传入较小值可跳过后续块并直接读出。
+            return_all_iterations: 是否在每轮三轴块后均接入共享读出层并返回
                 ``iteration_outputs`` 列表。为 ``None`` 时在训练模式且开启
                 ``deep_supervision`` 时自动启用，评估/推理模式下关闭以节省读出开销。
 
@@ -1034,7 +1086,7 @@ class AxialRBLSTMReceiver(nn.Module):
             - ``log_symbol_var``: 符号对数不确定度 ``[B, S, K, 2]``；
             - ``refined_channel``: 恢复 RMS 尺度后的有效信道估计 ``[B, S, K, 2, 2, 2]``；
             - ``iteration_outputs``（仅在收集全轮读出时提供）: 长度为执行轮数的列表，
-              第 ``t-1`` 项为第 ``t`` 轮双轴块后经共享读出层得到的四项输出字典。
+              第 ``t-1`` 项为第 ``t`` 轮三轴块后经共享读出层得到的四项输出字典。
 
         Raises:
             ValueError: 输入维度、掩码重叠、子载波非 12 倍数、RB 越界、调制非法或
@@ -1243,7 +1295,7 @@ class AxialRBLSTMReceiver(nn.Module):
         )
 
         valid_data_mask = data_bool & active_grid_mask[..., None]
-        # 仅执行前 steps 个双轴块；深监督开启时每轮后接入共享读出层，推理截断时仅在末轮读出一次。
+        # 仅执行前 steps 个三轴块；深监督开启时每轮后接入共享读出层，推理截断时仅在末轮读出一次。
         iteration_outputs: list[dict[str, Tensor]] | None = [] if collect_all else None
         for block in self.blocks[:steps]:
             if self.gradient_checkpointing and self.training and state.requires_grad:

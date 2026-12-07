@@ -27,11 +27,12 @@ MATLAB 链路级 PDSCH 接收流程无缝协同。单个检查点即可覆盖多
 
 | 架构标识 (`architecture`) | CLI `--model` 可选值 | 内置预设配置 | 模型类与源码路径 | 默认配置参数量 | 核心骨干与特点 | 默认迭代轮次 | 交互式结构图 |
 | :--- | :--- | :--- | :--- | ---: | :--- | :---: | :--- |
-| `rb_axial_bilstm_v1`（默认主模型） | `bilstm`、`lstm`、`rb_axial_bilstm_v1` | `config/default_2x2.json` | `AxialRBLSTMReceiver` (`neural_rx_pytorch/lstm_receiver.py`) | 1,018,737 (1.019 M) | 全程零 2D 卷积：`AxialPilotPropagator` → 65ch 增强证据 → `TimeAxisBiLSTM` + RB 级 `FrequencyRBBiLSTM`（12 子载波打包）+ `PointwiseInterLayerBlock` | `num_blocks = 3`（可截断至 `1..3` 轮） | [doc/axial_rb_lstm_architecture.html](doc/axial_rb_lstm_architecture.html) |
+| `rb_axial_bilstm_v1`（默认主模型） | `bilstm`、`lstm`、`rb_axial_bilstm_v1` | `config/default_2x2.json` | `AxialRBLSTMReceiver` (`neural_rx_pytorch/lstm_receiver.py`) | 1,094,577 (1.095 M) | 全程零 2D 卷积三轴纯 BiLSTM：`AxialPilotPropagator` → 65ch 增强证据 → `TimeAxisBiLSTM` + RB 级 `FrequencyRBBiLSTM`（12 子载波打包）+ 逐 RE 空间层轴 `LayerAxisBiLSTM`（Bi-SIC） | `num_blocks = 3`（可截断至 `1..3` 轮） | [doc/axial_rb_lstm_architecture.html](doc/axial_rb_lstm_architecture.html) |
 | `joint_dmrs_cgnn_v1`（向后兼容模型） | `cgnn`、`cnn`、`joint_dmrs_cgnn_v1` | `config/joint_dmrs_cgnn_2x2.json` | `NeuralPDSCHReceiver` (`neural_rx_pytorch/model.py`) | 334,005 (0.334 M) | 深度可分离空洞 2D 卷积 CGNN：`PilotEncoder`（`d=1,2,4`）→ 63ch 增强证据 → `ReceiverIteration`（`d=1,2,4,1,2,4`） | `num_iterations = 6`（可截断至 `1..6` 轮） | [doc/joint_dmrs_cgnn_architecture.html](doc/joint_dmrs_cgnn_architecture.html) |
 
 ### 关键结构特性
 
+- **三轴解耦纯 BiLSTM 与空间层轴双向干扰消除（`LayerAxisBiLSTM`）**：每个 `AxialRBLSTMBlock` 依次沿时间符号轴（`TimeAxisBiLSTM`）、频域 RB 轴（`FrequencyRBBiLSTM`）与 MIMO 空间发送层轴（`LayerAxisBiLSTM`，`L = 2`）执行双向 LSTM 扫描；在每个 RE 上通过双线性分支免拼接融合当前层状态与 65 维固定增强证据，实现正/逆序门控串行干扰消除（Bi-SIC），且跨 RE 完全独立、零补零串扰。
 - **任意 RB 带宽自适应与零补零污染（`rb_axial_bilstm_v1`）**：采用固定尺度最近导频距离（`Δt/14`、`Δf/12`）、RB 内周期正余弦位置编码（`k mod 12`）、逐 RE `LayerNorm`、默认关闭 `use_num_rbs_condition` 防止过拟合离散 RB 档位，并结合 `pack_padded_sequence`（同 RB/同符号桶走数学等价的连续 cuDNN 快路径），确保混合 RB 批次的补零区域在前向与反传中严格隔离。
 - **逐轮共享读出深监督与推理深度自由截断（两种模型均支持）**：
   - **训练阶段**（默认 `model.deep_supervision = true`）：在每一轮迭代之后均接入**跨轮共享**的多任务读出头（`symbol_heads`、`bit_heads`、`channel_head`，**零新增参数**，保持检查点权重键兼容），返回顶层末轮输出及逐轮列表 `iteration_outputs`。
@@ -96,7 +97,7 @@ python inspect_dataset.py --data dataset_h5/*.h5 --output dataset_report.json
 在 CUDA 设备上启用动态 RB 配批时，训练启动前会自动执行一次无副作用的单步显存探测（`auto_vram_budget: true`、`vram_budget_fraction: 0.80`），按当前模型实测的 MB/RB 与可用显存自动钳位 `max_rbs_per_batch`（不修改模型权重与优化器状态）；若运行期仍触发 CUDA 显存溢出，`run_epoch` 会自动折半拆分为微批次并通过加权梯度累计完成当前步，同时在后续轮次自动下调采样器 RB 预算。
 
 ```bash
-# 训练默认双轴纯 BiLSTM 模型（rb_axial_bilstm_v1）
+# 训练默认三轴纯 BiLSTM 模型（rb_axial_bilstm_v1）
 python train.py --data dataset_h5/*.h5 --model bilstm --output-dir runs/rb_lstm_2x2 --device cuda
 
 # 训练空洞卷积 CGNN 模型（joint_dmrs_cgnn_v1）
@@ -143,7 +144,7 @@ python train.py --data dataset_h5 --output-dir runs/rb_lstm_2x2 \
 全深度评估验证集 / 测试集。可通过 `--model`（`bilstm` 或 `cgnn`）显式指定并校验待评估的模型架构；未传 `--config` 时会自动读取 `--checkpoint` 中保存的完整训练配置：
 
 ```bash
-# 评估双轴纯 BiLSTM 检查点
+# 评估三轴纯 BiLSTM 检查点
 python validate.py --data dataset_h5 \
   --model bilstm \
   --checkpoint runs/rb_lstm_2x2/best.pt \

@@ -26,6 +26,7 @@ from neural_rx_pytorch.lstm_receiver import (
     AXIAL_RBLSTM_ARCHITECTURE,
     AxialRBLSTMReceiver,
     FrequencyRBBiLSTM,
+    LayerAxisBiLSTM,
 )
 from neural_rx_pytorch.metrics import masked_ber
 from neural_rx_pytorch.model import NeuralPDSCHReceiver
@@ -295,6 +296,9 @@ class ReceiverSmokeTest(unittest.TestCase):
         self.assertFalse(hasattr(model, "input_encoder"))
         self.assertFalse(
             any(isinstance(module, torch.nn.Conv2d) for module in model.modules())
+        )
+        self.assertTrue(
+            all(isinstance(block.layer_bilstm, LayerAxisBiLSTM) for block in model.blocks)
         )
         model.eval()
 
@@ -1504,6 +1508,8 @@ class ReceiverSmokeTest(unittest.TestCase):
         self.assertEqual(adapted_to_cgnn["hidden_channels"], 8)
         self.assertFalse(adapted_to_cgnn["deep_supervision"])
         self.assertNotIn("num_blocks", adapted_to_cgnn)
+        self.assertNotIn("layer_lstm_hidden", adapted_to_cgnn)
+        self.assertNotIn("layer_lstm_layers", adapted_to_cgnn)
         self.assertIsInstance(build_receiver(adapted_to_cgnn), NeuralPDSCHReceiver)
 
         # 反向从 CGNN 配置切回 BiLSTM 时应剔除 num_iterations 并补齐 BiLSTM 专有键。
@@ -1512,9 +1518,84 @@ class ReceiverSmokeTest(unittest.TestCase):
         self.assertEqual(adapted_to_bilstm["max_bits_per_symbol"], 4)
         self.assertEqual(adapted_to_bilstm["supported_qm"], [2, 4])
         self.assertEqual(adapted_to_bilstm["hidden_channels"], 8)
+        self.assertEqual(adapted_to_bilstm["layer_lstm_hidden"], 48)
+        self.assertEqual(adapted_to_bilstm["layer_lstm_layers"], 1)
         self.assertFalse(adapted_to_bilstm["deep_supervision"])
         self.assertNotIn("num_iterations", adapted_to_bilstm)
         self.assertIsInstance(build_receiver(adapted_to_bilstm), AxialRBLSTMReceiver)
+
+    def test_layer_axis_bilstm_bidirectional_coupling_chunking_and_re_isolation(self) -> None:
+        """验证层轴 BiLSTM 的双向跨层耦合、跨 RE 严格无串扰以及大批次分块数学等价性。"""
+        import neural_rx_pytorch.lstm_receiver as lstm_mod
+
+        torch.manual_seed(314)
+        block = LayerAxisBiLSTM(
+            hidden_channels=8,
+            evidence_channels=10,
+            lstm_hidden=6,
+            lstm_layers=1,
+        )
+        block.eval()
+
+        batch_size, layers, symbols, subcarriers = 2, 2, 3, 4
+        state = torch.randn(batch_size, layers, symbols, subcarriers, 8)
+        evidence = torch.randn(batch_size, layers, symbols, subcarriers, 10)
+        active_mask = torch.ones(batch_size, 1, symbols, subcarriers, 1)
+        active_mask[0, :, 2:, :] = 0.0
+        active_mask[1, :, :, 3:] = 0.0
+        state_masked = state * active_mask
+        evidence_masked = evidence * active_mask
+
+        with torch.no_grad():
+            base_out = block(state_masked, evidence_masked, active_mask)
+
+            # 1. 验证同一 RE 上的双向跨层耦合：扰动层 1 必须影响层 0（反向分支），扰动层 0 必须影响层 1（前向分支），
+            #    且扰动仅局限于当前 RE (b=0, s=1, k=2)，绝不串扰其他 RE（需使用非均匀扰动向量，避免被 LayerNorm 消去常数均值偏移）。
+            direction_vec = torch.linspace(-3.0, 3.0, 8)
+            perturbed_l1 = state_masked.clone()
+            perturbed_l1[0, 1, 1, 2] += direction_vec
+            out_l1 = block(perturbed_l1, evidence_masked, active_mask)
+            self.assertGreater(
+                float((out_l1[0, 0, 1, 2] - base_out[0, 0, 1, 2]).abs().max()), 1e-4
+            )
+            diff_other_re = (out_l1 - base_out).abs().clone()
+            diff_other_re[0, :, 1, 2] = 0.0
+            self.assertEqual(float(diff_other_re.max()), 0.0)
+
+            perturbed_l0 = state_masked.clone()
+            perturbed_l0[0, 0, 1, 2] -= direction_vec
+            out_l0 = block(perturbed_l0, evidence_masked, active_mask)
+            self.assertGreater(
+                float((out_l0[0, 1, 1, 2] - base_out[0, 1, 1, 2]).abs().max()), 1e-4
+            )
+
+            # 2. 验证补零 RE 输出严格为零。
+            self.assertEqual(float(base_out[0, :, 2:, :].abs().max()), 0.0)
+            self.assertEqual(float(base_out[1, :, :, 3:].abs().max()), 0.0)
+
+        # 3. 验证 MAX_CUDNN_LSTM_BATCH 分块执行与单次整批执行在前向与反传上数学严格等价。
+        s_full = state_masked.detach().clone().requires_grad_(True)
+        e_full = evidence_masked.detach().clone().requires_grad_(True)
+        out_unchunked = block(s_full, e_full, active_mask)
+        out_unchunked.square().mean().backward()
+        grad_s_unchunked = s_full.grad.detach().clone()
+        grad_e_unchunked = e_full.grad.detach().clone()
+        grad_params_unchunked = [p.grad.detach().clone() for p in block.parameters()]
+
+        block.zero_grad(set_to_none=True)
+        s_chunk = state_masked.detach().clone().requires_grad_(True)
+        e_chunk = evidence_masked.detach().clone().requires_grad_(True)
+        with patch.object(lstm_mod, "MAX_CUDNN_LSTM_BATCH", 5):
+            out_chunked = block(s_chunk, e_chunk, active_mask)
+            out_chunked.square().mean().backward()
+
+        torch.testing.assert_close(out_unchunked, out_chunked, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(grad_s_unchunked, s_chunk.grad, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(grad_e_unchunked, e_chunk.grad, atol=1e-6, rtol=1e-6)
+        for expected_g, actual_p in zip(grad_params_unchunked, block.parameters()):
+            torch.testing.assert_close(expected_g, actual_p.grad, atol=1e-6, rtol=1e-6)
+        self.assertEqual(float(s_chunk.grad[0, :, 2:, :].abs().max()), 0.0)
+        self.assertEqual(float(e_chunk.grad[0, :, 2:, :].abs().max()), 0.0)
 
     def test_cli_model_selection_switch_for_train_and_eval(self) -> None:
         """验证 train/validate/export/infer/count_model_params 的 --model 开关与检查点校验。"""

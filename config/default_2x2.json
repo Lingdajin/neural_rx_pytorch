@@ -15,6 +15,8 @@
     "rb_subcarrier_dim": 16,
     "rb_lstm_hidden": 80,
     "rb_lstm_layers": 1,
+    "layer_lstm_hidden": 48,
+    "layer_lstm_layers": 1,
     "max_num_rbs": 275,
     "supported_qm": [2, 4, 6, 8, 10],
     "use_num_rbs_condition": false,
