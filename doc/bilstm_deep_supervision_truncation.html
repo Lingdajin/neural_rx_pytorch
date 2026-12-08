@@ -1,0 +1,1475 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BiLSTM 逐轮深监督与推理深度截断机制</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f4f7fb;
+    --surface: #ffffff;
+    --surface-subtle: #f8fafc;
+    --canvas-bg: #fafbfd;
+    --canvas-dot: rgba(148, 163, 184, 0.28);
+    --border: #e2e8f0;
+    --fg: #0f172a;
+    --fg-sub: #334155;
+    --fg-muted: #64748b;
+    --badge-bg: #eef2f6;
+
+    /* 6-Role Semantic Palette + Gradient Rose */
+    --io-fill: #f0f9ff;       --io-edge: #7dd3fc;       --io-accent: #0284c7;       --io-chip: rgba(2, 132, 199, 0.10);
+    --prep-fill: #f0fdfa;     --prep-edge: #5eead4;     --prep-accent: #0d9488;     --prep-chip: rgba(13, 148, 136, 0.10);
+    --comp-fill: #eef2ff;     --comp-edge: #a5b4fc;     --comp-accent: #4f46e5;     --comp-chip: rgba(79, 70, 229, 0.10);
+    --gate-fill: #fffbeb;     --gate-edge: #fcd34d;     --gate-accent: #d97706;     --gate-chip: rgba(217, 119, 6, 0.11);
+    --route-fill: #f5f3ff;    --route-edge: #c4b5fd;    --route-accent: #7c3aed;    --route-chip: rgba(124, 58, 237, 0.10);
+    --grad-fill: #fff1f2;     --grad-edge: #fda4af;     --grad-accent: #e11d48;     --grad-chip: rgba(225, 29, 72, 0.10);
+
+    --cont-fill: rgba(241, 245, 249, 0.80); --cont-edge: #94a3b8; --cont-badge: #334155;
+    --sub-fill: rgba(255, 255, 255, 0.92);  --sub-edge: #cbd5e1;  --sub-badge: #475569;
+    --pill-fill: #e0f2fe;     --pill-edge: #38bdf8;     --pill-fg: #0369a1;
+    --loop-pill-fill: #eef2ff; --loop-pill-edge: #818cf8; --loop-pill-fg: #3730a3;
+    --skip-fill: #f1f5f9;     --skip-edge: #cbd5e1;     --skip-fg: #64748b;
+
+    --wire-main: #64748b;
+    --wire-evi: #0284c7;
+    --wire-loop: #4f46e5;
+    --wire-grad: #e11d48;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #090e1a;
+      --surface: #111827;
+      --surface-subtle: #162032;
+      --canvas-bg: #0d1526;
+      --canvas-dot: rgba(148, 163, 184, 0.18);
+      --border: #263349;
+      --fg: #f1f5f9;
+      --fg-sub: #cbd5e1;
+      --fg-muted: #94a3b8;
+      --badge-bg: #1e293b;
+
+      --io-fill: #0f2537;       --io-edge: #38bdf8;       --io-accent: #38bdf8;       --io-chip: rgba(56, 189, 248, 0.14);
+      --prep-fill: #0f2928;     --prep-edge: #2dd4bf;     --prep-accent: #2dd4bf;     --prep-chip: rgba(45, 212, 191, 0.14);
+      --comp-fill: #1b2042;     --comp-edge: #818cf8;     --comp-accent: #818cf8;     --comp-chip: rgba(129, 140, 248, 0.16);
+      --gate-fill: #2b210f;     --gate-edge: #fbbf24;     --gate-accent: #fbbf24;     --gate-chip: rgba(251, 191, 36, 0.14);
+      --route-fill: #241b3d;    --route-edge: #a78bfa;    --route-accent: #a78bfa;    --route-chip: rgba(167, 139, 250, 0.16);
+      --grad-fill: #31121d;     --grad-edge: #fb7185;     --grad-accent: #fb7185;     --grad-chip: rgba(251, 113, 133, 0.16);
+
+      --cont-fill: rgba(17, 28, 46, 0.84);   --cont-edge: #475569; --cont-badge: #475569;
+      --sub-fill: rgba(22, 34, 56, 0.92);    --sub-edge: #334155;  --sub-badge: #334155;
+      --pill-fill: #0f2d42;     --pill-edge: #38bdf8;     --pill-fg: #7dd3fc;
+      --loop-pill-fill: #1e234a; --loop-pill-edge: #818cf8; --loop-pill-fg: #c7d2fe;
+      --skip-fill: #162032;     --skip-edge: #334155;     --skip-fg: #94a3b8;
+
+      --wire-main: #94a3b8;
+      --wire-evi: #38bdf8;
+      --wire-loop: #818cf8;
+      --wire-grad: #fb7185;
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --bg: #090e1a;
+    --surface: #111827;
+    --surface-subtle: #162032;
+    --canvas-bg: #0d1526;
+    --canvas-dot: rgba(148, 163, 184, 0.18);
+    --border: #263349;
+    --fg: #f1f5f9;
+    --fg-sub: #cbd5e1;
+    --fg-muted: #94a3b8;
+    --badge-bg: #1e293b;
+
+    --io-fill: #0f2537;       --io-edge: #38bdf8;       --io-accent: #38bdf8;       --io-chip: rgba(56, 189, 248, 0.14);
+    --prep-fill: #0f2928;     --prep-edge: #2dd4bf;     --prep-accent: #2dd4bf;     --prep-chip: rgba(45, 212, 191, 0.14);
+    --comp-fill: #1b2042;     --comp-edge: #818cf8;     --comp-accent: #818cf8;     --comp-chip: rgba(129, 140, 248, 0.16);
+    --gate-fill: #2b210f;     --gate-edge: #fbbf24;     --gate-accent: #fbbf24;     --gate-chip: rgba(251, 191, 36, 0.14);
+    --route-fill: #241b3d;    --route-edge: #a78bfa;    --route-accent: #a78bfa;    --route-chip: rgba(167, 139, 250, 0.16);
+    --grad-fill: #31121d;     --grad-edge: #fb7185;     --grad-accent: #fb7185;     --grad-chip: rgba(251, 113, 133, 0.16);
+
+    --cont-fill: rgba(17, 28, 46, 0.84);   --cont-edge: #475569; --cont-badge: #475569;
+    --sub-fill: rgba(22, 34, 56, 0.92);    --sub-edge: #334155;  --sub-badge: #334155;
+    --pill-fill: #0f2d42;     --pill-edge: #38bdf8;     --pill-fg: #7dd3fc;
+    --loop-pill-fill: #1e234a; --loop-pill-edge: #818cf8; --loop-pill-fg: #c7d2fe;
+    --skip-fill: #162032;     --skip-edge: #334155;     --skip-fg: #94a3b8;
+
+    --wire-main: #94a3b8;
+    --wire-evi: #38bdf8;
+    --wire-loop: #818cf8;
+    --wire-grad: #fb7185;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    line-height: 1.5;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .page {
+    max-width: 1520px;
+    margin: 0 auto;
+    padding: 20px 24px 36px;
+    display: grid;
+    gap: 16px;
+  }
+
+  .header {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 16px 20px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+  }
+
+  .title-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 4px;
+  }
+
+  .title-block h1 {
+    margin: 0;
+    font-size: 1.24rem;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+
+  .arch-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 9px;
+    border-radius: 6px;
+    background: var(--comp-fill);
+    border: 1px solid var(--comp-edge);
+    color: var(--comp-accent);
+    font-size: 0.78rem;
+    font-weight: 700;
+  }
+
+  .title-block p {
+    margin: 0;
+    font-size: 0.85rem;
+    color: var(--fg-muted);
+  }
+
+  .badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+    margin-top: 9px;
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 10px;
+    border-radius: 999px;
+    background: var(--badge-bg);
+    color: var(--fg-sub);
+    font-size: 0.75rem;
+    font-weight: 600;
+  }
+
+  .mono {
+    font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace;
+  }
+
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+
+  .seg-group {
+    display: inline-flex;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+    background: var(--surface-subtle);
+  }
+
+  .seg-btn, .btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--fg-sub);
+    padding: 6px 11px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+  }
+
+  .seg-btn + .seg-btn { border-left: 1px solid var(--border); }
+  .seg-btn.active {
+    background: var(--comp-fill);
+    color: var(--comp-accent);
+  }
+  .seg-btn:hover:not(.active) { background: var(--badge-bg); }
+
+  .btn {
+    border: 1px solid var(--border);
+    background: var(--surface-subtle);
+    color: var(--fg);
+    border-radius: 8px;
+    padding: 6px 12px;
+  }
+  .btn:hover { border-color: var(--comp-accent); color: var(--comp-accent); }
+  .btn.active-toggle {
+    background: var(--grad-fill);
+    border-color: var(--grad-edge);
+    color: var(--grad-accent);
+  }
+
+  .mode-bar {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px 16px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .mode-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+
+  .mode-tab {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--surface-subtle);
+    color: var(--fg-sub);
+    border-radius: 9px;
+    padding: 7px 14px;
+    font-size: 0.82rem;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .mode-tab:hover { border-color: var(--comp-accent); color: var(--fg); }
+  .mode-tab.active[data-mode="train"] {
+    background: var(--prep-fill);
+    border-color: var(--prep-accent);
+    color: var(--prep-accent);
+  }
+  .mode-tab.active:not([data-mode="train"]) {
+    background: var(--comp-fill);
+    border-color: var(--comp-accent);
+    color: var(--comp-accent);
+  }
+
+  .mode-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+  }
+
+  .metric-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 8px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    font-size: 0.77rem;
+    color: var(--fg-sub);
+  }
+  .metric-pill strong { color: var(--fg); }
+
+  .diagram-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    overflow: hidden;
+  }
+
+  .legend-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 18px;
+    padding: 10px 16px;
+    background: var(--surface-subtle);
+    border-bottom: 1px solid var(--border);
+    font-size: 0.76rem;
+    color: var(--fg-sub);
+  }
+
+  .legend-items {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 16px;
+  }
+
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+  }
+
+  .swatch {
+    width: 14px;
+    height: 11px;
+    border-radius: 3px;
+    border: 1.5px solid transparent;
+    display: inline-block;
+  }
+  .swatch.io { background: var(--io-fill); border-color: var(--io-accent); }
+  .swatch.prep { background: var(--prep-fill); border-color: var(--prep-accent); }
+  .swatch.comp { background: var(--comp-fill); border-color: var(--comp-accent); }
+  .swatch.gate { background: var(--gate-fill); border-color: var(--gate-accent); }
+  .swatch.grad { background: var(--grad-fill); border-color: var(--grad-accent); }
+
+  .wire-sample {
+    width: 22px;
+    height: 2px;
+    display: inline-block;
+    border-radius: 2px;
+  }
+  .wire-sample.main { background: var(--wire-main); }
+  .wire-sample.evi { border-top: 2px dashed var(--wire-evi); height: 0; }
+  .wire-sample.grad { border-top: 2px dashed var(--wire-grad); height: 0; }
+
+  .hover-hint {
+    font-size: 0.75rem;
+    color: var(--fg-muted);
+  }
+
+  .diagram-scroll {
+    padding: 12px;
+    overflow: auto;
+  }
+
+  .diagram-stage {
+    transform-origin: top left;
+    transition: width 0.15s ease;
+    width: 100%;
+    min-width: 980px;
+  }
+
+  svg#arch-svg {
+    width: 100%;
+    height: auto;
+    display: block;
+    user-select: text;
+  }
+
+  .meta-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(400px, 1fr));
+    gap: 14px;
+  }
+
+  .meta-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+  }
+
+  .meta-card h2 {
+    margin: 0 0 10px;
+    font-size: 0.95rem;
+    font-weight: 700;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.81rem;
+  }
+
+  th, td {
+    text-align: left;
+    padding: 7px 8px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+
+  th {
+    color: var(--fg-muted);
+    font-weight: 600;
+    font-size: 0.76rem;
+    background: var(--surface-subtle);
+  }
+
+  tr:last-child td { border-bottom: none; }
+  tr.row-active td { background: var(--comp-chip); }
+
+  .pct-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 112px;
+  }
+
+  .pct-bar-bg {
+    flex: 1;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--badge-bg);
+    overflow: hidden;
+  }
+
+  .pct-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--comp-accent);
+  }
+
+  .pct-text {
+    min-width: 44px;
+    text-align: right;
+    color: var(--fg-sub);
+  }
+</style>
+</head>
+<body>
+<main class="page">
+  <section class="header">
+    <div class="title-block">
+      <div class="title-row">
+        <h1>BiLSTM 逐轮深监督与推理深度截断机制</h1>
+        <span class="arch-pill mono">rb_axial_bilstm_v1</span>
+      </div>
+      <p>单次训练在每轮 AxialRBLSTMBlock 后接入共享读出层并累加全轮多任务损失；推理阶段仅通过 <code>num_iterations</code> 自由截断深度并跳过后续块。</p>
+      <div class="badges">
+        <span class="badge">总参数量 1,094,577 (1.095 M)</span>
+        <span class="badge">共享读出头 50,353 参数 · 深监督零新增参数</span>
+        <span class="badge">训练累加 L<sub>total</sub> = Σ<sub>t=1..3</sub> L<sup>(t)</sup></span>
+        <span class="badge">推理截断 k ∈ {1, 2, 3} · 按算力/SNR 弹性部署</span>
+      </div>
+    </div>
+    <div class="toolbar">
+      <div class="seg-group" role="group" aria-label="主题切换">
+        <button class="seg-btn active" type="button" data-theme-set="auto">自动</button>
+        <button class="seg-btn" type="button" data-theme-set="light">浅色</button>
+        <button class="seg-btn" type="button" data-theme-set="dark">深色</button>
+      </div>
+      <div class="seg-group" role="group" aria-label="视图缩放">
+        <button class="seg-btn" type="button" id="zoom-out">缩小</button>
+        <button class="seg-btn active" type="button" id="zoom-fit">适应</button>
+        <button class="seg-btn" type="button" id="zoom-100">100%</button>
+        <button class="seg-btn" type="button" id="zoom-in">放大</button>
+      </div>
+      <button class="btn" type="button" id="download-svg">导出 SVG</button>
+    </div>
+  </section>
+
+  <section class="mode-bar" aria-label="阶段与截断深度切换">
+    <div class="mode-tabs">
+      <button class="mode-tab active" type="button" data-mode="train">
+        <span>训练期 · 逐轮深监督 (T=3)</span>
+      </button>
+      <button class="mode-tab" type="button" data-mode="infer1">
+        <span>推理截断 k = 1</span>
+      </button>
+      <button class="mode-tab" type="button" data-mode="infer2">
+        <span>推理截断 k = 2</span>
+      </button>
+      <button class="mode-tab" type="button" data-mode="infer3">
+        <span>推理全深 k = 3</span>
+      </button>
+      <button class="btn active-toggle" type="button" id="toggle-grad" title="显示或隐藏训练反向梯度流">显示反向梯度流</button>
+    </div>
+    <div class="mode-metrics" id="mode-metrics">
+      <span class="metric-pill">执行块: <strong id="m-blocks">3 / 3</strong></span>
+      <span class="metric-pill">读出次数: <strong id="m-readouts">3 次（全轮）</strong></span>
+      <span class="metric-pill">激活参数: <strong id="m-params">1,094,577 (100.0%)</strong></span>
+      <span class="metric-pill mono" id="m-cli">deep_supervision=True, reduction="sum"</span>
+    </div>
+  </section>
+
+  <section class="diagram-card">
+    <div class="legend-bar">
+      <div class="legend-items">
+        <span class="legend-item"><span class="swatch io"></span>输入 / 读出输出</span>
+        <span class="legend-item"><span class="swatch prep"></span>损失累加 / 训练监督</span>
+        <span class="legend-item"><span class="swatch comp"></span>BiLSTM 迭代计算</span>
+        <span class="legend-item"><span class="swatch gate"></span>共享读出调度 / 截断出口</span>
+        <span class="legend-item"><span class="swatch grad"></span>反向梯度锚定</span>
+        <span class="legend-item"><span class="wire-sample main"></span>前向状态流</span>
+        <span class="legend-item"><span class="wire-sample evi"></span>固定证据复用 (65ch)</span>
+        <span class="legend-item"><span class="wire-sample grad"></span>跨轮梯度反传</span>
+      </div>
+      <span class="hover-hint" id="hover-status">切换上方模式可查看训练累加与推理 k=1/2/3 截断路径</span>
+    </div>
+    <div class="diagram-scroll">
+      <div class="diagram-stage" id="diagram-stage">
+        <svg id="arch-svg" class="svg-root" viewBox="0 0 1480 885" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="BiLSTM 逐轮深监督与推理深度截断可视化图">
+          <defs>
+            <style id="svg-inline-style">
+  .svg-root { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  .box-cont { fill: var(--cont-fill); stroke: var(--cont-edge); stroke-width: 1.4; stroke-dasharray: 6 4; }
+  .box-sub { fill: var(--sub-fill); stroke: var(--sub-edge); stroke-width: 1.25; stroke-dasharray: 4 3; }
+
+  .card-io { fill: var(--io-fill); stroke: var(--io-edge); stroke-width: 1.35; }
+  .acc-io { fill: var(--io-accent); }
+  .chip-io { fill: var(--io-chip); }
+
+  .card-prep { fill: var(--prep-fill); stroke: var(--prep-edge); stroke-width: 1.35; }
+  .acc-prep { fill: var(--prep-accent); }
+  .chip-prep { fill: var(--prep-chip); }
+
+  .card-comp { fill: var(--comp-fill); stroke: var(--comp-edge); stroke-width: 1.35; }
+  .acc-comp { fill: var(--comp-accent); }
+  .chip-comp { fill: var(--comp-chip); }
+
+  .card-gate { fill: var(--gate-fill); stroke: var(--gate-edge); stroke-width: 1.35; }
+  .acc-gate { fill: var(--gate-accent); }
+  .chip-gate { fill: var(--gate-chip); }
+
+  .card-route { fill: var(--route-fill); stroke: var(--route-edge); stroke-width: 1.35; }
+  .acc-route { fill: var(--route-accent); }
+  .chip-route { fill: var(--route-chip); }
+
+  .card-grad { fill: var(--grad-fill); stroke: var(--grad-edge); stroke-width: 1.35; }
+  .acc-grad { fill: var(--grad-accent); }
+  .chip-grad { fill: var(--grad-chip); }
+
+  .box-pill { fill: var(--pill-fill); stroke: var(--pill-edge); stroke-width: 1.25; }
+  .box-loop-pill { fill: var(--loop-pill-fill); stroke: var(--loop-pill-edge); stroke-width: 1.3; }
+  .box-skip-pill { fill: var(--skip-fill); stroke: var(--skip-edge); stroke-width: 1.2; }
+
+  .wire-main { fill: none; stroke: var(--wire-main); stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+  .wire-active { fill: none; stroke: var(--comp-accent); stroke-width: 2.35; stroke-linecap: round; stroke-linejoin: round; }
+  .wire-evi { fill: none; stroke: var(--wire-evi); stroke-width: 1.5; stroke-dasharray: 5 3; stroke-linecap: round; stroke-linejoin: round; }
+  .wire-grad { fill: none; stroke: var(--wire-grad); stroke-width: 1.75; stroke-dasharray: 5 3.5; stroke-linecap: round; stroke-linejoin: round; }
+  .wire-dim { fill: none; stroke: var(--wire-main); stroke-width: 1.3; stroke-dasharray: 4 4; opacity: 0.22; }
+
+  .dot-main { fill: var(--wire-main); stroke: var(--canvas-bg); stroke-width: 1.6; }
+  .dot-active { fill: var(--comp-accent); stroke: var(--canvas-bg); stroke-width: 1.6; }
+  .dot-evi { fill: var(--wire-evi); stroke: var(--canvas-bg); stroke-width: 1.6; }
+  .dot-grad { fill: var(--wire-grad); stroke: var(--canvas-bg); stroke-width: 1.6; }
+
+  .t-cont-title { fill: var(--fg); font-size: 12.6px; font-weight: 700; }
+  .t-sub-title { fill: var(--fg-sub); font-size: 11.6px; font-weight: 700; }
+  .t-badge-num { fill: #ffffff; font-size: 11px; font-weight: 700; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .t-node { fill: var(--fg); font-size: 12px; font-weight: 700; }
+  .t-sub { fill: var(--fg-sub); font-size: 10.4px; font-weight: 500; }
+  .t-mono { fill: var(--fg); font-size: 10.2px; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .t-tag { font-size: 9px; font-weight: 700; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .t-pill { fill: var(--pill-fg); font-size: 10.6px; font-weight: 700; }
+  .t-loop-pill { fill: var(--loop-pill-fg); font-size: 10.6px; font-weight: 700; }
+  .t-skip-pill { fill: var(--skip-fg); font-size: 10px; font-weight: 700; }
+  .t-note { fill: var(--fg-muted); font-size: 10.8px; font-weight: 500; }
+
+  .is-dimmed { opacity: 0.22; transition: opacity 0.2s ease; }
+  .is-lit { opacity: 1; transition: opacity 0.2s ease; }
+  .is-hidden { display: none; }
+
+  .node-card { transition: opacity 0.18s ease; }
+  svg.dim-others .node-card { opacity: 0.45; }
+  svg.dim-others .node-card.is-hot { opacity: 1; }
+  svg.dim-others .is-dimmed { opacity: 0.16; }
+</style>
+            <pattern id="dot-grid" width="20" height="20" patternUnits="userSpaceOnUse">
+              <circle cx="10" cy="10" r="1" fill="var(--canvas-dot)" />
+            </pattern>
+            <filter id="card-shadow" x="-4%" y="-6%" width="108%" height="118%">
+              <feDropShadow dx="0" dy="2" stdDeviation="2.4" flood-color="#0f172a" flood-opacity="0.07" />
+            </filter>
+            <marker id="arrow-main" viewBox="0 0 10 10" refX="8.8" refY="5" markerWidth="6.2" markerHeight="6.2" orient="auto-start-reverse">
+              <path d="M 0 1.4 L 9 5 L 0 8.6 z" fill="var(--wire-main)" />
+            </marker>
+            <marker id="arrow-active" viewBox="0 0 10 10" refX="8.8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1.4 L 9 5 L 0 8.6 z" fill="var(--comp-accent)" />
+            </marker>
+            <marker id="arrow-evi" viewBox="0 0 10 10" refX="8.8" refY="5" markerWidth="6.2" markerHeight="6.2" orient="auto-start-reverse">
+              <path d="M 0 1.4 L 9 5 L 0 8.6 z" fill="var(--wire-evi)" />
+            </marker>
+            <marker id="arrow-grad" viewBox="0 0 10 10" refX="8.8" refY="5" markerWidth="6.2" markerHeight="6.2" orient="auto-start-reverse">
+              <path d="M 0 1.4 L 9 5 L 0 8.6 z" fill="var(--wire-grad)" />
+            </marker>
+          </defs>
+
+          <!-- Background -->
+          <rect width="1480" height="885" rx="12" fill="var(--canvas-bg)" />
+          <rect width="1480" height="885" rx="12" fill="url(#dot-grid)" />
+
+          <!-- Top Stage Headers -->
+          <g id="stage-headers">
+            <rect class="box-sub" x="32" y="18" width="232" height="32" rx="8" />
+            <circle cx="52" cy="34" r="9.5" fill="var(--cont-badge)" />
+            <text class="t-badge-num" x="52" y="37.8" text-anchor="middle">0</text>
+            <text class="t-sub-title" x="70" y="38.2">前置编码与状态初始化</text>
+
+            <rect class="box-sub" x="316" y="18" width="304" height="32" rx="8" />
+            <circle cx="336" cy="34" r="9.5" fill="var(--comp-accent)" />
+            <text class="t-badge-num" x="336" y="37.8" text-anchor="middle">1</text>
+            <text class="t-sub-title" x="354" y="38.2">第 1 轮迭代 · blocks[0]</text>
+            <text class="t-mono" x="606" y="38" text-anchor="end" fill="var(--fg-muted)">307,008 params</text>
+
+            <rect class="box-sub" x="688" y="18" width="304" height="32" rx="8" />
+            <circle cx="708" cy="34" r="9.5" fill="var(--comp-accent)" />
+            <text class="t-badge-num" x="708" y="37.8" text-anchor="middle">2</text>
+            <text class="t-sub-title" x="726" y="38.2">第 2 轮迭代 · blocks[1]</text>
+            <text class="t-mono" x="978" y="38" text-anchor="end" fill="var(--fg-muted)">307,008 params</text>
+
+            <rect class="box-sub" x="1060" y="18" width="304" height="32" rx="8" />
+            <circle cx="1080" cy="34" r="9.5" fill="var(--comp-accent)" />
+            <text class="t-badge-num" x="1080" y="37.8" text-anchor="middle">3</text>
+            <text class="t-sub-title" x="1098" y="38.2">第 3 轮迭代 · blocks[2]</text>
+            <text class="t-mono" x="1350" y="38" text-anchor="end" fill="var(--fg-muted)">307,008 params</text>
+          </g>
+
+          <!-- Fixed Evidence Bus (y = 76) -->
+          <g id="evidence-bus">
+            <path class="wire-evi" d="M 252 244 L 276 244 Q 282 244 282 238 L 282 82 Q 282 76 288 76 L 1338 76 Q 1344 76 1344 82 L 1344 316 Q 1344 322 1338 322 L 1326 322" marker-end="url(#arrow-evi)" />
+            <path id="evi-drop-1" class="wire-evi" d="M 600 76 L 600 316 Q 600 322 594 322 L 582 322" marker-end="url(#arrow-evi)" />
+            <circle class="dot-evi" cx="600" cy="76" r="3.2" />
+            <path id="evi-drop-2" class="wire-evi" d="M 972 76 L 972 316 Q 972 322 966 322 L 954 322" marker-end="url(#arrow-evi)" />
+            <circle class="dot-evi" cx="972" cy="76" r="3.2" />
+
+            <rect class="box-pill" x="618" y="64" width="336" height="24" rx="12" filter="url(#card-shadow)" />
+            <text class="t-pill" x="786" y="79.5" text-anchor="middle">固定增强证据 evidence [B, 2, S, K, 65]（单次生成 · 跨块复用）</text>
+          </g>
+
+          <!-- Column 0: Front-End -->
+          <g id="frontend-group" class="is-lit">
+            <rect class="box-cont" x="32" y="108" width="232" height="282" rx="13" />
+            <text class="t-cont-title" x="48" y="130">输入编码与初始隐状态</text>
+
+            <g class="node-card" data-tip="8 项前向输入：严禁传入 channel_est / ideal_channel / traditional_eq">
+              <defs><clipPath id="clip_fe_in"><rect x="44" y="144" width="208" height="48" rx="9" /></clipPath></defs>
+              <rect class="card-io" x="44" y="144" width="208" height="48" rx="9" filter="url(#card-shadow)" />
+              <rect class="acc-io" x="44" y="144" width="4" height="48" clip-path="url(#clip_fe_in)" />
+              <text class="t-node" x="148" y="164" text-anchor="middle">8 项物理输入 (无 CSI 泄露)</text>
+              <text class="t-mono" x="148" y="182" text-anchor="middle">rx, dmrs, n0, masks, qm, rate, rbs</text>
+            </g>
+
+            <path class="wire-main" d="M 148 192 L 148 206" marker-end="url(#arrow-main)" />
+
+            <g class="node-card" data-tip="RMS 归一化 + 条件 MLP (320) + AxialPilotPropagator (79,680) 拼接为 65ch 固定证据">
+              <defs><clipPath id="clip_fe_pilot"><rect x="44" y="206" width="208" height="76" rx="9" /></clipPath></defs>
+              <rect class="card-comp" x="44" y="206" width="208" height="76" rx="9" filter="url(#card-shadow)" />
+              <rect class="acc-comp" x="44" y="206" width="4" height="76" clip-path="url(#clip_fe_pilot)" />
+              <rect class="chip-comp" x="195" y="212" width="51" height="14" rx="4" />
+              <text class="t-tag" fill="var(--comp-accent)" x="220.5" y="222" text-anchor="middle">80,000 p</text>
+              <text class="t-node" x="132" y="226" text-anchor="middle">条件与导频双轴传播</text>
+              <text class="t-sub" x="148" y="246" text-anchor="middle">PilotPropagator(33→32) + Concat</text>
+              <rect class="chip-comp" x="62" y="256" width="172" height="18" rx="5" />
+              <text class="t-mono" x="148" y="268.5" text-anchor="middle">evidence [B, 2, S, K, 65]</text>
+            </g>
+
+            <path class="wire-main" d="M 148 282 L 148 296" marker-end="url(#arrow-main)" />
+
+            <g class="node-card" data-tip="state_inits[qm]：5 套按调制阶数稀疏路由的 StateInitializer (共 43,200 参数)">
+              <defs><clipPath id="clip_fe_init"><rect x="44" y="296" width="208" height="72" rx="9" /></clipPath></defs>
+              <rect class="card-route" x="44" y="296" width="208" height="72" rx="9" filter="url(#card-shadow)" />
+              <rect class="acc-route" x="44" y="296" width="4" height="72" clip-path="url(#clip_fe_init)" />
+              <rect class="chip-route" x="195" y="302" width="51" height="14" rx="4" />
+              <text class="t-tag" fill="var(--route-accent)" x="220.5" y="312" text-anchor="middle">43,200 p</text>
+              <text class="t-node" x="128" y="316" text-anchor="middle">稀疏状态初始化</text>
+              <text class="t-sub" x="148" y="335" text-anchor="middle">state_inits[qm] (65→64)</text>
+              <rect class="chip-route" x="64" y="343" width="168" height="18" rx="5" />
+              <text class="t-mono" x="148" y="355.5" text-anchor="middle">State<tspan baseline-shift="sub" font-size="78%">0</tspan> [B, 2, S, K, 64]</text>
+            </g>
+          </g>
+
+          <!-- Wire State_0 -> Block 1 -->
+          <path id="wire-s0" class="wire-active" d="M 148 368 L 148 377 Q 148 383 154 383 L 290 383 Q 296 383 296 377 L 296 182 Q 296 176 302 176 L 330 176" marker-end="url(#arrow-active)" />
+
+          <!-- ==================== ITERATION 1 ==================== -->
+          <g id="block-1" class="is-lit">
+            <rect class="box-cont" x="316" y="108" width="304" height="282" rx="13" />
+            <text class="t-cont-title" x="330" y="130">AxialRBLSTMBlock[0]</text>
+            <rect id="status-b1-bg" class="chip-prep" x="536" y="116" width="70" height="18" rx="5" />
+            <text id="status-b1-txt" class="t-tag" fill="var(--prep-accent)" x="571" y="128" text-anchor="middle">ACTIVE</text>
+
+            <g class="node-card" data-tip="时间轴 BiLSTM：沿 OFDM 符号轴 S 双向扫描并残差回加">
+              <defs><clipPath id="clip_b1_t"><rect x="330" y="148" width="252" height="56" rx="9" /></clipPath></defs>
+              <rect class="card-comp" x="330" y="148" width="252" height="56" rx="9" filter="url(#card-shadow)" />
+              <rect class="acc-comp" x="330" y="148" width="4" height="56" clip-path="url(#clip_b1_t)" />
+              <rect class="chip-comp" x="535" y="154" width="40" height="14" rx="4" />
+              <text class="t-tag" fill="var(--comp-accent)" x="555" y="164" text-anchor="middle">Time</text>
+              <text class="t-node" x="438" y="170" text-anchor="middle">TimeAxisBiLSTM</text>
+              <text class="t-sub" x="456" y="191" text-anchor="middle">64→48→BiLSTM(96)→64 · ×γ<tspan baseline-shift="sub" font-size="78%">t</tspan></text>
+            </g>
+            <path class="wire-main" d="M 456 204 L 456 218" marker-end="url(#arrow-main)" />
+
+            <g class="node-card" data-tip="频域 RB 级 BiLSTM：12 子载波打包成 RB Token，按真实 num_rbs 双向扫描">
+              <defs><clipPath id="clip_b1_f"><rect x="330" y="218" width="252" height="56" rx="9" /></clipPath></defs>
+              <rect class="card-comp" x="330" y="218" width="252" height="56" rx="9" filter="url(#card-shadow)" />
+              <rect class="acc-comp" x="330" y="218" width="4" height="56" clip-path="url(#clip_b1_f)" />
+              <rect class="chip-comp" x="525" y="224" width="50" height="14" rx="4" />
+              <text class="t-tag" fill="var(--comp-accent)" x="550" y="234" text-anchor="middle">Freq-RB</text>
+              <text class="t-node" x="434" y="240" text-anchor="middle">FrequencyRBBiLSTM</text>
+              <text class="t-sub" x="456" y="261" text-anchor="middle">12×16=192 · pack(num_rbs) · ×γ<tspan baseline-shift="sub" font-size="78%">f</tspan></text>
+            </g>
+            <path class="wire-main" d="M 456 274 L 456 288" marker-end="url(#arrow-main)" />
+
+            <g class="node-card" data-tip="空间层轴 BiLSTM：融合固定 65ch 证据完成正/逆序门控干扰消除 (Bi-SIC)">
+              <defs><clipPath id="clip_b1_l"><rect x="330" y="288" width="252" height="68" rx="9" /></clipPath></defs>
+              <rect class="card-gate" x="330" y="288" width="252" height="68" rx="9" filter="url(#card-shadow)" />
+              <rect class="acc-gate" x="330" y="288" width="4" height="68" clip-path="url(#clip_b1_l)" />
+              <rect class="chip-gate" x="530" y="294" width="45" height="14" rx="4" />
+              <text class="t-tag" fill="var(--gate-accent)" x="552.5" y="304" text-anchor="middle">Layer</text>
+              <text class="t-node" x="436" y="310" text-anchor="middle">LayerAxisBiLSTM (Bi-SIC)</text>
+              <text class="t-sub" x="456" y="328" text-anchor="middle">fuse(state, evidence[65ch]) · L=2</text>
+              <rect class="chip-gate" x="366" y="335" width="180" height="16" rx="4" />
+              <text class="t-mono" x="456" y="346" text-anchor="middle">State<tspan baseline-shift="sub" font-size="78%">1</tspan> [B, 2, S, K, 64]</text>
+            </g>
+          </g>
+
+          <!-- ==================== ITERATION 2 ==================== -->
+          <g id="block-2" class="is-lit">
+            <rect class="box-cont" x="688" y="108" width="304" height="282" rx="13" />
+            <text class="t-cont-title" x="702" y="130">AxialRBLSTMBlock[1]</text>
+            <rect id="status-b2-bg" class="chip-prep" x="908" y="116" width="70" height="18" rx="5" />
+            <text id="status-b2-txt" class="t-tag" fill="var(--prep-accent)" x="943" y="128" text-anchor="middle">ACTIVE</text>
+
+            <g class="node-card" data-tip="第 2 轮时间轴 BiLSTM（独立参数，精炼多普勒时域特征）">
+              <defs><clipPath id="clip_b2_t"><rect x="702" y="148" width="252" height="56" rx="9" /></clipPath></defs>
+              <rect class="card-comp" x="702" y="148" width="252" height="56" rx="9" filter="url(#card-shadow)" />
+              <rect class="acc-comp" x="702" y="148" width="4" height="56" clip-path="url(#clip_b2_t)" />
+              <rect class="chip-comp" x="907" y="154" width="40" height="14" rx="4" />
+              <text class="t-tag" fill="var(--comp-accent)" x="927" y="164" text-anchor="middle">Time</text>
+              <text class="t-node" x="810" y="170" text-anchor="middle">TimeAxisBiLSTM</text>
+              <text class="t-sub" x="828" y="191" text-anchor="middle">64→48→BiLSTM(96)→64 · ×γ<tspan baseline-shift="sub" font-size="78%">t</tspan></text>
+            </g>
+            <path class="wire-main" d="M 828 204 L 828 218" marker-end="url(#arrow-main)" />
+
+            <g class="node-card" data-tip="第 2 轮频域 RB 级 BiLSTM（独立参数，精炼跨 RB 频域相关）">
+              <defs><clipPath id="clip_b2_f"><rect x="702" y="218" width="252" height="56" rx="9" /></clipPath></defs>
+              <rect class="card-comp" x="702" y="218" width="252" height="56" rx="9" filter="url(#card-shadow)" />
+              <rect class="acc-comp" x="702" y="218" width="4" height="56" clip-path="url(#clip_b2_f)" />
+              <rect class="chip-comp" x="897" y="224" width="50" height="14" rx="4" />
+              <text class="t-tag" fill="var(--comp-accent)" x="922" y="234" text-anchor="middle">Freq-RB</text>
+              <text class="t-node" x="806" y="240" text-anchor="middle">FrequencyRBBiLSTM</text>
+              <text class="t-sub" x="828" y="261" text-anchor="middle">12×16=192 · pack(num_rbs) · ×γ<tspan baseline-shift="sub" font-size="78%">f</tspan></text>
+            </g>
+            <path class="wire-main" d="M 828 274 L 828 288" marker-end="url(#arrow-main)" />
+
+            <g class="node-card" data-tip="第 2 轮空间层轴 BiLSTM（再次注入 65ch 固定证据锚定数据一致性）">
+              <defs><clipPath id="clip_b2_l"><rect x="702" y="288" width="252" height="68" rx="9" /></clipPath></defs>
+              <rect class="card-gate" x="702" y="288" width="252" height="68" rx="9" filter="url(#card-shadow)" />
+              <rect class="acc-gate" x="702" y="288" width="4" height="68" clip-path="url(#clip_b2_l)" />
+              <rect class="chip-gate" x="902" y="294" width="45" height="14" rx="4" />
+              <text class="t-tag" fill="var(--gate-accent)" x="924.5" y="304" text-anchor="middle">Layer</text>
+              <text class="t-node" x="808" y="310" text-anchor="middle">LayerAxisBiLSTM (Bi-SIC)</text>
+              <text class="t-sub" x="828" y="328" text-anchor="middle">fuse(state, evidence[65ch]) · L=2</text>
+              <rect class="chip-gate" x="738" y="335" width="180" height="16" rx="4" />
+              <text class="t-mono" x="828" y="346" text-anchor="middle">State<tspan baseline-shift="sub" font-size="78%">2</tspan> [B, 2, S, K, 64]</text>
+            </g>
+          </g>
+
+          <!-- ==================== ITERATION 3 ==================== -->
+          <g id="block-3" class="is-lit">
+            <rect class="box-cont" x="1060" y="108" width="304" height="282" rx="13" />
+            <text class="t-cont-title" x="1074" y="130">AxialRBLSTMBlock[2]</text>
+            <rect id="status-b3-bg" class="chip-prep" x="1280" y="116" width="70" height="18" rx="5" />
+            <text id="status-b3-txt" class="t-tag" fill="var(--prep-accent)" x="1315" y="128" text-anchor="middle">ACTIVE</text>
+
+            <g class="node-card" data-tip="第 3 轮时间轴 BiLSTM（独立参数，高阶迭代深度）">
+              <defs><clipPath id="clip_b3_t"><rect x="1074" y="148" width="252" height="56" rx="9" /></clipPath></defs>
+              <rect class="card-comp" x="1074" y="148" width="252" height="56" rx="9" filter="url(#card-shadow)" />
+              <rect class="acc-comp" x="1074" y="148" width="4" height="56" clip-path="url(#clip_b3_t)" />
+              <rect class="chip-comp" x="1279" y="154" width="40" height="14" rx="4" />
+              <text class="t-tag" fill="var(--comp-accent)" x="1299" y="164" text-anchor="middle">Time</text>
+              <text class="t-node" x="1182" y="170" text-anchor="middle">TimeAxisBiLSTM</text>
+              <text class="t-sub" x="1200" y="191" text-anchor="middle">64→48→BiLSTM(96)→64 · ×γ<tspan baseline-shift="sub" font-size="78%">t</tspan></text>
+            </g>
+            <path class="wire-main" d="M 1200 204 L 1200 218" marker-end="url(#arrow-main)" />
+
+            <g class="node-card" data-tip="第 3 轮频域 RB 级 BiLSTM（独立参数）">
+              <defs><clipPath id="clip_b3_f"><rect x="1074" y="218" width="252" height="56" rx="9" /></clipPath></defs>
+              <rect class="card-comp" x="1074" y="218" width="252" height="56" rx="9" filter="url(#card-shadow)" />
+              <rect class="acc-comp" x="1074" y="218" width="4" height="56" clip-path="url(#clip_b3_f)" />
+              <rect class="chip-comp" x="1269" y="224" width="50" height="14" rx="4" />
+              <text class="t-tag" fill="var(--comp-accent)" x="1294" y="234" text-anchor="middle">Freq-RB</text>
+              <text class="t-node" x="1178" y="240" text-anchor="middle">FrequencyRBBiLSTM</text>
+              <text class="t-sub" x="1200" y="261" text-anchor="middle">12×16=192 · pack(num_rbs) · ×γ<tspan baseline-shift="sub" font-size="78%">f</tspan></text>
+            </g>
+            <path class="wire-main" d="M 1200 274 L 1200 288" marker-end="url(#arrow-main)" />
+
+            <g class="node-card" data-tip="第 3 轮空间层轴 BiLSTM（最终轮层间干扰消除与证据锚定）">
+              <defs><clipPath id="clip_b3_l"><rect x="1074" y="288" width="252" height="68" rx="9" /></clipPath></defs>
+              <rect class="card-gate" x="1074" y="288" width="252" height="68" rx="9" filter="url(#card-shadow)" />
+              <rect class="acc-gate" x="1074" y="288" width="4" height="68" clip-path="url(#clip_b3_l)" />
+              <rect class="chip-gate" x="1274" y="294" width="45" height="14" rx="4" />
+              <text class="t-tag" fill="var(--gate-accent)" x="1296.5" y="304" text-anchor="middle">Layer</text>
+              <text class="t-node" x="1180" y="310" text-anchor="middle">LayerAxisBiLSTM (Bi-SIC)</text>
+              <text class="t-sub" x="1200" y="328" text-anchor="middle">fuse(state, evidence[65ch]) · L=2</text>
+              <rect class="chip-gate" x="1110" y="335" width="180" height="16" rx="4" />
+              <text class="t-mono" x="1200" y="346" text-anchor="middle">State<tspan baseline-shift="sub" font-size="78%">3</tspan> [B, 2, S, K, 64]</text>
+            </g>
+          </g>
+
+          <!-- State Progression & Readout Tap Wires -->
+          <!-- State_1 exit from Block 1 -->
+          <path id="wire-s1-stem" class="wire-active" d="M 456 356 L 456 372 Q 456 378 462 378 L 650 378" />
+          <circle id="dot-tap1" class="dot-active" cx="650" cy="378" r="3.6" />
+          <!-- State_1 -> Block 2 -->
+          <g id="wire-s1-next">
+            <path id="path-s1-next" class="wire-active" d="M 650 378 L 650 182 Q 650 176 656 176 L 702 176" marker-end="url(#arrow-active)" />
+            <rect class="box-loop-pill" x="625" y="264" width="50" height="20" rx="10" filter="url(#card-shadow)" />
+            <text class="t-loop-pill" x="650" y="277.5" text-anchor="middle">State<tspan baseline-shift="sub" font-size="78%">1</tspan></text>
+          </g>
+          <!-- State_1 -> Readout 1 Tap -->
+          <g id="wire-tap1">
+            <path id="path-tap1" class="wire-active" d="M 650 378 L 650 420 Q 650 426 644 426 L 474 426 Q 468 426 468 432 L 468 474" marker-end="url(#arrow-active)" />
+            <rect id="pill-tap1" class="box-pill" x="518" y="415" width="96" height="21" rx="10.5" filter="url(#card-shadow)" />
+            <text id="txt-tap1" class="t-pill" x="566" y="429" text-anchor="middle">t=1 读出分支</text>
+          </g>
+
+          <!-- State_2 exit from Block 2 -->
+          <path id="wire-s2-stem" class="wire-active" d="M 828 356 L 828 372 Q 828 378 834 378 L 1022 378" />
+          <circle id="dot-tap2" class="dot-active" cx="1022" cy="378" r="3.6" />
+          <!-- State_2 -> Block 3 -->
+          <g id="wire-s2-next">
+            <path id="path-s2-next" class="wire-active" d="M 1022 378 L 1022 182 Q 1022 176 1028 176 L 1074 176" marker-end="url(#arrow-active)" />
+            <rect class="box-loop-pill" x="997" y="264" width="50" height="20" rx="10" filter="url(#card-shadow)" />
+            <text class="t-loop-pill" x="1022" y="277.5" text-anchor="middle">State<tspan baseline-shift="sub" font-size="78%">2</tspan></text>
+          </g>
+          <!-- State_2 -> Readout 2 Tap -->
+          <g id="wire-tap2">
+            <path id="path-tap2" class="wire-active" d="M 1022 378 L 1022 420 Q 1022 426 1016 426 L 846 426 Q 840 426 840 432 L 840 474" marker-end="url(#arrow-active)" />
+            <rect id="pill-tap2" class="box-pill" x="890" y="415" width="96" height="21" rx="10.5" filter="url(#card-shadow)" />
+            <text id="txt-tap2" class="t-pill" x="938" y="429" text-anchor="middle">t=2 读出分支</text>
+          </g>
+
+          <!-- State_3 exit from Block 3 -> Readout 3 Tap -->
+          <g id="wire-tap3">
+            <path id="path-tap3" class="wire-active" d="M 1200 356 L 1200 372 Q 1200 378 1206 378 L 1388 378 Q 1394 378 1394 384 L 1394 420 Q 1394 426 1388 426 L 1218 426 Q 1212 426 1212 432 L 1212 474" marker-end="url(#arrow-active)" />
+            <circle id="dot-tap3" class="dot-active" cx="1394" cy="378" r="3.6" />
+            <rect id="pill-tap3" class="box-pill" x="1262" y="415" width="96" height="21" rx="10.5" filter="url(#card-shadow)" />
+            <text id="txt-tap3" class="t-pill" x="1310" y="429" text-anchor="middle">t=3 读出分支</text>
+          </g>
+
+          <!-- Shared Readout Layer Container -->
+          <g id="readout-container">
+            <rect class="box-cont" x="316" y="446" width="1048" height="116" rx="13" />
+            <text class="t-cont-title" x="332" y="465">共享多任务读出层 self._readout(state<tspan baseline-shift="sub" font-size="78%">t</tspan>) — 跨所有轮次共享同一组参数（50,353 参数 · 零新增开销）</text>
+          </g>
+
+          <!-- Readout 1, Output 1, Loss 1 -->
+          <g id="readout-1" class="is-lit">
+            <g class="node-card" data-tip="第 1 轮接入共享读出头：训练时必执行，推理仅当 k=1 时执行">
+              <defs><clipPath id="clip_r1"><rect x="330" y="474" width="276" height="76" rx="9" /></clipPath></defs>
+              <rect class="card-gate" x="330" y="474" width="276" height="76" rx="9" filter="url(#card-shadow)" />
+              <rect class="acc-gate" x="330" y="474" width="4" height="76" clip-path="url(#clip_r1)" />
+              <rect class="chip-gate" x="546" y="480" width="52" height="14" rx="4" />
+              <text class="t-tag" fill="var(--gate-accent)" x="572" y="490" text-anchor="middle">SHARED</text>
+              <text class="t-node" x="438" y="494" text-anchor="middle">共享读出 _readout(State<tspan baseline-shift="sub" font-size="78%">1</tspan>)</text>
+              <text class="t-sub" x="468" y="514" text-anchor="middle">symbol_heads[qm] · bit_heads[qm] · channel_head</text>
+              <rect class="chip-gate" x="364" y="523" width="208" height="18" rx="5" />
+              <text class="t-mono" x="468" y="535.5" text-anchor="middle">权重与 t=2, 3 完全共享</text>
+            </g>
+            <path class="wire-main" d="M 468 550 L 468 574" marker-end="url(#arrow-main)" />
+            <g class="node-card" data-tip="第 1 轮四项输出：训练存为 iteration_outputs[0]；k=1 截断直接作为最终推理输出">
+              <defs><clipPath id="clip_o1"><rect x="346" y="574" width="244" height="28" rx="7" /></clipPath></defs>
+              <rect class="card-io" x="346" y="574" width="244" height="28" rx="7" filter="url(#card-shadow)" />
+              <rect class="acc-io" x="346" y="574" width="4" height="28" clip-path="url(#clip_o1)" />
+              <text class="t-mono" x="468" y="592" text-anchor="middle">O<tspan baseline-shift="super" font-size="78%">(1)</tspan>: {bit, sym, var, H_ref}</text>
+            </g>
+          </g>
+
+          <g id="loss-1" class="is-lit">
+            <path class="wire-main" d="M 468 602 L 468 624" marker-end="url(#arrow-main)" />
+            <g class="node-card" data-tip="ReceiverLoss 对第 1 轮输出计算四项掩码损失 (iter_1_loss)">
+              <defs><clipPath id="clip_l1"><rect x="330" y="624" width="276" height="86" rx="9" /></clipPath></defs>
+              <rect class="card-prep" x="330" y="624" width="276" height="86" rx="9" filter="url(#card-shadow)" />
+              <rect class="acc-prep" x="330" y="624" width="4" height="86" clip-path="url(#clip_l1)" />
+              <rect class="chip-prep" x="528" y="630" width="70" height="14" rx="4" />
+              <text class="t-tag" fill="var(--prep-accent)" x="563" y="640" text-anchor="middle">iter_1_loss</text>
+              <text class="t-node" x="424" y="645" text-anchor="middle">第 1 轮多任务损失 L<tspan baseline-shift="super" font-size="78%">(1)</tspan></text>
+              <text class="t-sub" x="468" y="665" text-anchor="middle">1.0·L<tspan baseline-shift="sub" font-size="78%">bit</tspan> + 0.2·L<tspan baseline-shift="sub" font-size="78%">sym</tspan> + 0.05·L<tspan baseline-shift="sub" font-size="78%">ch</tspan> + 0.05·L<tspan baseline-shift="sub" font-size="78%">pilot</tspan></text>
+              <rect class="chip-prep" x="360" y="678" width="216" height="18" rx="5" />
+              <text class="t-mono" x="468" y="690.5" text-anchor="middle">直接锚定 Block[0] + 前端特征</text>
+            </g>
+          </g>
+
+          <!-- Readout 2, Output 2, Loss 2 -->
+          <g id="readout-2" class="is-lit">
+            <g class="node-card" data-tip="第 2 轮接入共享读出头：训练时必执行，推理仅当 k=2 时执行">
+              <defs><clipPath id="clip_r2"><rect x="702" y="474" width="276" height="76" rx="9" /></clipPath></defs>
+              <rect class="card-gate" x="702" y="474" width="276" height="76" rx="9" filter="url(#card-shadow)" />
+              <rect class="acc-gate" x="702" y="474" width="4" height="76" clip-path="url(#clip_r2)" />
+              <rect class="chip-gate" x="918" y="480" width="52" height="14" rx="4" />
+              <text class="t-tag" fill="var(--gate-accent)" x="944" y="490" text-anchor="middle">SHARED</text>
+              <text class="t-node" x="810" y="494" text-anchor="middle">共享读出 _readout(State<tspan baseline-shift="sub" font-size="78%">2</tspan>)</text>
+              <text class="t-sub" x="840" y="514" text-anchor="middle">symbol_heads[qm] · bit_heads[qm] · channel_head</text>
+              <rect class="chip-gate" x="736" y="523" width="208" height="18" rx="5" />
+              <text class="t-mono" x="840" y="535.5" text-anchor="middle">权重与 t=1, 3 完全共享</text>
+            </g>
+            <path class="wire-main" d="M 840 550 L 840 574" marker-end="url(#arrow-main)" />
+            <g class="node-card" data-tip="第 2 轮四项输出：训练存为 iteration_outputs[1]；k=2 截断直接作为最终推理输出">
+              <defs><clipPath id="clip_o2"><rect x="718" y="574" width="244" height="28" rx="7" /></clipPath></defs>
+              <rect class="card-io" x="718" y="574" width="244" height="28" rx="7" filter="url(#card-shadow)" />
+              <rect class="acc-io" x="718" y="574" width="4" height="28" clip-path="url(#clip_o2)" />
+              <text class="t-mono" x="840" y="592" text-anchor="middle">O<tspan baseline-shift="super" font-size="78%">(2)</tspan>: {bit, sym, var, H_ref}</text>
+            </g>
+          </g>
+
+          <g id="loss-2" class="is-lit">
+            <path class="wire-main" d="M 840 602 L 840 624" marker-end="url(#arrow-main)" />
+            <g class="node-card" data-tip="ReceiverLoss 对第 2 轮输出计算四项掩码损失 (iter_2_loss)">
+              <defs><clipPath id="clip_l2"><rect x="702" y="624" width="276" height="86" rx="9" /></clipPath></defs>
+              <rect class="card-prep" x="702" y="624" width="276" height="86" rx="9" filter="url(#card-shadow)" />
+              <rect class="acc-prep" x="702" y="624" width="4" height="86" clip-path="url(#clip_l2)" />
+              <rect class="chip-prep" x="900" y="630" width="70" height="14" rx="4" />
+              <text class="t-tag" fill="var(--prep-accent)" x="935" y="640" text-anchor="middle">iter_2_loss</text>
+              <text class="t-node" x="796" y="645" text-anchor="middle">第 2 轮多任务损失 L<tspan baseline-shift="super" font-size="78%">(2)</tspan></text>
+              <text class="t-sub" x="840" y="665" text-anchor="middle">1.0·L<tspan baseline-shift="sub" font-size="78%">bit</tspan> + 0.2·L<tspan baseline-shift="sub" font-size="78%">sym</tspan> + 0.05·L<tspan baseline-shift="sub" font-size="78%">ch</tspan> + 0.05·L<tspan baseline-shift="sub" font-size="78%">pilot</tspan></text>
+              <rect class="chip-prep" x="732" y="678" width="216" height="18" rx="5" />
+              <text class="t-mono" x="840" y="690.5" text-anchor="middle">监督中深度平衡与时频迭代</text>
+            </g>
+          </g>
+
+          <!-- Readout 3, Output 3, Loss 3 -->
+          <g id="readout-3" class="is-lit">
+            <g class="node-card" data-tip="第 3 轮接入共享读出头：训练时必执行，推理全深 k=3 时执行">
+              <defs><clipPath id="clip_r3"><rect x="1074" y="474" width="276" height="76" rx="9" /></clipPath></defs>
+              <rect class="card-gate" x="1074" y="474" width="276" height="76" rx="9" filter="url(#card-shadow)" />
+              <rect class="acc-gate" x="1074" y="474" width="4" height="76" clip-path="url(#clip_r3)" />
+              <rect class="chip-gate" x="1290" y="480" width="52" height="14" rx="4" />
+              <text class="t-tag" fill="var(--gate-accent)" x="1316" y="490" text-anchor="middle">SHARED</text>
+              <text class="t-node" x="1182" y="494" text-anchor="middle">共享读出 _readout(State<tspan baseline-shift="sub" font-size="78%">3</tspan>)</text>
+              <text class="t-sub" x="1212" y="514" text-anchor="middle">symbol_heads[qm] · bit_heads[qm] · channel_head</text>
+              <rect class="chip-gate" x="1108" y="523" width="208" height="18" rx="5" />
+              <text class="t-mono" x="1212" y="535.5" text-anchor="middle">权重与 t=1, 2 完全共享</text>
+            </g>
+            <path class="wire-main" d="M 1212 550 L 1212 574" marker-end="url(#arrow-main)" />
+            <g class="node-card" data-tip="第 3 轮四项输出：训练存为 iteration_outputs[2] 及顶层输出；k=3 作为完整深度输出">
+              <defs><clipPath id="clip_o3"><rect x="1090" y="574" width="244" height="28" rx="7" /></clipPath></defs>
+              <rect class="card-io" x="1090" y="574" width="244" height="28" rx="7" filter="url(#card-shadow)" />
+              <rect class="acc-io" x="1090" y="574" width="4" height="28" clip-path="url(#clip_o3)" />
+              <text class="t-mono" x="1212" y="592" text-anchor="middle">O<tspan baseline-shift="super" font-size="78%">(3)</tspan>: {bit, sym, var, H_ref}</text>
+            </g>
+          </g>
+
+          <g id="loss-3" class="is-lit">
+            <path class="wire-main" d="M 1212 602 L 1212 624" marker-end="url(#arrow-main)" />
+            <g class="node-card" data-tip="ReceiverLoss 对第 3 轮输出计算四项掩码损失 (iter_3_loss)">
+              <defs><clipPath id="clip_l3"><rect x="1074" y="624" width="276" height="86" rx="9" /></clipPath></defs>
+              <rect class="card-prep" x="1074" y="624" width="276" height="86" rx="9" filter="url(#card-shadow)" />
+              <rect class="acc-prep" x="1074" y="624" width="4" height="86" clip-path="url(#clip_l3)" />
+              <rect class="chip-prep" x="1272" y="630" width="70" height="14" rx="4" />
+              <text class="t-tag" fill="var(--prep-accent)" x="1307" y="640" text-anchor="middle">iter_3_loss</text>
+              <text class="t-node" x="1168" y="645" text-anchor="middle">第 3 轮多任务损失 L<tspan baseline-shift="super" font-size="78%">(3)</tspan></text>
+              <text class="t-sub" x="1212" y="665" text-anchor="middle">1.0·L<tspan baseline-shift="sub" font-size="78%">bit</tspan> + 0.2·L<tspan baseline-shift="sub" font-size="78%">sym</tspan> + 0.05·L<tspan baseline-shift="sub" font-size="78%">ch</tspan> + 0.05·L<tspan baseline-shift="sub" font-size="78%">pilot</tspan></text>
+              <rect class="chip-prep" x="1104" y="678" width="216" height="18" rx="5" />
+              <text class="t-mono" x="1212" y="690.5" text-anchor="middle">驱动深层收敛至最优误码率</text>
+            </g>
+          </g>
+
+          <!-- Loss Collector Bus (Train Mode) -->
+          <g id="loss-collector-wires" class="is-lit">
+            <path class="wire-main" d="M 468 710 L 468 722 Q 468 728 474 728 L 1206 728 Q 1212 728 1212 722 L 1212 710" />
+            <path class="wire-main" d="M 840 710 L 840 744" marker-end="url(#arrow-main)" />
+            <circle class="dot-main" cx="840" cy="728" r="3.4" />
+          </g>
+
+          <!-- Inference Direct Output Wires (shown in Infer Modes) -->
+          <g id="infer-wire-1" class="is-hidden">
+            <path class="wire-active" d="M 468 602 L 468 722 Q 468 728 474 728 L 834 728 Q 840 728 840 734 L 840 744" marker-end="url(#arrow-active)" />
+            <rect class="box-loop-pill" x="598" y="717" width="144" height="21" rx="10.5" filter="url(#card-shadow)" />
+            <text class="t-loop-pill" x="670" y="731" text-anchor="middle">直接导出 O^(1) · 跳过块 2..3</text>
+          </g>
+          <g id="infer-wire-2" class="is-hidden">
+            <path class="wire-active" d="M 840 602 L 840 744" marker-end="url(#arrow-active)" />
+            <rect class="box-loop-pill" x="768" y="660" width="144" height="21" rx="10.5" filter="url(#card-shadow)" />
+            <text class="t-loop-pill" x="840" y="674" text-anchor="middle">直接导出 O^(2) · 跳过块 3</text>
+          </g>
+          <g id="infer-wire-3" class="is-hidden">
+            <path class="wire-active" d="M 1212 602 L 1212 722 Q 1212 728 1206 728 L 846 728 Q 840 728 840 734 L 840 744" marker-end="url(#arrow-active)" />
+            <rect class="box-loop-pill" x="976" y="717" width="144" height="21" rx="10.5" filter="url(#card-shadow)" />
+            <text class="t-loop-pill" x="1048" y="731" text-anchor="middle">导出 O^(3) · 跳过中间读出</text>
+          </g>
+
+          <!-- Bottom Bar: Train Loss Accumulator vs Inference Truncated Output -->
+          <g id="bottom-train-bar">
+            <g class="node-card" data-tip="ReceiverLoss 复用批级共享掩码，按配置将所有迭代轮次的四项损失累加">
+              <defs><clipPath id="clip_loss_sum"><rect x="316" y="744" width="1048" height="86" rx="12" /></clipPath></defs>
+              <rect class="card-prep" x="316" y="744" width="1048" height="86" rx="12" filter="url(#card-shadow)" />
+              <rect class="acc-prep" x="316" y="744" width="4.5" height="86" clip-path="url(#clip_loss_sum)" />
+              <rect class="chip-prep" x="1256" y="751" width="96" height="16" rx="4" />
+              <text class="t-tag" fill="var(--prep-accent)" x="1304" y="762" text-anchor="middle">ReceiverLoss</text>
+              <text class="t-node" x="840" y="768" text-anchor="middle">全轮损失累加器 (iteration_loss_reduction = "sum" · w<tspan baseline-shift="sub" font-size="78%">1</tspan> = w<tspan baseline-shift="sub" font-size="78%">2</tspan> = w<tspan baseline-shift="sub" font-size="78%">3</tspan> = 1.0)</text>
+              <rect class="chip-prep" x="380" y="778" width="920" height="21" rx="5" />
+              <text class="t-mono" x="840" y="792" text-anchor="middle">L<tspan baseline-shift="sub" font-size="78%">total</tspan> = L<tspan baseline-shift="super" font-size="78%">(1)</tspan> + L<tspan baseline-shift="super" font-size="78%">(2)</tspan> + L<tspan baseline-shift="super" font-size="78%">(3)</tspan>  =  Σ<tspan baseline-shift="sub" font-size="78%">t=1..3</tspan> w<tspan baseline-shift="sub" font-size="78%">t</tspan>·(1.0·L<tspan baseline-shift="sub" font-size="78%">bit</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan> + 0.2·L<tspan baseline-shift="sub" font-size="78%">sym</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan> + 0.05·L<tspan baseline-shift="sub" font-size="78%">ch</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan> + 0.05·L<tspan baseline-shift="sub" font-size="78%">pilot</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan>)</text>
+              <text class="t-sub" x="840" y="818" text-anchor="middle">验证阶段同样启用 return_all_iterations=True 监控全轮总损失挑选 best.pt，确保任一截断深度均处于最优均衡点</text>
+            </g>
+          </g>
+
+          <g id="bottom-infer-bar" class="is-hidden">
+            <g class="node-card" data-tip="推理阶段传入 num_iterations=k，跳过 blocks[k:] 且仅执行 1 次 _readout">
+              <defs><clipPath id="clip_infer_out"><rect x="316" y="744" width="1048" height="86" rx="12" /></clipPath></defs>
+              <rect class="card-io" x="316" y="744" width="1048" height="86" rx="12" filter="url(#card-shadow)" />
+              <rect class="acc-io" x="316" y="744" width="4.5" height="86" clip-path="url(#clip_infer_out)" />
+              <rect class="chip-io" x="1256" y="751" width="96" height="16" rx="4" />
+              <text class="t-tag" fill="var(--io-accent)" x="1304" y="762" text-anchor="middle">EVAL / INFER</text>
+              <text id="infer-bar-title" class="t-node" x="840" y="768" text-anchor="middle">推理截断最终输出 (model.eval() · num_iterations = 1)</text>
+              <rect class="chip-io" x="380" y="778" width="920" height="21" rx="5" />
+              <text id="infer-bar-sub" class="t-mono" x="840" y="792" text-anchor="middle">bit_llr_positive_one [B,S,K,2,10] · equalized_symbols [B,S,K,2,2] · log_symbol_variance [B,S,K,2] · refined_channel [B,S,K,2,2,2]</text>
+              <text id="infer-bar-note" class="t-sub" x="840" y="818" text-anchor="middle">仅执行 blocks[:k]，跳过后续块及全部中间轮读出；同一份 best.pt 权重零重训即可按 SNR/延迟预算自由切换 k</text>
+            </g>
+          </g>
+
+          <!-- Backward Gradient Flow Overlay (Train Mode) -->
+          <g id="grad-overlay">
+            <!-- Backward return from L^(1) up to Readout 1 and Block 1 -->
+            <path class="wire-grad" d="M 330 667 L 310 667 Q 304 667 304 661 L 304 409 Q 304 403 310 403 L 354 403 Q 360 403 360 397 L 360 390" marker-end="url(#arrow-grad)" />
+            <path class="wire-grad" d="M 304 512 L 330 512" marker-end="url(#arrow-grad)" />
+            <circle class="dot-grad" cx="304" cy="512" r="3.1" />
+
+            <!-- Backward return from L^(2) up to Readout 2 and Block 2 -->
+            <path class="wire-grad" d="M 702 667 L 682 667 Q 676 667 676 661 L 676 409 Q 676 403 682 403 L 726 403 Q 732 403 732 397 L 732 390" marker-end="url(#arrow-grad)" />
+            <path class="wire-grad" d="M 676 512 L 702 512" marker-end="url(#arrow-grad)" />
+            <circle class="dot-grad" cx="676" cy="512" r="3.1" />
+
+            <!-- Backward return from L^(3) up to Readout 3 and Block 3 -->
+            <path class="wire-grad" d="M 1074 667 L 1054 667 Q 1048 667 1048 661 L 1048 409 Q 1048 403 1054 403 L 1098 403 Q 1104 403 1104 397 L 1104 390" marker-end="url(#arrow-grad)" />
+            <path class="wire-grad" d="M 1048 512 L 1074 512" marker-end="url(#arrow-grad)" />
+            <circle class="dot-grad" cx="1048" cy="512" r="3.1" />
+
+            <!-- Horizontal cross-block gradient highway at y=403 (Block 3 -> Block 2 -> Block 1 -> Front-End) -->
+            <path class="wire-grad" d="M 1048 403 L 738 403" />
+            <path class="wire-grad" d="M 676 403 L 366 403" />
+            <path class="wire-grad" d="M 304 403 L 214 403 Q 208 403 208 397 L 208 390" marker-end="url(#arrow-grad)" />
+            <circle class="dot-grad" cx="732" cy="403" r="3" />
+            <circle class="dot-grad" cx="360" cy="403" r="3" />
+            <circle class="dot-grad" cx="304" cy="403" r="3" />
+
+            <!-- Gradient labels -->
+            <rect class="card-grad" x="394" y="393" width="136" height="19" rx="9.5" filter="url(#card-shadow)" />
+            <text class="t-tag" fill="var(--grad-accent)" x="462" y="405.5" text-anchor="middle">∇L^(1)+∇L^(2)+∇L^(3)</text>
+
+            <rect class="card-grad" x="772" y="393" width="112" height="19" rx="9.5" filter="url(#card-shadow)" />
+            <text class="t-tag" fill="var(--grad-accent)" x="828" y="405.5" text-anchor="middle">∇L^(2)+∇L^(3)</text>
+
+            <rect class="card-grad" x="1152" y="393" width="84" height="19" rx="9.5" filter="url(#card-shadow)" />
+            <text class="t-tag" fill="var(--grad-accent)" x="1194" y="405.5" text-anchor="middle">∇L^(3)</text>
+          </g>
+
+          <!-- Left Side Panel (x = 32..264, y = 446..830): Mode Telemetry + Core Principle -->
+          <g id="left-insight-panels">
+            <g class="node-card" data-tip="实时汇总当前所选训练/推理模式下的计算块、读出次数与有效参数占比">
+              <defs><clipPath id="clip_side_tel"><rect x="32" y="446" width="232" height="172" rx="11" /></clipPath></defs>
+              <rect class="card-comp" x="32" y="446" width="232" height="172" rx="11" filter="url(#card-shadow)" />
+              <rect class="acc-comp" x="32" y="446" width="4" height="172" clip-path="url(#clip_side_tel)" />
+              <text class="t-node" x="48" y="470">当前执行剖面</text>
+              <rect class="chip-comp" x="46" y="482" width="204" height="22" rx="6" />
+              <text id="svg-tel-mode" class="t-mono" x="148" y="497" text-anchor="middle">训练期 · 深监督 (T = 3)</text>
+
+              <text class="t-sub" x="48" y="524">执行迭代块:</text>
+              <text id="svg-tel-blocks" class="t-mono" x="248" y="524" text-anchor="end">3 / 3 Blocks</text>
+
+              <text class="t-sub" x="48" y="546">调用读出头:</text>
+              <text id="svg-tel-readouts" class="t-mono" x="248" y="546" text-anchor="end">3 次 (每轮读出)</text>
+
+              <text class="t-sub" x="48" y="568">激活参数量:</text>
+              <text id="svg-tel-params" class="t-mono" x="248" y="568" text-anchor="end">1,094,577 (100%)</text>
+
+              <rect class="chip-comp" x="46" y="584" width="204" height="22" rx="6" />
+              <text id="svg-tel-api" class="t-mono" x="148" y="598.5" text-anchor="middle">deep_supervision=True</text>
+            </g>
+
+            <g class="node-card" data-tip="共享读出头与深监督梯度锚定使得同一套权重在任意截断深度下都保持可用">
+              <defs><clipPath id="clip_side_why"><rect x="32" y="632" width="232" height="198" rx="11" /></clipPath></defs>
+              <rect class="card-grad" x="32" y="632" width="232" height="198" rx="11" filter="url(#card-shadow)" />
+              <rect class="acc-grad" x="32" y="632" width="4" height="198" clip-path="url(#clip_side_why)" />
+              <text class="t-node" x="48" y="656">为何单次训练可自由截断？</text>
+              <text class="t-sub" x="48" y="680">1. 同构表征对齐：</text>
+              <text class="t-sub" x="56" y="698">State<tspan baseline-shift="sub" font-size="78%">1,2,3</tspan> 共用同一 _readout，</text>
+              <text class="t-sub" x="56" y="715">迫使每轮隐状态都可直接解码。</text>
+
+              <text class="t-sub" x="48" y="741">2. 浅层直接梯度锚定：</text>
+              <text class="t-sub" x="56" y="759">L<tspan baseline-shift="super" font-size="78%">(1)</tspan> 梯度直达 Block 0 与前端，</text>
+              <text class="t-sub" x="56" y="776">防止浅层退化为不可读中间特征。</text>
+
+              <text class="t-sub" x="48" y="802">3. 推理零浪费跳块：</text>
+              <text class="t-sub" x="56" y="819">eval 下跳过 blocks[k:] 且仅末轮读出。</text>
+            </g>
+          </g>
+
+          <!-- Footnote -->
+          <text class="t-note" x="740" y="866" text-anchor="middle">依据 neural_rx_pytorch/lstm_receiver.py (AxialRBLSTMReceiver) 与 losses.py (ReceiverLoss) 及 config/default_2x2.json 源码绘制 · 严禁输入任何 CSI 标签</text>
+        </svg>
+      </div>
+    </div>
+  </section>
+
+  <section class="meta-grid">
+    <div class="meta-card">
+      <h2>单模型不同截断深度的算力与参数预算对比（<span class="mono">config/default_2x2.json</span>）</h2>
+      <table>
+        <thead>
+          <tr><th>运行模式</th><th>执行序列</th><th>读出 / 损失</th><th>激活参数量</th><th>主干块比例</th><th>适用场景</th></tr>
+        </thead>
+        <tbody id="budget-table-body">
+          <tr data-row-mode="train" class="row-active">
+            <td><strong>训练 · 全轮深监督</strong></td>
+            <td class="mono">Frontend → B0 → B1 → B2</td>
+            <td class="mono">3× _readout + ΣL<sup>(t)</sup></td>
+            <td class="mono">1,094,577</td>
+            <td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:100%"></div></div><span class="pct-text mono">100.0%</span></div></td>
+            <td>端到端联合训练与验证选优</td>
+          </tr>
+          <tr data-row-mode="infer1">
+            <td><strong>推理截断 <span class="mono">k = 1</span></strong></td>
+            <td class="mono">Frontend → B0（跳过 B1, B2）</td>
+            <td class="mono">1× _readout(State<sub>1</sub>)</td>
+            <td class="mono">480,561</td>
+            <td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:33.3%"></div></div><span class="pct-text mono">43.9% 参数</span></div></td>
+            <td>极低时延 / 高 SNR / 轻载场景</td>
+          </tr>
+          <tr data-row-mode="infer2">
+            <td><strong>推理截断 <span class="mono">k = 2</span></strong></td>
+            <td class="mono">Frontend → B0 → B1（跳过 B2）</td>
+            <td class="mono">1× _readout(State<sub>2</sub>)</td>
+            <td class="mono">787,569</td>
+            <td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:66.7%"></div></div><span class="pct-text mono">72.0% 参数</span></div></td>
+            <td>延迟与误码率均衡场景</td>
+          </tr>
+          <tr data-row-mode="infer3">
+            <td><strong>推理全深 <span class="mono">k = 3</span></strong></td>
+            <td class="mono">Frontend → B0 → B1 → B2</td>
+            <td class="mono">1× _readout(State<sub>3</sub>)</td>
+            <td class="mono">1,094,577</td>
+            <td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:100%"></div></div><span class="pct-text mono">100.0% 参数</span></div></td>
+            <td>低 SNR / 强多普勒 / 极限精度</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="meta-card">
+      <h2>源码级实现契约与关键细节</h2>
+      <table>
+        <thead>
+          <tr><th>模块 / 文件</th><th>核心机制与配置字段</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="mono">lstm_receiver.py</td>
+            <td><span class="mono">AxialRBLSTMReceiver.forward(..., num_iterations=None, return_all_iterations=None)</span>：训练默认 <span class="mono">deep_supervision=True</span> 时收集 <span class="mono">iteration_outputs</span>；评估/推理默认关闭中间读出，仅执行 <span class="mono">self.blocks[:steps]</span> 并在 <span class="mono">State<sub>steps</sub></span> 处调用一次 <span class="mono">_readout</span>。</td>
+          </tr>
+          <tr>
+            <td class="mono">losses.py</td>
+            <td><span class="mono">ReceiverLoss</span> 预先复用批级 <span class="mono">data_mask / bit_mask / pilot_mask</span> 与参考功率，逐轮计算四项损失并记录 <span class="mono">iter_1_loss..iter_3_loss</span>；默认 <span class="mono">iteration_loss_reduction="sum"</span> 等权累加全部轮次损失。</td>
+          </tr>
+          <tr>
+            <td class="mono">train.py</td>
+            <td>验证 epoch 显式传入 <span class="mono">return_all_iterations=bool(getattr(model, "deep_supervision", False))</span>，使 <span class="mono">best.pt</span> 检查点选择与训练多轮累加目标保持一致。</td>
+          </tr>
+          <tr>
+            <td class="mono">validate.py / infer.py</td>
+            <td>通过 <span class="mono">--num-iterations k</span>（<span class="mono">1 ≤ k ≤ max_iterations</span>）指定推理截断深度，并将实际执行的 <span class="mono">num_iterations</span> 写入 <span class="mono">summary.json</span> 与输出 <span class="mono">.mat</span> 文件。</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<script>
+  (function () {
+    const root = document.documentElement;
+    const stage = document.getElementById("diagram-stage");
+    const svg = document.getElementById("arch-svg");
+    const statusEl = document.getElementById("hover-status");
+    const defaultHint = "切换上方模式可查看训练累加与推理 k=1/2/3 截断路径";
+    let scale = 100;
+    let currentMode = "train";
+    let showGrad = true;
+
+    const MODES = {
+      train: {
+        blocksText: "3 / 3",
+        readoutsText: "3 次（全轮）",
+        paramsText: "1,094,577 (100.0%)",
+        cliText: 'deep_supervision=True, reduction="sum"',
+        svgMode: "训练期 · 深监督 (T = 3)",
+        svgBlocks: "3 / 3 Blocks",
+        svgReadouts: "3 次 (每轮读出)",
+        svgParams: "1,094,577 (100%)",
+        svgApi: "deep_supervision=True"
+      },
+      infer1: {
+        blocksText: "1 / 3（跳过 2 块）",
+        readoutsText: "1 次（仅 t=1）",
+        paramsText: "480,561 (43.9%)",
+        cliText: "--num-iterations 1",
+        svgMode: "推理截断 · k = 1",
+        svgBlocks: "1 / 3 (省 2/3 块)",
+        svgReadouts: "1 次 (跳过 t=2,3)",
+        svgParams: "480,561 (43.9%)",
+        svgApi: "num_iterations=1"
+      },
+      infer2: {
+        blocksText: "2 / 3（跳过 1 块）",
+        readoutsText: "1 次（仅 t=2）",
+        paramsText: "787,569 (72.0%)",
+        cliText: "--num-iterations 2",
+        svgMode: "推理截断 · k = 2",
+        svgBlocks: "2 / 3 (省 1/3 块)",
+        svgReadouts: "1 次 (仅在 t=2)",
+        svgParams: "787,569 (72.0%)",
+        svgApi: "num_iterations=2"
+      },
+      infer3: {
+        blocksText: "3 / 3（全深）",
+        readoutsText: "1 次（仅 t=3）",
+        paramsText: "1,094,577 (100.0%)",
+        cliText: "--num-iterations 3",
+        svgMode: "推理全深 · k = 3",
+        svgBlocks: "3 / 3 Blocks",
+        svgReadouts: "1 次 (仅在 t=3)",
+        svgParams: "1,094,577 (100%)",
+        svgApi: "num_iterations=3"
+      }
+    };
+
+    function setDim(id, dimmed) {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.classList.toggle("is-dimmed", dimmed);
+      el.classList.toggle("is-lit", !dimmed);
+    }
+
+    function setHidden(id, hidden) {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.classList.toggle("is-hidden", hidden);
+    }
+
+    function setBlockStatus(idx, active) {
+      const bg = document.getElementById("status-b" + idx + "-bg");
+      const txt = document.getElementById("status-b" + idx + "-txt");
+      if (!bg || !txt) return;
+      if (active) {
+        bg.setAttribute("class", "chip-prep");
+        txt.setAttribute("fill", "var(--prep-accent)");
+        txt.textContent = "ACTIVE";
+      } else {
+        bg.setAttribute("class", "box-skip-pill");
+        txt.setAttribute("fill", "var(--skip-fg)");
+        txt.textContent = "SKIPPED";
+      }
+    }
+
+    function applyMode(mode) {
+      currentMode = mode;
+      const info = MODES[mode];
+      const isTrain = mode === "train";
+      const k = isTrain ? 3 : parseInt(mode.replace("infer", ""), 10);
+
+      // Update tabs & budget table highlight
+      document.querySelectorAll(".mode-tab").forEach(function (btn) {
+        btn.classList.toggle("active", btn.getAttribute("data-mode") === mode);
+      });
+      document.querySelectorAll("#budget-table-body tr").forEach(function (tr) {
+        tr.classList.toggle("row-active", tr.getAttribute("data-row-mode") === mode);
+      });
+
+      // Update top telemetry & SVG telemetry
+      document.getElementById("m-blocks").textContent = info.blocksText;
+      document.getElementById("m-readouts").textContent = info.readoutsText;
+      document.getElementById("m-params").textContent = info.paramsText;
+      document.getElementById("m-cli").textContent = info.cliText;
+
+      document.getElementById("svg-tel-mode").textContent = info.svgMode;
+      document.getElementById("svg-tel-blocks").textContent = info.svgBlocks;
+      document.getElementById("svg-tel-readouts").textContent = info.svgReadouts;
+      document.getElementById("svg-tel-params").textContent = info.svgParams;
+      document.getElementById("svg-tel-api").textContent = info.svgApi;
+
+      // Blocks active/skipped
+      for (let i = 1; i <= 3; i++) {
+        const active = i <= k;
+        setDim("block-" + i, !active);
+        setBlockStatus(i, active);
+      }
+
+      // Evidence drops
+      setDim("evi-drop-1", k < 1);
+      setDim("evi-drop-2", k < 2);
+
+      // Inter-block wires
+      setDim("wire-s1-next", k < 2);
+      setDim("wire-s2-next", k < 3);
+
+      // Readouts & taps
+      for (let i = 1; i <= 3; i++) {
+        const readoutActive = isTrain || i === k;
+        setDim("wire-tap" + i, !readoutActive);
+        setDim("readout-" + i, !readoutActive);
+        setDim("loss-" + i, !isTrain);
+
+        const pillTxt = document.getElementById("txt-tap" + i);
+        if (pillTxt) {
+          if (isTrain) {
+            pillTxt.textContent = "t=" + i + " 读出分支";
+          } else if (i === k) {
+            pillTxt.textContent = "k=" + i + " 截断读出";
+          } else if (i < k) {
+            pillTxt.textContent = "跳过中间读出";
+          } else {
+            pillTxt.textContent = "未执行 (跳过)";
+          }
+        }
+      }
+
+      // Bottom train vs infer bar
+      setDim("loss-collector-wires", !isTrain);
+      setHidden("loss-collector-wires", !isTrain);
+      setHidden("bottom-train-bar", !isTrain);
+      setHidden("bottom-infer-bar", isTrain);
+
+      setHidden("infer-wire-1", mode !== "infer1");
+      setHidden("infer-wire-2", mode !== "infer2");
+      setHidden("infer-wire-3", mode !== "infer3");
+
+      if (!isTrain) {
+        document.getElementById("infer-bar-title").textContent =
+          "推理截断最终输出 (model.eval() · num_iterations = " + k + ")";
+      }
+
+      // Gradient overlay
+      const gradBtn = document.getElementById("toggle-grad");
+      gradBtn.disabled = !isTrain;
+      gradBtn.style.opacity = isTrain ? "1" : "0.45";
+      setHidden("grad-overlay", !(isTrain && showGrad));
+    }
+
+    document.querySelectorAll(".mode-tab").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        applyMode(btn.getAttribute("data-mode"));
+      });
+    });
+
+    document.getElementById("toggle-grad").addEventListener("click", function () {
+      if (currentMode !== "train") return;
+      showGrad = !showGrad;
+      this.classList.toggle("active-toggle", showGrad);
+      setHidden("grad-overlay", !showGrad);
+    });
+
+    // Theme switching
+    const themeBtns = document.querySelectorAll("[data-theme-set]");
+    themeBtns.forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const mode = btn.getAttribute("data-theme-set");
+        if (mode === "auto") {
+          root.removeAttribute("data-theme");
+        } else {
+          root.setAttribute("data-theme", mode);
+        }
+        themeBtns.forEach(function (b) { b.classList.toggle("active", b === btn); });
+      });
+    });
+
+    // Zoom controls
+    function setScale(nextScale, activeBtnId) {
+      scale = nextScale;
+      stage.style.width = scale + "%";
+      ["zoom-fit", "zoom-100"].forEach(function (id) {
+        document.getElementById(id).classList.toggle("active", id === activeBtnId);
+      });
+    }
+    document.getElementById("zoom-in").addEventListener("click", function () {
+      setScale(Math.min(220, scale + 20), "");
+    });
+    document.getElementById("zoom-out").addEventListener("click", function () {
+      setScale(Math.max(60, scale - 20), "");
+    });
+    document.getElementById("zoom-fit").addEventListener("click", function () {
+      setScale(100, "zoom-fit");
+    });
+    document.getElementById("zoom-100").addEventListener("click", function () {
+      stage.style.width = "1480px";
+      ["zoom-fit", "zoom-100"].forEach(function (id) {
+        document.getElementById(id).classList.toggle("active", id === "zoom-100");
+      });
+    });
+
+    // Hover highlight
+    svg.querySelectorAll(".node-card").forEach(function (node) {
+      node.addEventListener("mouseenter", function () {
+        svg.classList.add("dim-others");
+        node.classList.add("is-hot");
+        const tip = node.getAttribute("data-tip");
+        if (tip && statusEl) statusEl.textContent = tip;
+      });
+      node.addEventListener("mouseleave", function () {
+        svg.classList.remove("dim-others");
+        node.classList.remove("is-hot");
+        if (statusEl) statusEl.textContent = defaultHint;
+      });
+    });
+
+    // Standalone SVG export: resolve all var(--...) values for active theme
+    document.getElementById("download-svg").addEventListener("click", function () {
+      const clone = svg.cloneNode(true);
+      clone.classList.remove("dim-others");
+      const cs = getComputedStyle(root);
+      const varNames = [
+        "--canvas-bg", "--canvas-dot", "--fg", "--fg-sub", "--fg-muted",
+        "--io-fill", "--io-edge", "--io-accent", "--io-chip",
+        "--prep-fill", "--prep-edge", "--prep-accent", "--prep-chip",
+        "--comp-fill", "--comp-edge", "--comp-accent", "--comp-chip",
+        "--gate-fill", "--gate-edge", "--gate-accent", "--gate-chip",
+        "--route-fill", "--route-edge", "--route-accent", "--route-chip",
+        "--grad-fill", "--grad-edge", "--grad-accent", "--grad-chip",
+        "--cont-fill", "--cont-edge", "--cont-badge",
+        "--sub-fill", "--sub-edge", "--sub-badge",
+        "--pill-fill", "--pill-edge", "--pill-fg",
+        "--loop-pill-fill", "--loop-pill-edge", "--loop-pill-fg",
+        "--skip-fill", "--skip-edge", "--skip-fg",
+        "--wire-main", "--wire-evi", "--wire-loop", "--wire-grad"
+      ];
+      let serialized = new XMLSerializer().serializeToString(clone);
+      varNames.forEach(function (v) {
+        const val = cs.getPropertyValue(v).trim();
+        if (val) {
+          serialized = serialized.split("var(" + v + ")").join(val);
+        }
+      });
+      const source = '<?xml version="1.0" encoding="UTF-8"?>\n' + serialized;
+      const blob = new Blob([source], { type: "image/svg+xml;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "bilstm_deep_supervision_" + currentMode + ".svg";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    });
+
+    applyMode("train");
+  })();
+</script>
+</body>
+</html>
