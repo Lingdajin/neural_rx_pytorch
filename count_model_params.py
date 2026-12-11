@@ -17,7 +17,7 @@ from typing import Any
 
 from torch import nn
 
-from neural_rx_pytorch.config import get_preset_config_path
+from neural_rx_pytorch.config import get_preset_config_path, loads_json5
 from neural_rx_pytorch.receivers import (
     MODEL_CLI_CHOICES,
     adapt_model_config,
@@ -29,8 +29,20 @@ DEFAULT_CONFIG = Path(__file__).resolve().parent / "config" / "default_2x2.json"
 
 
 def load_model_config(path: Path) -> dict[str, Any]:
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if "model" not in data:
+    """从 JSON/JSON5 配置文件读取并返回 ``model`` 配置节。
+
+    Args:
+        path: 指向包含 ``model`` 字段的 JSON/JSON5 配置文件路径。
+
+    Returns:
+        解析后的 ``model`` 配置字典。
+
+    Raises:
+        KeyError: 配置文件缺少 ``model`` 字段时抛出。
+        ValueError: 配置文件 JSON5 语法非法或根节点非对象时抛出。
+    """
+    data = loads_json5(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or "model" not in data:
         raise KeyError(f"{path} does not contain a 'model' section.")
     return data["model"]
 

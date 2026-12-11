@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
+from neural_rx_pytorch.config import loads_json5
 from neural_rx_pytorch.data import MatlabH5Dataset
 
 
@@ -36,7 +37,7 @@ def complex_array(iq: np.ndarray) -> np.ndarray:
 
 def main() -> None:
     args = parse_args()
-    config = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    config = loads_json5(Path(args.config).read_text(encoding="utf-8"))
     max_bits = int(config["model"]["max_bits_per_symbol"])
     dataset = MatlabH5Dataset(args.data, max_bits_per_symbol=max_bits)
     if args.max_samples is None or args.max_samples >= len(dataset):

@@ -1,56 +1,117 @@
+/*
+ * 默认 2x2 MIMO 5G NR PDSCH 神经接收机（rb_axial_bilstm_v1）预设配置。
+ *
+ * 采用 JSON5 注释规范，由 neural_rx_pytorch.config.load_config 解析加载；
+ * 当命令行未显式指定 --config 且使用默认模型（或 --model bilstm/lstm）时自动生效。
+ * 训练阶段可通过 train.py 命令行参数覆盖 epochs、batch_size、max_rbs_per_batch、
+ * auto_vram_budget 等同名超参，而不必直接修改本文件。
+ */
 {
+  // 模型架构、各轴 BiLSTM/局部卷积维度与推理行为开关（传入 AxialRBLSTMReceiver）。
   "model": {
+    // 接收机架构标识；默认三轴解耦 BiLSTM + V5 局部混合卷积架构，支持 CLI 别名 bilstm/lstm。
     "architecture": "rb_axial_bilstm_v1",
+    // 接收天线数；当前实现限定为 2x2 MIMO，必须为 2。
     "num_rx_antennas": 2,
+    // MIMO 空间发送层数；当前实现限定为 2x2 MIMO，必须为 2。
     "num_layers": 2,
+    // bit_logits 输出张量的最大每符号比特维度；须不小于 supported_qm 中的最大值（10 对应 1024-QAM）。
     "max_bits_per_symbol": 10,
+    // 逐 RE 主干隐状态特征维度 d，同时作为状态初始化与各三轴迭代块的输入/输出通道数。
     "hidden_channels": 64,
+    // 全局调度条件 MLP（调制阶数、码率及可选 RB 占比）输出的嵌入维度。
     "condition_channels": 16,
+    // 稀疏导频传播模块（AxialPilotPropagator）输出的导频特征通道数 C_pilot。
     "pilot_channels": 32,
+    // 导频传播模块在 RB 打包前的单子载波投影维度（每 RB token 维度为 12 * pilot_rb_subcarrier_dim）。
     "pilot_rb_subcarrier_dim": 8,
+    // 导频传播模块频域 RB-BiLSTM 的单向隐状态维度（双向拼接后为 2 倍）。
     "pilot_rb_lstm_hidden": 48,
+    // 导频传播模块时间轴 BiLSTM 的单向隐状态维度（双向拼接后为 2 倍）。
     "pilot_time_lstm_hidden": 24,
+    // 堆叠的三轴 BiLSTM 迭代块（AxialRBLSTMBlock）数量，即最大迭代深度；推理期可截断至 1..num_blocks。
     "num_blocks": 3,
+    // 主干时间轴 BiLSTM（跨 OFDM 符号扫描）的单向隐状态维度。
     "time_lstm_hidden": 48,
+    // 主干频域 RB 打包前的单子载波投影维度 d_rb（每 RB token 维度为 12 * rb_subcarrier_dim）。
     "rb_subcarrier_dim": 16,
+    // 主干频域 RB 级 BiLSTM（跨分配 RB 扫描）的单向隐状态维度。
     "rb_lstm_hidden": 80,
+    // 每个三轴迭代块内部频域 RB-BiLSTM 的堆叠层数，须为正整数。
     "rb_lstm_layers": 1,
+    // 主干空间层轴 BiLSTM（逐 RE 跨 L=2 发送层执行双向门控 Bi-SIC）的单向隐状态维度。
     "layer_lstm_hidden": 48,
+    // 每个三轴迭代块内部空间层轴 BiLSTM 的堆叠层数，须为正整数。
     "layer_lstm_layers": 1,
+    // 系统支持的最大 RB 分配数（5G NR 上限 275），用于数据审计及可选条件归一化。
     "max_num_rbs": 275,
+    // 模型支持的调制阶数 Qm 列表（QPSK/16/64/256/1024-QAM），用于为 state_inits、symbol_heads 和 bit_heads 建立稀疏路由分支。
     "supported_qm": [2, 4, 6, 8, 10],
+    // 是否将 num_rbs / max_num_rbs 输入条件 MLP；默认关闭以避免过拟合离散训练 RB 档位而削弱未见带宽外推。
     "use_num_rbs_condition": false,
+    // 训练期是否对导频传播模块与三轴块启用 PyTorch 梯度检查点，以额外重算换取大带宽显存节省。
     "gradient_checkpointing": false,
+    // 训练期是否每批执行 data_mask/dmrs_mask 全网格同步校验；关闭可消除多余 CPU-GPU 同步开销（评估与推理期始终强制校验）。
     "validate_masks": false,
+    // 训练期是否在每一轮三轴块后均接入共享读出头并返回 iteration_outputs 累加损失，从而支持推理期自由截断迭代深度。
     "deep_supervision": true,
-    "use_local_conv": true
+    // 是否启用 V5 精准局部混合卷积（导频/状态初始化/信道头 3x3 DSConv 及频域 1x3 全分辨率残差旁路）；设为 false 可退回零卷积纯 BiLSTM。
+    "use_local_conv": true,
   },
+
+  // 训练循环、动态 RB 分桶配批、显存自适应校准、优化器与早停控制（由 train.py 读取）。
   "training": {
+    // 最大训练轮数（Epoch）；若验证损失连续停滞达到 early_stop_patience 将提前结束。
     "epochs": 50,
+    // 固定批大小；仅在禁用动态 RB 预算（如 max_rbs_per_batch 为 null 或命令行仅传 --batch-size）时生效。
     "batch_size": 16,
+    // 动态分桶采样的单批总 RB 预算（按最大 OFDM 符号数折算，各桶批大小约等于该值整除 num_rbs）；设为 0 或 "auto" 表示纯自动显存探测，设为 null 退回固定 batch_size。
     "max_rbs_per_batch": 2730,
+    // 启用动态 RB 预算时的单批样本数上限，防止极小 RB 桶批大小过大而减少每轮梯度更新次数。
     "max_batch_size": 128,
+    // 是否在 CUDA 训练启动前执行单步无副作用显存探测，按实测 MB/RB 自动向下钳位 max_rbs_per_batch 以防 OOM。
     "auto_vram_budget": true,
+    // 自动显存校准允许占用的当前剩余 GPU 显存目标比例，推荐范围 (0.1, 0.95]。
     "vram_budget_fraction": 0.8,
+    // DataLoader 并行数据加载进程数；设为 0 时在主进程同步读取（同时不启用 persistent_workers 与 prefetch_factor）。
     "num_workers": 12,
+    // 每个 DataLoader worker 预取的批次数；仅在 num_workers > 0 时生效。
     "prefetch_factor": 4,
+    // AdamW 优化器初始学习率；后续由 ReduceLROnPlateau（factor=0.5, patience=3, min_lr=1e-6）按验证损失自动衰减。
     "learning_rate": 0.0005,
+    // AdamW 权重衰减（L2 正则化）系数。
     "weight_decay": 0.0001,
+    // 梯度范数裁剪上限（L2 范数）；用于防止 BiLSTM 反向传播时出现梯度爆炸。
     "gradient_clip_norm": 1.0,
+    // 早停耐心轮数：验证集总损失连续未刷新历史最优值达到该轮数时停止训练。
     "early_stop_patience": 10,
+    // 是否在 CUDA 设备上启用自动混合精度训练（torch.amp + GradScaler）；在 CPU 上运行会自动忽略。
     "amp": true,
-    "seed": 42
+    // 全局随机种子，统一控制数据集划分、采样打乱以及 Python/NumPy/PyTorch 随机数状态。
+    "seed": 42,
   },
+
+  // 按 (MCS, Qm, RB, 离散 SNR) 分层划分数据集的比例（三项均须非负且总和必须为 1.0）。
   "split": {
+    // 训练集样本占比。
     "train": 0.8,
+    // 验证集样本占比，用于学习率调度、早停判断及 best.pt 选取。
     "validation": 0.1,
-    "test": 0.1
+    // 留出测试集样本占比，不参与训练调参，仅用于最终独立评估。
+    "test": 0.1,
   },
+
+  // 多任务掩码损失权重与逐轮深监督聚合策略（传入 ReceiverLoss）。
   "loss": {
+    // 有效数据 RE 与有效比特位上的编码比特二元交叉熵（BCEWithLogits）损失权重。
     "bit_weight": 1.0,
+    // 均衡后星座符号相对发送参考符号的归一化误差功率（MSE）损失权重。
     "symbol_weight": 0.2,
+    // 数据 RE 上精细化有效信道相对 ideal_channel 的相对误差损失权重；仅当数据集含 ideal_channel 且该值 > 0 时生效。
     "channel_weight": 0.05,
+    // DM-RS 导频 RE 上由估计信道重建接收信号的一致性误差损失权重。
     "pilot_weight": 0.05,
-    "iteration_loss_reduction": "sum"
-  }
+    // 逐轮深监督损失聚合方式："sum" 表示跨轮累加（默认，梯度尺度与单轮权重直觉一致），"mean" 表示按轮次权重和平均。
+    "iteration_loss_reduction": "sum",
+  },
 }

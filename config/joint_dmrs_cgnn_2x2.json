@@ -1,43 +1,90 @@
+/*
+ * 向后兼容 2x2 MIMO 5G NR PDSCH 卷积图网络神经接收机（joint_dmrs_cgnn_v1）预设配置。
+ *
+ * 采用 JSON5 注释规范，由 neural_rx_pytorch.config.load_config 解析加载；
+ * 当命令行未显式指定 --config 且传入 --model cgnn/cnn/joint_dmrs_cgnn_v1 时自动生效。
+ * 训练阶段可通过 train.py 命令行参数覆盖同名训练超参，无需直接修改本文件。
+ */
 {
+  // 模型架构、空洞卷积通道规模与迭代深度配置（传入 NeuralPDSCHReceiver）。
   "model": {
+    // 接收机架构标识；深度可分离空洞 2D 卷积 CGNN 架构，支持 CLI 别名 cgnn/cnn。
     "architecture": "joint_dmrs_cgnn_v1",
+    // 接收天线数；当前实现限定为 2x2 MIMO，必须为 2。
     "num_rx_antennas": 2,
+    // MIMO 空间发送层数；当前实现限定为 2x2 MIMO，必须为 2。
     "num_layers": 2,
+    // bit_logits 输出张量的最大每符号比特维度；须不小于 supported_qm 中的最大值（10 对应 1024-QAM）。
     "max_bits_per_symbol": 10,
+    // 迭代层间消息传递（ReceiverIteration）与各读出头使用的隐状态通道数。
     "hidden_channels": 64,
+    // 全局调度条件 MLP（调制阶数、码率、归一化 RB 数）输出的嵌入维度。
     "condition_channels": 16,
+    // 多尺度空洞导频编码器（PilotEncoder，空洞率 d=1,2,4）输出通道数。
     "pilot_channels": 32,
+    // 层间迭代交互块（ReceiverIteration，空洞率循环 d=1,2,4）的总迭代轮数；推理期可截断至 1..num_iterations。
     "num_iterations": 6,
+    // 最大支持 RB 数（5G NR 上限 275），用于条件特征 num_rbs / max_num_rbs 归一化及数据审计。
     "max_num_rbs": 275,
+    // 模型支持的调制阶数 Qm 列表（QPSK/16/64/256/1024-QAM），用于为 state_inits、symbol_heads 和 bit_heads 建立稀疏路由分支。
     "supported_qm": [2, 4, 6, 8, 10],
-    "deep_supervision": true
+    // 训练期是否在每一轮迭代后均接入共享读出头并返回 iteration_outputs 累加损失，从而支持推理期自由截断迭代深度。
+    "deep_supervision": true,
   },
+
+  // 训练循环、动态 RB 分桶配批、显存自适应校准、优化器与早停控制（由 train.py 读取）。
   "training": {
+    // 最大训练轮数（Epoch）；若验证损失连续停滞达到 early_stop_patience 将提前结束。
     "epochs": 50,
+    // 固定批大小；仅在禁用动态 RB 预算（如 max_rbs_per_batch 为 null 或命令行仅传 --batch-size）时生效。
     "batch_size": 16,
+    // 动态分桶采样的单批总 RB 预算；CGNN 每 RB 激活显存开销高于 BiLSTM，默认收紧至 1200（设为 0 或 "auto" 表示纯自动显存探测）。
     "max_rbs_per_batch": 1200,
+    // 启用动态 RB 预算时的单批样本数上限，防止极小 RB 桶批大小过大而减少每轮梯度更新次数。
     "max_batch_size": 128,
+    // 是否在 CUDA 训练启动前执行单步无副作用显存探测，按实测 MB/RB 自动向下钳位 max_rbs_per_batch 以防 OOM。
     "auto_vram_budget": true,
+    // 自动显存校准允许占用的当前剩余 GPU 显存目标比例，推荐范围 (0.1, 0.95]。
     "vram_budget_fraction": 0.8,
+    // DataLoader 并行数据加载进程数；设为 0 时在主进程同步读取（同时不启用 persistent_workers 与 prefetch_factor）。
     "num_workers": 12,
+    // 每个 DataLoader worker 预取的批次数；仅在 num_workers > 0 时生效。
     "prefetch_factor": 4,
+    // AdamW 优化器初始学习率；后续由 ReduceLROnPlateau（factor=0.5, patience=3, min_lr=1e-6）按验证损失自动衰减。
     "learning_rate": 0.0005,
+    // AdamW 权重衰减（L2 正则化）系数。
     "weight_decay": 0.0001,
+    // 梯度范数裁剪上限（L2 范数），用于稳定深层迭代训练。
     "gradient_clip_norm": 1.0,
+    // 早停耐心轮数：验证集总损失连续未刷新历史最优值达到该轮数时停止训练。
     "early_stop_patience": 10,
+    // 是否在 CUDA 设备上启用自动混合精度训练（torch.amp + GradScaler）；在 CPU 上运行会自动忽略。
     "amp": true,
-    "seed": 42
+    // 全局随机种子，统一控制数据集划分、采样打乱以及 Python/NumPy/PyTorch 随机数状态。
+    "seed": 42,
   },
+
+  // 按 (MCS, Qm, RB, 离散 SNR) 分层划分数据集的比例（三项均须非负且总和必须为 1.0）。
   "split": {
+    // 训练集样本占比。
     "train": 0.8,
+    // 验证集样本占比，用于学习率调度、早停判断及 best.pt 选取。
     "validation": 0.1,
-    "test": 0.1
+    // 留出测试集样本占比，不参与训练调参，仅用于最终独立评估。
+    "test": 0.1,
   },
+
+  // 多任务掩码损失权重与逐轮深监督聚合策略（传入 ReceiverLoss）。
   "loss": {
+    // 有效数据 RE 与有效比特位上的编码比特二元交叉熵（BCEWithLogits）损失权重。
     "bit_weight": 1.0,
+    // 均衡后星座符号相对发送参考符号的归一化误差功率（MSE）损失权重。
     "symbol_weight": 0.2,
+    // 数据 RE 上精细化有效信道相对 ideal_channel 的相对误差损失权重；仅当数据集含 ideal_channel 且该值 > 0 时生效。
     "channel_weight": 0.05,
+    // DM-RS 导频 RE 上由估计信道重建接收信号的一致性误差损失权重。
     "pilot_weight": 0.05,
-    "iteration_loss_reduction": "sum"
-  }
+    // 逐轮深监督损失聚合方式："sum" 表示跨轮累加（默认），"mean" 表示按轮次权重和平均。
+    "iteration_loss_reduction": "sum",
+  },
 }

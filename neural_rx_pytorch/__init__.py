@@ -5,7 +5,12 @@
 历史卷积接收机（``NeuralPDSCHReceiver``）以及架构工厂工具，供训练、验证与推理脚本统一导入。
 """
 
-from .config import get_preset_config_path, load_config, resolve_runtime_config
+from .config import (
+    get_preset_config_path,
+    load_config,
+    loads_json5,
+    resolve_runtime_config,
+)
 from .data import MatlabH5Dataset, ResourceGridBatchSampler, padded_collate
 from .lstm_receiver import AXIAL_RBLSTM_ARCHITECTURE, AxialRBLSTMReceiver
 from .model import NeuralPDSCHReceiver
@@ -40,6 +45,7 @@ __all__ = [
     "get_model_architecture",
     "get_preset_config_path",
     "load_config",
+    "loads_json5",
     "normalize_architecture",
     "padded_collate",
     "resolve_architecture",

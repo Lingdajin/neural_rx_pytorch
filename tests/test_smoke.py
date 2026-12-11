@@ -14,7 +14,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from neural_rx_pytorch.config import get_preset_config_path, load_config
+from neural_rx_pytorch.config import get_preset_config_path, load_config, loads_json5
 from neural_rx_pytorch.data import (
     MatlabH5Dataset,
     ResourceGridBatchSampler,
@@ -2434,6 +2434,41 @@ class ReceiverSmokeTest(unittest.TestCase):
                 if id(param) not in unrouted_params
             )
         )
+
+    def test_json5_config_parsing_and_preset_compatibility(self) -> None:
+        """验证内置 JSON5 解析器对注释、尾随逗号、扩展语法及仓库预设配置的兼容性。"""
+        sample = """
+        /* 顶部块注释，包含 // 与 "引号" */
+        {
+          // 单行注释
+          unquoted_key: 'single // not a comment /* still string */',
+          "quoted": "line1\\\nline2",
+          numbers: [+42, -0.5, .25, 5., 0x10, 1e-3,],
+          flags: [true, false, null,], // 尾随逗号 + 行尾注释
+        }
+        """
+        parsed = loads_json5(sample)
+        self.assertEqual(
+            parsed,
+            {
+                "unquoted_key": "single // not a comment /* still string */",
+                "quoted": "line1line2",
+                "numbers": [42, -0.5, 0.25, 5.0, 16, 1e-3],
+                "flags": [True, False, None],
+            },
+        )
+        with self.assertRaises(ValueError):
+            loads_json5("/* unterminated comment")
+        with self.assertRaises(ValueError):
+            loads_json5('{"a": 01}')
+
+        # 确认两份带 JSON5 中文注释的内置预设配置均可完整加载且字段类型无误。
+        bilstm_cfg = load_config(get_preset_config_path("bilstm"))
+        cgnn_cfg = load_config(get_preset_config_path("cgnn"))
+        self.assertEqual(bilstm_cfg["model"]["architecture"], AXIAL_RBLSTM_ARCHITECTURE)
+        self.assertEqual(bilstm_cfg["training"]["max_rbs_per_batch"], 2730)
+        self.assertEqual(cgnn_cfg["model"]["architecture"], LEGACY_CNN_ARCHITECTURE)
+        self.assertEqual(cgnn_cfg["training"]["max_rbs_per_batch"], 1200)
 
 
 if __name__ == "__main__":
