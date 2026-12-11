@@ -27,6 +27,10 @@ from neural_rx_pytorch.lstm_receiver import (
     AxialRBLSTMReceiver,
     FrequencyRBBiLSTM,
     LayerAxisBiLSTM,
+    LocalConvHead,
+    LocalConvPilotInProj,
+    MaskedDepthwiseSeparableConv2d,
+    PointwiseHead,
 )
 from neural_rx_pytorch.metrics import masked_ber
 from neural_rx_pytorch.model import NeuralPDSCHReceiver
@@ -1520,6 +1524,7 @@ class ReceiverSmokeTest(unittest.TestCase):
         self.assertEqual(adapted_to_bilstm["hidden_channels"], 8)
         self.assertEqual(adapted_to_bilstm["layer_lstm_hidden"], 48)
         self.assertEqual(adapted_to_bilstm["layer_lstm_layers"], 1)
+        self.assertTrue(adapted_to_bilstm["use_local_conv"])
         self.assertFalse(adapted_to_bilstm["deep_supervision"])
         self.assertNotIn("num_iterations", adapted_to_bilstm)
         self.assertIsInstance(build_receiver(adapted_to_bilstm), AxialRBLSTMReceiver)
@@ -2137,6 +2142,298 @@ class ReceiverSmokeTest(unittest.TestCase):
         loss.backward()
         model.zero_grad(set_to_none=True)
         torch.cuda.empty_cache()
+
+    def test_v5_hybrid_local_conv_topology_padding_isolation_and_truncation(self) -> None:
+        """验证 V5 精准局部混合卷积的拓扑结构、NHWC 布局、变长 RB 零补零污染、深监督与推理截断。"""
+        torch.manual_seed(2027)
+        preset_cfg = load_config(get_preset_config_path("bilstm"))
+        self.assertTrue(preset_cfg["model"].get("use_local_conv"))
+
+        model = build_receiver(
+            {
+                "architecture": AXIAL_RBLSTM_ARCHITECTURE,
+                "max_bits_per_symbol": 10,
+                "hidden_channels": 16,
+                "condition_channels": 8,
+                "pilot_channels": 8,
+                "pilot_rb_subcarrier_dim": 4,
+                "pilot_rb_lstm_hidden": 8,
+                "pilot_time_lstm_hidden": 4,
+                "num_blocks": 2,
+                "time_lstm_hidden": 8,
+                "rb_subcarrier_dim": 4,
+                "rb_lstm_hidden": 16,
+                "rb_lstm_layers": 1,
+                "layer_lstm_hidden": 8,
+                "layer_lstm_layers": 1,
+                "max_num_rbs": 275,
+                "supported_qm": [2, 4, 6, 8, 10],
+                "use_num_rbs_condition": False,
+                "gradient_checkpointing": False,
+                "deep_supervision": True,
+                "use_local_conv": True,
+            }
+        )
+        self.assertIsInstance(model, AxialRBLSTMReceiver)
+        self.assertTrue(model.use_local_conv)
+
+        # 1. 核验 V5 各子模块拓扑与 NHWC (channels_last) 权重布局。
+        self.assertIsInstance(model.pilot_encoder.in_proj, LocalConvPilotInProj)
+        self.assertIsNone(model.pilot_encoder.freq_rb_bilstm.local_freq_conv)
+        for init_mod in model.state_inits.values():
+            self.assertTrue(init_mod.use_local_conv)
+            self.assertIsInstance(init_mod.conv1, MaskedDepthwiseSeparableConv2d)
+            self.assertIsInstance(init_mod.linear2, torch.nn.Linear)
+        for block in model.blocks:
+            self.assertIsInstance(
+                block.freq_rb_bilstm.local_freq_conv, MaskedDepthwiseSeparableConv2d
+            )
+            self.assertEqual(
+                block.freq_rb_bilstm.local_freq_conv.depthwise.kernel_size, (1, 3)
+            )
+            self.assertFalse(
+                any(isinstance(m, torch.nn.Conv2d) for m in block.time_bilstm.modules())
+            )
+            self.assertFalse(
+                any(isinstance(m, torch.nn.Conv2d) for m in block.layer_bilstm.modules())
+            )
+        for head in model.symbol_heads.values():
+            self.assertIsInstance(head, PointwiseHead)
+        for head in model.bit_heads.values():
+            self.assertIsInstance(head, PointwiseHead)
+        self.assertIsInstance(model.channel_head, LocalConvHead)
+        self.assertFalse(
+            any(isinstance(m, torch.nn.GroupNorm) for m in model.modules())
+        )
+        for mod in model.modules():
+            if isinstance(mod, torch.nn.Conv2d):
+                self.assertTrue(
+                    mod.weight.is_contiguous(memory_format=torch.channels_last)
+                )
+
+        # 2. 混合 RB、混合符号、全 5 种调制阶数下的严格补零隔离（前向误差 < 1e-5，补零位严格为 0）。
+        model.eval()
+        specs = [(4, 1, 2), (6, 2, 4), (4, 3, 6), (6, 2, 8), (6, 4, 10)]
+        max_s = max(s for s, _, _ in specs)
+        max_rbs = max(r for _, r, _ in specs)
+        max_k = max_rbs * 12
+        batch_size = len(specs)
+
+        rx = torch.zeros(batch_size, max_s, max_k, 2, 2)
+        dmrs = torch.zeros(batch_size, max_s, max_k, 2, 2)
+        dmrs_mask = torch.zeros(batch_size, max_s, max_k, 2, dtype=torch.bool)
+        data_mask = torch.zeros(batch_size, max_s, max_k, 2, dtype=torch.bool)
+        tx = torch.zeros(batch_size, max_s, max_k, 2, 2)
+        ideal_h = torch.zeros(batch_size, max_s, max_k, 2, 2, 2)
+        coded_bits = torch.zeros(batch_size, max_s, max_k, 2, 10)
+        qm = torch.tensor([q for _, _, q in specs], dtype=torch.long)
+        code_rate = torch.full((batch_size,), 0.5)
+        num_rbs = torch.tensor([r for _, r, _ in specs], dtype=torch.long)
+        noise_var = torch.full((batch_size,), 0.1)
+
+        for idx, (sym, rbs, order) in enumerate(specs):
+            k_len = rbs * 12
+            rx[idx, :sym, :k_len] = torch.randn(sym, k_len, 2, 2)
+            dmrs_mask[idx, 1, 0:k_len:2, 0] = True
+            dmrs_mask[idx, 1, 1:k_len:2, 1] = True
+            dmrs[idx, :sym, :k_len, :, 0][dmrs_mask[idx, :sym, :k_len]] = 1.0
+            data_mask[idx, :sym, :k_len] = ~dmrs_mask[idx, :sym, :k_len]
+            tx[idx, :sym, :k_len] = torch.randn(sym, k_len, 2, 2)
+            ideal_h[idx, :sym, :k_len, 0, 0, 0] = 1.0
+            ideal_h[idx, :sym, :k_len, 1, 1, 0] = 1.0
+            coded_bits[idx, :sym, :k_len, :, :order] = torch.randint(
+                0, 2, (sym, k_len, 2, order), dtype=torch.float32
+            )
+
+        with torch.no_grad():
+            padded_out = model(
+                rx, dmrs, dmrs_mask, noise_var, data_mask, qm, code_rate, num_rbs
+            )
+            s0, r0, _ = specs[0]
+            k0 = r0 * 12
+            single_out = model(
+                rx[0:1, :s0, :k0],
+                dmrs[0:1, :s0, :k0],
+                dmrs_mask[0:1, :s0, :k0],
+                noise_var[0:1],
+                data_mask[0:1, :s0, :k0],
+                qm[0:1],
+                code_rate[0:1],
+                num_rbs[0:1],
+            )
+            # 同时验证推理截断（num_iterations=1）输出与全轮首轮读出一致。
+            all_eval = model(
+                rx, dmrs, dmrs_mask, noise_var, data_mask, qm, code_rate, num_rbs,
+                return_all_iterations=True,
+            )
+            trunc_1 = model(
+                rx, dmrs, dmrs_mask, noise_var, data_mask, qm, code_rate, num_rbs,
+                num_iterations=1,
+            )
+
+        for key in ("equalized_symbols", "bit_logits", "log_symbol_var", "refined_channel"):
+            torch.testing.assert_close(
+                padded_out[key][0:1, :s0, :k0],
+                single_out[key],
+                atol=1e-5,
+                rtol=1e-5,
+            )
+            self.assertEqual(float(padded_out[key][0, :, k0:].abs().max()), 0.0)
+            self.assertEqual(float(padded_out[key][0, s0:, :].abs().max()), 0.0)
+            torch.testing.assert_close(
+                trunc_1[key], all_eval["iteration_outputs"][0][key], atol=1e-6, rtol=1e-6
+            )
+
+        # 3. 补零区注入极端干扰值 ±1e4，开启梯度检查点与深监督，验证反向梯度零泄漏。
+        model.train()
+        model.gradient_checkpointing = True
+        rx_grad = rx.clone()
+        rx_grad[0, :, k0:] = 1e4
+        rx_grad[0, s0:, :] = -1e4
+        rx_grad.requires_grad_(True)
+        train_out = model(
+            rx_grad, dmrs, dmrs_mask, noise_var, data_mask, qm, code_rate, num_rbs
+        )
+        self.assertEqual(len(train_out["iteration_outputs"]), 2)
+        batch = {
+            "rx_grid": rx_grad,
+            "dmrs_grid": dmrs,
+            "dmrs_mask": dmrs_mask,
+            "data_mask": data_mask,
+            "tx_symbols": tx,
+            "coded_bits": coded_bits,
+            "ideal_channel": ideal_h,
+            "qm": qm,
+            "code_rate": code_rate,
+            "num_rbs": num_rbs,
+            "noise_var": noise_var,
+        }
+        losses = ReceiverLoss()(train_out, batch)
+        self.assertTrue(torch.isfinite(losses["loss"]))
+        losses["loss"].backward()
+        self.assertEqual(float(rx_grad.grad[0, :, k0:].abs().max()), 0.0)
+        self.assertEqual(float(rx_grad.grad[0, s0:, :].abs().max()), 0.0)
+        self.assertTrue(
+            all(
+                param.grad is not None and torch.isfinite(param.grad).all()
+                for param in model.parameters()
+            )
+        )
+
+        # 4. 验证开启全分辨率频域局部卷积旁路的 FrequencyRBBiLSTM 快路径与 packed 路径等价。
+        rb_block = FrequencyRBBiLSTM(
+            hidden_channels=8,
+            rb_subcarrier_dim=4,
+            rb_lstm_hidden=8,
+            rb_lstm_layers=1,
+            use_local_freq_conv=True,
+        )
+        x_fast = torch.randn(2, 2, 4, 36, 8, requires_grad=True)
+        x_packed = x_fast.detach().clone().requires_grad_(True)
+        am = torch.ones(2, 1, 4, 36, 1)
+        vrm = torch.ones(2, 3, dtype=torch.bool)
+        rbl = torch.full((2,), 3, dtype=torch.long)
+        out_fast = rb_block(x_fast, am, rb_lengths_cpu=None, valid_rb_mask=vrm)
+        out_packed = rb_block(x_packed, am, rb_lengths_cpu=rbl, valid_rb_mask=vrm)
+        torch.testing.assert_close(out_fast, out_packed, atol=1e-5, rtol=1e-5)
+        out_fast.square().mean().backward()
+        g_fast = x_fast.grad.detach().clone()
+        rb_block.zero_grad(set_to_none=True)
+        out_packed.square().mean().backward()
+        torch.testing.assert_close(g_fast, x_packed.grad, atol=1e-5, rtol=1e-5)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable for V5 AMP test")
+    def test_v5_hybrid_local_conv_cuda_amp_and_sparse_routing(self) -> None:
+        """验证 V5 在 CUDA FP16 AMP 与异构调制稀疏路由下的前向、反向与梯度隔离。"""
+        device = torch.device("cuda")
+        model = build_receiver(
+            {
+                "architecture": AXIAL_RBLSTM_ARCHITECTURE,
+                "max_bits_per_symbol": 10,
+                "hidden_channels": 16,
+                "condition_channels": 8,
+                "pilot_channels": 8,
+                "pilot_rb_subcarrier_dim": 4,
+                "pilot_rb_lstm_hidden": 8,
+                "pilot_time_lstm_hidden": 4,
+                "num_blocks": 2,
+                "time_lstm_hidden": 8,
+                "rb_subcarrier_dim": 4,
+                "rb_lstm_hidden": 16,
+                "rb_lstm_layers": 1,
+                "layer_lstm_hidden": 8,
+                "layer_lstm_layers": 1,
+                "max_num_rbs": 275,
+                "supported_qm": [2, 4, 6, 8, 10],
+                "use_num_rbs_condition": False,
+                "gradient_checkpointing": True,
+                "deep_supervision": True,
+                "use_local_conv": True,
+            }
+        ).to(device)
+        batch_size, symbols, rbs = 2, 14, 10
+        subcarriers = rbs * 12
+        rx = torch.randn(batch_size, symbols, subcarriers, 2, 2, device=device)
+        dmrs = torch.zeros(batch_size, symbols, subcarriers, 2, 2, device=device)
+        dmrs_mask = torch.zeros(
+            batch_size, symbols, subcarriers, 2, dtype=torch.bool, device=device
+        )
+        dmrs_mask[:, [2, 11], 0::2, 0] = True
+        dmrs_mask[:, [2, 11], 1::2, 1] = True
+        dmrs[..., 0][dmrs_mask] = 1.0
+        data_mask = ~dmrs_mask
+        batch = {
+            "rx_grid": rx,
+            "dmrs_grid": dmrs,
+            "dmrs_mask": dmrs_mask,
+            "data_mask": data_mask,
+            "tx_symbols": torch.randn(batch_size, symbols, subcarriers, 2, 2, device=device),
+            "coded_bits": torch.randint(
+                0, 2, (batch_size, symbols, subcarriers, 2, 10), device=device
+            ).float(),
+            "ideal_channel": torch.randn(
+                batch_size, symbols, subcarriers, 2, 2, 2, device=device
+            ),
+            "qm": torch.tensor([4, 10], dtype=torch.long, device=device),
+            "code_rate": torch.full((batch_size,), 0.6, device=device),
+            "num_rbs": torch.tensor([6, 10], dtype=torch.long, device=device),
+            "noise_var": torch.full((batch_size,), 0.05, device=device),
+        }
+        with torch.amp.autocast("cuda", dtype=torch.float16):
+            outputs = model(
+                batch["rx_grid"],
+                batch["dmrs_grid"],
+                batch["dmrs_mask"],
+                batch["noise_var"],
+                batch["data_mask"],
+                batch["qm"],
+                batch["code_rate"],
+                batch["num_rbs"],
+            )
+            loss = ReceiverLoss()(outputs, batch)["loss"]
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+        unrouted_params: set[int] = set()
+        for group_name in ("state_inits", "symbol_heads", "bit_heads"):
+            module_dict = getattr(model, group_name)
+            for routed_key in ("4", "10"):
+                self.assertTrue(
+                    all(
+                        param.grad is not None and torch.isfinite(param.grad).all()
+                        for param in module_dict[routed_key].parameters()
+                    )
+                )
+            for skipped_key in ("2", "6", "8"):
+                for param in module_dict[skipped_key].parameters():
+                    unrouted_params.add(id(param))
+                    self.assertIsNone(param.grad)
+        self.assertTrue(
+            all(
+                param.grad is not None and torch.isfinite(param.grad).all()
+                for param in model.parameters()
+                if id(param) not in unrouted_params
+            )
+        )
 
 
 if __name__ == "__main__":

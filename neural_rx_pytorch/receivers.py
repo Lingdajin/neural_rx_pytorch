@@ -1,9 +1,9 @@
 """神经接收机架构解析、配置适配与工厂构建工具。
 
-本模块统一管理仓库支持的所有 2x2 MIMO PDSCH 接收机架构（包括默认路线 B 三轴纯 BiLSTM
-``rb_axial_bilstm_v1`` 与卷积图网络 ``joint_dmrs_cgnn_v1``），提供短别名归一化、
-跨架构模型配置适配及动态实例化能力，供训练、验证、推理、星座导出与参数统计脚本使用，
-同时保持对历史卷积接收机配置与检查点的向后兼容。
+本模块统一管理仓库支持的所有 2x2 MIMO PDSCH 接收机架构（包括默认三轴 BiLSTM +
+V5 精准局部混合卷积架构 ``rb_axial_bilstm_v1`` 与卷积图网络 ``joint_dmrs_cgnn_v1``），
+提供短别名归一化、跨架构模型配置适配及动态实例化能力，供训练、验证、推理、星座导出与
+参数统计脚本使用，同时保持对历史卷积与纯 BiLSTM 检查点的向后兼容。
 """
 
 from __future__ import annotations
@@ -69,6 +69,7 @@ _DEFAULT_MODEL_CONFIGS: dict[str, dict[str, Any]] = {
         "gradient_checkpointing": False,
         "validate_masks": False,
         "deep_supervision": True,
+        "use_local_conv": True,
     },
     LEGACY_CNN_ARCHITECTURE: {
         "architecture": LEGACY_CNN_ARCHITECTURE,

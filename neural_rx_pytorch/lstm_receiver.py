@@ -1,16 +1,27 @@
-"""面向 2x2 MIMO 5G NR PDSCH 的三轴解耦纯 BiLSTM 神经接收机（路线 B）。
+"""面向 2x2 MIMO 5G NR PDSCH 的三轴解耦 BiLSTM 神经接收机（支持 V5 精准局部混合卷积）。
 
-本模块实现 ``AxialRBLSTMReceiver``（架构标识 ``rb_axial_bilstm_v1``），全程不使用
-2D 卷积，由稀疏导频双向传播模块（``AxialPilotPropagator``）、证据拼接、按调制阶数
-稀疏路由的状态初始化模块字典（``state_inits``）、三轴纯 BiLSTM 堆叠块（时间轴 BiLSTM
-+ 频域 RB 级 BiLSTM + 逐 RE 空间层轴 BiLSTM 跨层融合）以及纯 MLP 多任务输出头（按调制
-阶数稀疏路由的 ``symbol_heads`` 与 ``bit_heads``，加跨调制共享的 ``channel_head``）组成，
-通过将多 RB 拆分后按序列送入双向 LSTM 实现任意 RB 带宽自适应（支持 ``1..275`` RB）。
+本模块实现 ``AxialRBLSTMReceiver``（架构标识 ``rb_axial_bilstm_v1``），由稀疏导频
+双向传播模块（``AxialPilotPropagator``）、证据拼接、按调制阶数稀疏路由的状态初始化
+模块字典（``state_inits``）、三轴 BiLSTM 堆叠块（时间轴 BiLSTM + 频域 RB 级 BiLSTM
++ 逐 RE 空间层轴 BiLSTM 跨层融合）以及多任务输出头（按调制阶数稀疏路由的
+``symbol_heads`` 与 ``bit_heads``，加跨调制共享的 ``channel_head``）组成，通过将多
+RB 拆分后按序列送入双向 LSTM 实现任意 RB 带宽自适应（支持 ``1..275`` RB）。
+
+支持通过配置项 ``use_local_conv`` 启用 **V5 精准局部混合卷积**（默认预设开启，构造器
+默认值保持 ``False`` 以向后兼容既有纯 MLP 检查点与零卷积消融实验）：
+- ``pilot_encoder.in_proj``：2 层严格掩码 ``3x3`` 深度可分离卷积（NHWC 零拷贝布局），
+  在 RB 打包前直接完成 Comb-2 奇偶导频局部插值；
+- ``state_inits``：1 层严格掩码 ``3x3`` 深度可分离卷积 + 1 层逐 RE 线性映射；
+- 主干 ``FrequencyRBBiLSTM``：并联全分辨率频域局部 ``(1, 3)`` 深度可分离卷积残差旁路，
+  绕过 RB Token 压缩瓶颈并缝合跨 RB 边界；
+- ``channel_head``：跨调制共享的严格掩码 ``3x3`` 深度可分离卷积读出头，直击高 SNR
+  信道估计精度平台；``symbol_heads`` 与 ``bit_heads`` 保持逐 RE MLP 以保留高阶 QAM
+  判决边界锐度并避免深监督 3x 卷积读出开销。
 
 设计约束与物理约定：
 1. 严禁输入 ``channel_est``、``ideal_channel`` 或 ``traditional_eq``，仅使用接收
    网格、已知 DM-RS、掩码、噪声方差与调制编码元信息；
-2. 全程采用逐 RE ``LayerNorm``、固定尺度导频距离、RB 内周期位置编码与
+2. 全程采用逐 RE ``LayerNorm``、固定尺度导频距离、RB 内周期位置编码、逐层掩码清零与
    ``pack_padded_sequence``，确保混合 RB 批次中的补零区域不污染有效 RE 的前向输出
    与反向梯度；
 3. 状态初始化、符号头与比特头均按样本 ``qm`` 稀疏路由：训练时各调制分支仅接收对应
@@ -172,6 +183,155 @@ def _run_bilstm_chunked(
     return torch.cat(chunks, dim=0)
 
 
+class MaskedDepthwiseSeparableConv2d(nn.Module):
+    """面向通道末维网格 ``[B, L, S, K, C]`` 的严格掩码深度可分离卷积模块。
+
+    权重原生以 ``torch.channels_last``（NHWC）格式存放，直接零拷贝视图映射通道末维输入，
+    避免 NCHW 往返转置开销；同时在深度卷积入口与逐点卷积出口均乘以 ``active_mask``，
+    确保混合变长 RB/符号批次中补零位置在前向输出与反向梯度上均严格零泄漏。
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: tuple[int, int] = (3, 3),
+        padding: tuple[int, int] = (1, 1),
+        mid_activation: bool = False,
+        bias: bool = True,
+    ) -> None:
+        """初始化 NHWC 布局的深度可分离二维卷积层。
+
+        Args:
+            in_channels: 输入特征通道数。
+            out_channels: 输出特征通道数。
+            kernel_size: 深度卷积核尺寸 ``(k_sym, k_sc)``，如 ``(3, 3)`` 或频域 ``(1, 3)``。
+            padding: 深度卷积零填充量 ``(p_sym, p_sc)``，须保持输出时频尺寸不变。
+            mid_activation: 是否在深度卷积与逐点卷积之间插入 ``SiLU`` 非线性激活；
+                用于残差旁路以保持末层线性投影的正负对称性。
+            bias: 逐点 ``1x1`` 卷积是否启用偏置项。
+        """
+        super().__init__()
+        self.mid_activation = bool(mid_activation)
+        # 深度卷积禁用偏置，防止补零位置在卷积核边缘叠加常数偏置；权重统一存为 channels_last。
+        self.depthwise = nn.Conv2d(
+            in_channels,
+            in_channels,
+            kernel_size=kernel_size,
+            padding=padding,
+            groups=in_channels,
+            bias=False,
+        ).to(memory_format=torch.channels_last)
+        self.pointwise = nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size=1,
+            bias=bias,
+        ).to(memory_format=torch.channels_last)
+
+    def forward(
+        self,
+        inputs: Tensor,
+        active_mask: Tensor,
+        *,
+        input_is_masked: bool = False,
+        mask_output: bool = True,
+    ) -> Tensor:
+        """在通道末维网格上执行严格掩码深度可分离卷积。
+
+        Args:
+            inputs: 通道末维输入张量，形状为 ``[B, L, S, K, C_in]``。
+            active_mask: 有效 RE 浮点掩码，形状为 ``[B, 1, S, K, 1]``。
+            input_is_masked: 调用方是否已保证输入补零区域严格为零；为 ``True`` 时跳过重复入口
+                掩码乘法，避免冗余全网格读写与反传激活缓存。
+            mask_output: 是否在卷积出口立即乘以 ``active_mask``；当紧邻下游仅含逐 RE 算子且
+                由调用方统一做末尾掩码时可设为 ``False`` 以减少重复访存。
+
+        Returns:
+            卷积输出张量，形状为 ``[B, L, S, K, C_out]``。
+        """
+        mask = (
+            active_mask.to(dtype=inputs.dtype)
+            if (not input_is_masked or mask_output)
+            else None
+        )
+        # 入口确保补零区域为零，使边缘有效 RE 在混合批与单样本下看到的右侧零邻域完全一致。
+        if input_is_masked:
+            masked_inputs = inputs.contiguous()
+        else:
+            assert mask is not None
+            masked_inputs = (inputs * mask).contiguous()
+        batch, layers, symbols, subcarriers, channels = masked_inputs.shape
+        x_nhwc = masked_inputs.reshape(
+            batch * layers, symbols, subcarriers, channels
+        ).permute(0, 3, 1, 2)
+        hidden = self.depthwise(x_nhwc)
+        if self.mid_activation:
+            hidden = F.silu(hidden)
+        out_nhwc = self.pointwise(hidden)
+        out_channels = out_nhwc.shape[1]
+        output = out_nhwc.permute(0, 2, 3, 1).reshape(
+            batch, layers, symbols, subcarriers, out_channels
+        )
+        if mask_output:
+            assert mask is not None
+            # 出口立即清零补零位，阻断下层空间卷积读入溢出值及反向梯度从补零区回传。
+            return output * mask
+        return output
+
+
+class LocalConvPilotInProj(nn.Module):
+    """基于两层严格掩码 ``3x3`` 深度可分离卷积的稀疏导频入口投影模块（V5 前端）。
+
+    在进入 RB 打包压缩前，先通过两层 ``3x3`` 深度可分离卷积直接覆盖相邻奇偶子载波与符号，
+    以平移等变方式完成 Comb-2 DM-RS 局部导频补全，并在每层归一化激活后立即清零补零区。
+    """
+
+    def __init__(self, in_channels: int, pilot_channels: int) -> None:
+        """初始化两层局部卷积导频输入编码器。
+
+        Args:
+            in_channels: 原始证据通道数 ``C_raw``。
+            pilot_channels: 导频传播隐状态通道数 ``C_pilot``。
+        """
+        super().__init__()
+        self.conv1 = MaskedDepthwiseSeparableConv2d(
+            in_channels, pilot_channels, kernel_size=(3, 3), padding=(1, 1)
+        )
+        self.norm1 = nn.LayerNorm(pilot_channels)
+        self.conv2 = MaskedDepthwiseSeparableConv2d(
+            pilot_channels, pilot_channels, kernel_size=(3, 3), padding=(1, 1)
+        )
+        self.norm2 = nn.LayerNorm(pilot_channels)
+
+    def forward(self, raw_evidence: Tensor, active_mask: Tensor) -> Tensor:
+        """对原始证据执行两层局部时频卷积映射并保持严格补零隔离。
+
+        Args:
+            raw_evidence: 原始物理证据，形状为 ``[B, L, S, K, C_raw]``。
+            active_mask: 有效 RE 浮点掩码，形状为 ``[B, 1, S, K, 1]``。
+
+        Returns:
+            局部导频增强特征，形状为 ``[B, L, S, K, C_pilot]``，补零位严格为零。
+        """
+        mask = active_mask.to(dtype=raw_evidence.dtype)
+        # 两层空间卷积之间必须乘 mask 清零补零位与 LayerNorm 偏置，杜绝第 2 层将补零值反卷回有效边缘 RE。
+        hidden = (
+            F.silu(self.norm1(self.conv1(raw_evidence, active_mask, mask_output=False)))
+            * mask
+        )
+        return (
+            F.silu(
+                self.norm2(
+                    self.conv2(
+                        hidden, active_mask, input_is_masked=True, mask_output=False
+                    )
+                )
+            )
+            * mask
+        )
+
+
 class TimeAxisBiLSTM(nn.Module):
     """沿 OFDM 符号时间轴的双向 LSTM 残差模块。
 
@@ -239,12 +399,13 @@ class TimeAxisBiLSTM(nn.Module):
 
 
 class FrequencyRBBiLSTM(nn.Module):
-    """频域 RB 级拆分双向 LSTM 残差模块（路线 B 核心）。
+    """频域 RB 级拆分双向 LSTM 残差模块（可选并联全分辨率频域局部卷积旁路）。
 
-    在每个 OFDM 符号内，将每个 RB 的 12 个子载波经轻量线性降维后拼接为 1 个 RB Token
+    在每个 OFDM 符号内，主路将每个 RB 的 12 个子载波经轻量线性降维后拼接为 1 个 RB Token
     （形状 ``[B*L*S, N_RB, 12*d_rb]``），通过 ``pack_padded_sequence`` 按真实
-    ``num_rbs`` 送入双向 LSTM 完成跨 RB 频域建模与 RB 内子载波联合插值，再映射回
-    12 个子载波并与主干特征残差相加。
+    ``num_rbs`` 送入双向 LSTM 完成跨 RB 长程频域建模；当启用 ``use_local_freq_conv``
+    时，并联一条不降维、不打 RB 包的全分辨率 ``(1, 3)`` 频域深度可分离卷积残差旁路，
+    以零瓶颈方式补齐 RB 内 Comb-2 相邻子载波精细插值并无缝衔接跨 RB 边界。
     """
 
     def __init__(
@@ -253,17 +414,20 @@ class FrequencyRBBiLSTM(nn.Module):
         rb_subcarrier_dim: int,
         rb_lstm_hidden: int,
         rb_lstm_layers: int = 1,
+        use_local_freq_conv: bool = False,
     ) -> None:
-        """初始化频域 RB 级双向 LSTM 模块。
+        """初始化频域 RB 级双向 LSTM 模块及可选的全分辨率频域局部卷积旁路。
 
         Args:
             hidden_channels: 逐 RE 主干通道维度 ``d``。
             rb_subcarrier_dim: RB 打包前每个子载波的投影维度 ``d_rb``。
             rb_lstm_hidden: 单向频域 RB-BiLSTM 隐状态维度。
             rb_lstm_layers: 频域 RB-BiLSTM 堆叠层数。
+            use_local_freq_conv: 是否并联全分辨率 ``(1, 3)`` 频域深度可分离卷积残差旁路。
         """
         super().__init__()
         self.rb_subcarrier_dim = rb_subcarrier_dim
+        self.use_local_freq_conv = bool(use_local_freq_conv)
         rb_token_dim = SUBCARRIERS_PER_RB * rb_subcarrier_dim
 
         self.in_norm = nn.LayerNorm(hidden_channels)
@@ -281,6 +445,24 @@ class FrequencyRBBiLSTM(nn.Module):
         self.subcarrier_up = nn.Linear(rb_subcarrier_dim, hidden_channels)
         self.gamma = nn.Parameter(torch.full((hidden_channels,), 0.1))
 
+        if self.use_local_freq_conv:
+            # 沿子载波轴执行核尺寸 (1, 3) 的 NHWC 深度可分离卷积，数学等价于 Conv1d(k=3) 但免转置拷贝。
+            self.local_freq_conv: MaskedDepthwiseSeparableConv2d | None = (
+                MaskedDepthwiseSeparableConv2d(
+                    hidden_channels,
+                    hidden_channels,
+                    kernel_size=(1, 3),
+                    padding=(0, 1),
+                    mid_activation=True,
+                )
+            )
+            self.local_gamma: nn.Parameter | None = nn.Parameter(
+                torch.full((hidden_channels,), 0.1)
+            )
+        else:
+            self.local_freq_conv = None
+            self.local_gamma = None
+
     def forward(
         self,
         state: Tensor,
@@ -288,7 +470,7 @@ class FrequencyRBBiLSTM(nn.Module):
         rb_lengths_cpu: Tensor | None,
         valid_rb_mask: Tensor,
     ) -> Tensor:
-        """按 RB 拆分频域网格并执行双向 LSTM 序列建模。
+        """按 RB 拆分频域网格并执行双向 LSTM（及可选局部卷积旁路）残差更新。
 
         当 ``rb_lengths_cpu`` 为 ``None``（同 RB 桶批次，所有样本真实 RB 数均等于
         ``max_rbs``）时，直接调用连续 ``nn.LSTM`` 快路径，省去 ``pack_padded_sequence``
@@ -302,13 +484,17 @@ class FrequencyRBBiLSTM(nn.Module):
             valid_rb_mask: 有效 RB 布尔掩码，形状为 ``[B, N_RB]``。
 
         Returns:
-            融合频域 RB-BiLSTM 残差后的隐状态，形状为 ``[B, L, S, K, d]``，补零位严格为零。
+            融合频域残差后的隐状态，形状为 ``[B, L, S, K, d]``，补零位严格为零。
         """
         batch, layers, symbols, subcarriers, channels = state.shape
         max_rbs = subcarriers // SUBCARRIERS_PER_RB
+        mask = active_mask.to(dtype=state.dtype)
+
+        # 入口先乘 mask 消除补零位 LayerNorm 偏置，供 RB 主路与可选局部卷积旁路共享。
+        normed = self.in_norm(state) * mask
 
         # 逐 RE 降维并按 12 子载波拼接为 RB 级 Token：[B, L, S, N_RB, 12*d_rb]。
-        compressed = F.silu(self.subcarrier_down(self.in_norm(state)))
+        compressed = F.silu(self.subcarrier_down(normed))
         rb_tokens = compressed.reshape(
             batch, layers, symbols, max_rbs, SUBCARRIERS_PER_RB * self.rb_subcarrier_dim
         )
@@ -343,15 +529,24 @@ class FrequencyRBBiLSTM(nn.Module):
             batch, layers, symbols, subcarriers, channels
         )
         delta = delta * self.gamma
-        return (state + delta) * active_mask.to(dtype=state.dtype)
+        if self.local_freq_conv is not None and self.local_gamma is not None:
+            # normed 已由入口乘以 mask 清零，末尾统一 (state + delta) * mask 即可严格隔离补零区。
+            delta = (
+                delta
+                + self.local_freq_conv(
+                    normed, active_mask, input_is_masked=True, mask_output=False
+                )
+                * self.local_gamma
+            )
+        return (state + delta) * mask
 
 
 class AxialPilotPropagator(nn.Module):
-    """基于纯双向 LSTM 的稀疏导频时频传播模块（无卷积）。
+    """基于双向 LSTM（可选局部卷积入口）的稀疏导频时频传播模块。
 
-    针对 5G NR 稀疏 Comb-2 DM-RS（仅位于少数导频符号的奇偶子载波）采用“先频域 RB
-    双向传播、后时间轴双向传播”的二维可分离顺序：
-    1. 先经逐 RE 线性投影将原始证据映射到 ``pilot_channels`` 维；
+    针对 5G NR 稀疏 Comb-2 DM-RS（仅位于少数导频符号的奇偶子载波）采用“局部入口投影 →
+    频域 RB 双向传播 → 时间轴双向传播”的二维可分离顺序：
+    1. 入口经逐 RE 线性投影（或 V5 两层严格掩码 ``3x3`` 深度可分离卷积）映射至 ``pilot_channels`` 维；
     2. 频域 RB 级 BiLSTM 在导频符号上完成 RB 内 Comb-2 奇偶子载波插值与跨 RB 平滑；
     3. 时间轴 BiLSTM 将频域稠密化后的导频表征沿 OFDM 符号轴传播至全时隙所有数据符号。
     """
@@ -363,8 +558,9 @@ class AxialPilotPropagator(nn.Module):
         rb_subcarrier_dim: int = 8,
         rb_lstm_hidden: int = 48,
         time_lstm_hidden: int = 24,
+        use_local_conv: bool = False,
     ) -> None:
-        """初始化纯 BiLSTM 稀疏导频传播模块。
+        """初始化稀疏导频双向传播模块。
 
         Args:
             in_channels: 原始证据通道数 ``C_raw``。
@@ -372,18 +568,25 @@ class AxialPilotPropagator(nn.Module):
             rb_subcarrier_dim: 导频频域 RB 打包前单子载波投影维度。
             rb_lstm_hidden: 导频频域 RB-BiLSTM 单向隐维。
             time_lstm_hidden: 导频时间轴 BiLSTM 单向隐维。
+            use_local_conv: 为 ``True`` 时使用两层严格掩码 ``3x3`` 深度可分离卷积作为入口投影，
+                在 RB 打包前直接补全相邻奇偶子载波导频观测。
         """
         super().__init__()
-        self.in_proj = nn.Sequential(
-            nn.Linear(in_channels, pilot_channels),
-            nn.LayerNorm(pilot_channels),
-            nn.SiLU(),
-        )
+        self.use_local_conv = bool(use_local_conv)
+        if self.use_local_conv:
+            self.in_proj: nn.Module = LocalConvPilotInProj(in_channels, pilot_channels)
+        else:
+            self.in_proj = nn.Sequential(
+                nn.Linear(in_channels, pilot_channels),
+                nn.LayerNorm(pilot_channels),
+                nn.SiLU(),
+            )
         self.freq_rb_bilstm = FrequencyRBBiLSTM(
             hidden_channels=pilot_channels,
             rb_subcarrier_dim=rb_subcarrier_dim,
             rb_lstm_hidden=rb_lstm_hidden,
             rb_lstm_layers=1,
+            use_local_freq_conv=False,
         )
         self.time_bilstm = TimeAxisBiLSTM(
             hidden_channels=pilot_channels,
@@ -412,7 +615,10 @@ class AxialPilotPropagator(nn.Module):
             稀疏导频传播增强特征，形状为 ``[B, L, S, K, C_pilot]``，补零位置严格为零。
         """
         mask = active_mask.to(dtype=raw_evidence.dtype)
-        pilot_state = self.in_proj(raw_evidence) * mask
+        if self.use_local_conv:
+            pilot_state = self.in_proj(raw_evidence, active_mask)
+        else:
+            pilot_state = self.in_proj(raw_evidence) * mask
         # 先在频域补全 Comb-2 奇偶子载波与跨 RB 导频，再沿时间轴传播至全部 OFDM 符号。
         pilot_state = self.freq_rb_bilstm(
             pilot_state, active_mask, rb_lengths_cpu, valid_rb_mask
@@ -422,28 +628,44 @@ class AxialPilotPropagator(nn.Module):
 
 
 class StateInitializer(nn.Module):
-    """由增强证据初始化主干隐状态的逐 RE 映射模块（无卷积）。
+    """由增强证据初始化主干隐状态的映射模块（支持纯 MLP 与 V5 混合局部卷积）。
 
-    接收“原始证据 + 稀疏导频传播特征”拼接后的增强证据 ``evidence``，通过两层
-    ``Linear + LayerNorm + SiLU`` 生成进入三轴 BiLSTM 堆叠块的初始状态 ``State0``。
+    接收“原始证据 + 稀疏导频传播特征”拼接后的增强证据 ``evidence``，生成进入三轴 BiLSTM
+    堆叠块的初始状态 ``State0``。开启 ``use_local_conv`` 时采用“1 层严格掩码 ``3x3`` 深度
+    可分离卷积 + 1 层逐 RE 线性映射”，否则退化为两层纯逐 RE MLP。
     """
 
-    def __init__(self, evidence_channels: int, hidden_channels: int) -> None:
+    def __init__(
+        self,
+        evidence_channels: int,
+        hidden_channels: int,
+        use_local_conv: bool = False,
+    ) -> None:
         """初始化状态初始化模块。
 
         Args:
             evidence_channels: 拼接后增强证据通道数 ``C_raw + C_pilot``。
             hidden_channels: 主干隐状态维度 ``d``。
+            use_local_conv: 为 ``True`` 时首层采用严格掩码 ``3x3`` 深度可分离卷积以提取局部时频梯度。
         """
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(evidence_channels, hidden_channels),
-            nn.LayerNorm(hidden_channels),
-            nn.SiLU(),
-            nn.Linear(hidden_channels, hidden_channels),
-            nn.LayerNorm(hidden_channels),
-            nn.SiLU(),
-        )
+        self.use_local_conv = bool(use_local_conv)
+        if self.use_local_conv:
+            self.conv1 = MaskedDepthwiseSeparableConv2d(
+                evidence_channels, hidden_channels, kernel_size=(3, 3), padding=(1, 1)
+            )
+            self.norm1 = nn.LayerNorm(hidden_channels)
+            self.linear2 = nn.Linear(hidden_channels, hidden_channels)
+            self.norm2 = nn.LayerNorm(hidden_channels)
+        else:
+            self.net = nn.Sequential(
+                nn.Linear(evidence_channels, hidden_channels),
+                nn.LayerNorm(hidden_channels),
+                nn.SiLU(),
+                nn.Linear(hidden_channels, hidden_channels),
+                nn.LayerNorm(hidden_channels),
+                nn.SiLU(),
+            )
 
     def forward(self, evidence: Tensor, active_mask: Tensor) -> Tensor:
         """根据增强证据生成初始逐层隐状态并屏蔽补零区域。
@@ -455,7 +677,12 @@ class StateInitializer(nn.Module):
         Returns:
             初始逐层隐状态 ``State0``，形状为 ``[B, L, S, K, d]``，补零位严格为零。
         """
-        return self.net(evidence) * active_mask.to(dtype=evidence.dtype)
+        mask = active_mask.to(dtype=evidence.dtype)
+        if self.use_local_conv:
+            # norm1、linear2 与 norm2 均为逐 RE 算子，首层入口清零配合末尾统一掩码即可严格隔离补零区。
+            hidden = F.silu(self.norm1(self.conv1(evidence, active_mask, mask_output=False)))
+            return F.silu(self.norm2(self.linear2(hidden))) * mask
+        return self.net(evidence) * mask
 
 
 class LayerAxisBiLSTM(nn.Module):
@@ -541,10 +768,10 @@ class LayerAxisBiLSTM(nn.Module):
 
 
 class AxialRBLSTMBlock(nn.Module):
-    """路线 B 三轴解耦纯 BiLSTM 基础块。
+    """三轴解耦 BiLSTM 基础块（可选并联全分辨率频域局部卷积旁路）。
 
-    每个块顺序执行：时间轴 BiLSTM → 频域 RB 级 BiLSTM → 逐 RE 空间层轴 BiLSTM，
-    沿“时间-频率-空间层”三个正交物理轴统一采用双向循环状态更新，全程不含任何 2D 卷积层。
+    每个块顺序执行：时间轴 BiLSTM → 频域 RB 级 BiLSTM（可选并联 ``(1, 3)`` 频域局部卷积旁路）
+    → 逐 RE 空间层轴 BiLSTM，沿“时间-频率-空间层”三个正交物理轴执行双向循环状态更新。
     """
 
     def __init__(
@@ -557,8 +784,9 @@ class AxialRBLSTMBlock(nn.Module):
         rb_lstm_layers: int,
         layer_lstm_hidden: int = 48,
         layer_lstm_layers: int = 1,
+        use_local_freq_conv: bool = False,
     ) -> None:
-        """初始化三轴解耦纯 BiLSTM 块。
+        """初始化三轴解耦 BiLSTM 块。
 
         Args:
             hidden_channels: 主干通道维度 ``d``。
@@ -569,6 +797,7 @@ class AxialRBLSTMBlock(nn.Module):
             rb_lstm_layers: 频域 RB 级 BiLSTM 层数。
             layer_lstm_hidden: 空间层轴单向 BiLSTM 隐维。
             layer_lstm_layers: 空间层轴 BiLSTM 层数。
+            use_local_freq_conv: 是否在频域 RB-BiLSTM 内并联全分辨率 ``(1, 3)`` 局部卷积旁路。
         """
         super().__init__()
         self.time_bilstm = TimeAxisBiLSTM(hidden_channels, time_lstm_hidden)
@@ -577,6 +806,7 @@ class AxialRBLSTMBlock(nn.Module):
             rb_subcarrier_dim=rb_subcarrier_dim,
             rb_lstm_hidden=rb_lstm_hidden,
             rb_lstm_layers=rb_lstm_layers,
+            use_local_freq_conv=use_local_freq_conv,
         )
         self.layer_bilstm = LayerAxisBiLSTM(
             hidden_channels=hidden_channels,
@@ -643,13 +873,59 @@ class PointwiseHead(nn.Module):
         return self.net(inputs)
 
 
-class AxialRBLSTMReceiver(nn.Module):
-    """基于路线 B 的 2x2 MIMO PDSCH 三轴解耦纯 BiLSTM 神经接收机。
+class LocalConvHead(nn.Module):
+    """基于严格掩码 ``3x3`` 深度可分离卷积的局部平滑输出头（V5 信道读出头）。
 
-    该接收机全程不含任何 2D 卷积层，依次由“稀疏导频双轴 BiLSTM 传播 + 增强证据拼接
-    + 按调制阶数稀疏路由的独立状态初始化 (``state_inits``) + 堆叠三轴 BiLSTM 跨层迭代块
-    (时间轴 + 频域 RB 轴 + 空间层轴) + 按调制阶数稀疏路由的符号头/比特头与跨调制共享信道头”
-    构成，并严格兼容仓库既有的 8 项前向输入与 4 项输出字典契约（含 ``ideal_channel`` 信道标签监督）。
+    利用无线信道在相邻时频 RE 上的物理平滑先验，在输出端执行逐 RE ``LayerNorm`` →
+    严格掩码 ``3x3`` 深度可分离卷积 → ``SiLU`` → 逐 RE 线性映射，压低高 SNR 信道估计误差。
+    """
+
+    def __init__(self, in_channels: int, out_channels: int) -> None:
+        """初始化局部卷积输出头。
+
+        Args:
+            in_channels: 输入隐藏通道维度 ``d``。
+            out_channels: 输出通道维度（2x2 MIMO 有效信道为 ``2 * num_rx_antennas = 4``）。
+        """
+        super().__init__()
+        self.in_norm = nn.LayerNorm(in_channels)
+        self.local_conv = MaskedDepthwiseSeparableConv2d(
+            in_channels, in_channels, kernel_size=(3, 3), padding=(1, 1)
+        )
+        self.out_proj = nn.Linear(in_channels, out_channels)
+
+    def forward(self, inputs: Tensor, active_mask: Tensor) -> Tensor:
+        """在有效网格上执行局部卷积平滑与线性读出，并严格清零补零位置。
+
+        Args:
+            inputs: 通道末维隐状态张量，形状为 ``[B, L, S, K, d]``。
+            active_mask: 有效 RE 浮点掩码，形状为 ``[B, 1, S, K, 1]``。
+
+        Returns:
+            形状为 ``[B, L, S, K, out_channels]`` 的读出张量，补零位严格为零。
+        """
+        mask = active_mask.to(dtype=inputs.dtype)
+        normed = self.in_norm(inputs) * mask
+        # normed 已屏蔽补零位，下游 SiLU 与 out_proj 均为逐 RE 算子，由出口统一掩码截断补零输出与梯度。
+        hidden = F.silu(
+            self.local_conv(normed, active_mask, input_is_masked=True, mask_output=False)
+        )
+        return self.out_proj(hidden) * mask
+
+
+class AxialRBLSTMReceiver(nn.Module):
+    """面向 2x2 MIMO PDSCH 的三轴解耦 BiLSTM 神经接收机（支持 V5 精准局部混合卷积）。
+
+    该接收机依次由“稀疏导频双轴 BiLSTM 传播 + 增强证据拼接 + 按调制阶数稀疏路由的独立
+    状态初始化 (``state_inits``) + 堆叠三轴 BiLSTM 跨层迭代块 (时间轴 + 频域 RB 轴 +
+    空间层轴) + 按调制阶数稀疏路由的符号头/比特头与跨调制共享信道头”构成，并严格兼容仓库
+    既有的 8 项前向输入与 4 项输出字典契约（含 ``ideal_channel`` 信道标签监督）。
+
+    当 ``use_local_conv=True`` 时启用 V5 精准局部混合卷积增强（导频 2 层 ``3x3`` DSConv
+    入口、状态初始化首层 ``3x3`` DSConv、主干频域全分辨率 ``(1, 3)`` DSConv 残差旁路及
+    信道头 ``3x3`` DSConv），同时保留 ``symbol_heads`` 与 ``bit_heads`` 为逐 RE MLP。
+    当 ``use_local_conv=False`` 时退化为全程零 2D 卷积的纯三轴 BiLSTM 架构，保持对历史
+    检查点与纯 LSTM 消融实验的完全兼容。
 
     支持逐轮深监督读出与推理期迭代截断：训练启用 ``deep_supervision`` 时，在每个
     ``AxialRBLSTMBlock`` 迭代块之后均接入共享读出头并输出 ``iteration_outputs`` 供损失
@@ -682,8 +958,9 @@ class AxialRBLSTMReceiver(nn.Module):
         gradient_checkpointing: bool = False,
         validate_masks: bool = True,
         deep_supervision: bool = True,
+        use_local_conv: bool = False,
     ) -> None:
-        """初始化三轴解耦纯 BiLSTM 神经接收机。
+        """初始化三轴解耦 BiLSTM 神经接收机。
 
         Args:
             num_rx_antennas: 接收天线数，当前限定为 2。
@@ -711,6 +988,10 @@ class AxialRBLSTMReceiver(nn.Module):
                 评估与推理阶段始终执行校验，训练阶段关闭可消除多余的 CPU-GPU 同步停顿。
             deep_supervision: 训练模式下默认是否在每轮三轴块之后均接入共享读出层并
                 返回 ``iteration_outputs`` 列表，默认开启以支持推理期自由截断深度。
+            use_local_conv: 是否启用 V5 精准局部混合卷积增强（导频 2 层 ``3x3`` DSConv、
+                状态初始化首层 ``3x3`` DSConv、主干频域 ``(1, 3)`` 全分辨率 DSConv 旁路及
+                信道头 ``3x3`` DSConv）。构造器默认 ``False`` 以兼容历史纯 BiLSTM 检查点，
+                仓库默认预设 ``config/default_2x2.json`` 中默认设为 ``True``。
 
         Raises:
             ValueError: MIMO 规模非 2x2、调制阶数越界或块数/导频通道数/层轴维度非正时抛出。
@@ -736,6 +1017,7 @@ class AxialRBLSTMReceiver(nn.Module):
         self.gradient_checkpointing = bool(gradient_checkpointing)
         self.validate_masks = bool(validate_masks)
         self.deep_supervision = bool(deep_supervision)
+        self.use_local_conv = bool(use_local_conv)
 
         cond_in_dim = 3 if self.use_num_rbs_condition else 2
         self.condition = nn.Sequential(
@@ -765,11 +1047,16 @@ class AxialRBLSTMReceiver(nn.Module):
             rb_subcarrier_dim=pilot_rb_subcarrier_dim,
             rb_lstm_hidden=pilot_rb_lstm_hidden,
             time_lstm_hidden=pilot_time_lstm_hidden,
+            use_local_conv=self.use_local_conv,
         )
         evidence_channels = raw_evidence_channels + pilot_channels
         self.state_inits = nn.ModuleDict(
             {
-                str(order): StateInitializer(evidence_channels, hidden_channels)
+                str(order): StateInitializer(
+                    evidence_channels,
+                    hidden_channels,
+                    use_local_conv=self.use_local_conv,
+                )
                 for order in self.supported_qm
             }
         )
@@ -784,11 +1071,13 @@ class AxialRBLSTMReceiver(nn.Module):
                 rb_lstm_layers=rb_lstm_layers,
                 layer_lstm_hidden=layer_lstm_hidden,
                 layer_lstm_layers=layer_lstm_layers,
+                use_local_freq_conv=self.use_local_conv,
             )
             for _ in range(num_blocks)
         )
 
-        # 符号头与比特头均按调制阶数独立建枝并稀疏路由；信道头跨调制共享。
+        # 符号头与比特头均按调制阶数独立建枝并稀疏路由，始终保持逐 RE MLP 以维护高阶 QAM 判决锐度；
+        # 信道头跨调制共享，启用 V5 局部卷积时采用严格掩码 3x3 深度可分离卷积以平滑有效信道估计。
         self.symbol_heads = nn.ModuleDict(
             {
                 str(order): PointwiseHead(hidden_channels, 3)
@@ -801,7 +1090,11 @@ class AxialRBLSTMReceiver(nn.Module):
                 for order in self.supported_qm
             }
         )
-        self.channel_head = PointwiseHead(hidden_channels, 2 * num_rx_antennas)
+        self.channel_head: nn.Module = (
+            LocalConvHead(hidden_channels, 2 * num_rx_antennas)
+            if self.use_local_conv
+            else PointwiseHead(hidden_channels, 2 * num_rx_antennas)
+        )
 
     @property
     def max_iterations(self) -> int:
@@ -882,8 +1175,13 @@ class AxialRBLSTMReceiver(nn.Module):
         bit_logits = bit_logits * valid_data_mask.to(bit_logits.dtype)[..., None]
 
         # 有效信道输出头：乘回每样本 RMS 恢复物理幅度，与 ideal_channel 对齐。
+        if self.use_local_conv:
+            active_mask_5d = active_grid_mask[:, None, :, :, None].to(state.dtype)
+            raw_channel = self.channel_head(state, active_mask_5d)
+        else:
+            raw_channel = self.channel_head(state)
         channel = (
-            self.channel_head(state)
+            raw_channel
             .reshape(batch, self.num_layers, symbols, subcarriers, self.num_rx_antennas, 2)
             .permute(0, 2, 3, 4, 1, 5)
         )

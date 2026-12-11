@@ -22,7 +22,8 @@
     "use_num_rbs_condition": false,
     "gradient_checkpointing": false,
     "validate_masks": false,
-    "deep_supervision": true
+    "deep_supervision": true,
+    "use_local_conv": true
   },
   "training": {
     "epochs": 50,
