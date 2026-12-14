@@ -12,6 +12,7 @@ from .config import (
     resolve_runtime_config,
 )
 from .data import MatlabH5Dataset, ResourceGridBatchSampler, padded_collate
+from .engine import verify_amp_fp32_consistency
 from .lstm_receiver import AXIAL_RBLSTM_ARCHITECTURE, AxialRBLSTMReceiver
 from .model import NeuralPDSCHReceiver
 from .receivers import (
@@ -50,4 +51,5 @@ __all__ = [
     "padded_collate",
     "resolve_architecture",
     "resolve_runtime_config",
+    "verify_amp_fp32_consistency",
 ]

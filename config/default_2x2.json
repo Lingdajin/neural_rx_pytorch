@@ -25,22 +25,22 @@
     "pilot_channels": 32,
     // 导频传播模块在 RB 打包前的单子载波投影维度（每 RB token 维度为 12 * pilot_rb_subcarrier_dim）。
     "pilot_rb_subcarrier_dim": 8,
-    // 导频传播模块频域 RB-BiLSTM 的单向隐状态维度（双向拼接后为 2 倍）。
-    "pilot_rb_lstm_hidden": 48,
-    // 导频传播模块时间轴 BiLSTM 的单向隐状态维度（双向拼接后为 2 倍）。
-    "pilot_time_lstm_hidden": 24,
+    // 导频传播模块频域 RB-BiLSTM 的单向隐状态维度（32 对齐以规避 cuDNN FP16 Tensor Core RNN 核在 48/80 等非 32 对齐隐维下的静默精度异常）。
+    "pilot_rb_lstm_hidden": 64,
+    // 导频传播模块时间轴 BiLSTM 的单向隐状态维度（32 对齐，双向拼接后为 64）。
+    "pilot_time_lstm_hidden": 32,
     // 堆叠的三轴 BiLSTM 迭代块（AxialRBLSTMBlock）数量，即最大迭代深度；推理期可截断至 1..num_blocks。
     "num_blocks": 3,
-    // 主干时间轴 BiLSTM（跨 OFDM 符号扫描）的单向隐状态维度。
-    "time_lstm_hidden": 48,
+    // 主干时间轴 BiLSTM（跨 OFDM 符号扫描）的单向隐状态维度（32 对齐以保障 AMP FP16 与 FP32 数值一致）。
+    "time_lstm_hidden": 64,
     // 主干频域 RB 打包前的单子载波投影维度 d_rb（每 RB token 维度为 12 * rb_subcarrier_dim）。
     "rb_subcarrier_dim": 16,
-    // 主干频域 RB 级 BiLSTM（跨分配 RB 扫描）的单向隐状态维度。
-    "rb_lstm_hidden": 80,
+    // 主干频域 RB 级 BiLSTM（跨分配 RB 扫描）的单向隐状态维度（32 对齐，避免 80 维命中 cuDNN FP16 RNN 核异常）。
+    "rb_lstm_hidden": 96,
     // 每个三轴迭代块内部频域 RB-BiLSTM 的堆叠层数，须为正整数。
     "rb_lstm_layers": 1,
-    // 主干空间层轴 BiLSTM（逐 RE 跨 L=2 发送层执行双向门控 Bi-SIC）的单向隐状态维度。
-    "layer_lstm_hidden": 48,
+    // 主干空间层轴 BiLSTM（逐 RE 跨 L=2 发送层执行双向门控 Bi-SIC）的单向隐状态维度（32 对齐以保障 AMP FP16 稳定性）。
+    "layer_lstm_hidden": 64,
     // 每个三轴迭代块内部空间层轴 BiLSTM 的堆叠层数，须为正整数。
     "layer_lstm_layers": 1,
     // 系统支持的最大 RB 分配数（5G NR 上限 275），用于数据审计及可选条件归一化。

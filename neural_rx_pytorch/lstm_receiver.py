@@ -133,12 +133,16 @@ def _run_bilstm_chunked(
     sequences: Tensor,
     lengths: Tensor | None = None,
     total_length: int | None = None,
+    force_fp32: bool = False,
 ) -> Tensor:
-    """按安全批上限分块执行 cuDNN BiLSTM，规避大带宽下 16 位批维网格限制。
+    """按安全批上限分块执行 cuDNN BiLSTM，并可选强制 FP32 保护规避半精度核异常。
 
     在 ``num_rbs=273`` 等大带宽场景下，沿时间轴展开的 ``B*L*K`` 或沿空间层轴展开的
     ``B*S*K`` 序列批维可超过 ``10^5``；按 ``MAX_CUDNN_LSTM_BATCH`` 分块调用可避免超出
-    cuDNN 批维网格限制并平滑瞬时工作区显存峰值，且数学结果与整批调用完全等价。
+    cuDNN 批维网格限制并平滑瞬时工作区显存峰值，且数学结果与整批调用完全等价。当
+    ``force_fp32=True`` 且输入位于 CUDA 时，会临时关闭 ``autocast`` 并将输入升至
+    ``float32`` 执行 ``nn.LSTM``，用于规避部分 GPU/cuDNN 版本在非 32 对齐隐维下的
+    FP16 Tensor Core RNN 核静默精度损坏。
 
     Args:
         lstm: 待执行的双向 ``nn.LSTM`` 实例（``batch_first=True``）。
@@ -146,40 +150,53 @@ def _run_bilstm_chunked(
         lengths: 可选变长序列真实长度（CPU ``int64``，形状 ``[N_seq]``）；为 ``None`` 时
             直接走等长连续 cuDNN 快路径。
         total_length: 启用 ``lengths`` 打包时还原的目标总时间步长 ``T``。
+        force_fp32: 为 ``True`` 时在 CUDA 上强制以 ``float32`` 执行 ``nn.LSTM``，
+            并在返回前还原至输入浮点精度。
 
     Returns:
         双向 LSTM 输出张量，形状为 ``[N_seq, T, 2 * hidden_size]``。
     """
-    total_seqs = sequences.shape[0]
-    pad_len = sequences.shape[1] if total_length is None else total_length
-    if total_seqs <= MAX_CUDNN_LSTM_BATCH:
-        if lengths is None:
-            output, _ = lstm(sequences)
-            return output
+    orig_dtype = sequences.dtype
+    use_fp32_guard = bool(force_fp32) and sequences.is_cuda
+
+    def _exec_single(sub_seq: Tensor, sub_lengths: Tensor | None) -> Tensor:
+        """在单个分块上执行等长或打包 BiLSTM。"""
+        if sub_lengths is None:
+            out, _ = lstm(sub_seq)
+            return out
         packed = pack_padded_sequence(
-            sequences, lengths, batch_first=True, enforce_sorted=False
+            sub_seq, sub_lengths, batch_first=True, enforce_sorted=False
         )
         packed_out, _ = lstm(packed)
-        output, _ = pad_packed_sequence(
+        out, _ = pad_packed_sequence(
             packed_out, batch_first=True, total_length=pad_len
         )
-        return output
+        return out
+
+    total_seqs = sequences.shape[0]
+    pad_len = sequences.shape[1] if total_length is None else total_length
+
+    if use_fp32_guard:
+        # 临时关闭 CUDA autocast 并将输入转为 float32，绕过损坏的 cuDNN FP16 RNN 内核。
+        with torch.amp.autocast("cuda", enabled=False):
+            seq_f32 = sequences.float()
+            if total_seqs <= MAX_CUDNN_LSTM_BATCH:
+                return _exec_single(seq_f32, lengths).to(dtype=orig_dtype)
+            chunks_f32: list[Tensor] = []
+            for start in range(0, total_seqs, MAX_CUDNN_LSTM_BATCH):
+                end = min(start + MAX_CUDNN_LSTM_BATCH, total_seqs)
+                sub_len = lengths[start:end] if lengths is not None else None
+                chunks_f32.append(_exec_single(seq_f32[start:end], sub_len))
+            return torch.cat(chunks_f32, dim=0).to(dtype=orig_dtype)
+
+    if total_seqs <= MAX_CUDNN_LSTM_BATCH:
+        return _exec_single(sequences, lengths)
 
     chunks: list[Tensor] = []
     for start in range(0, total_seqs, MAX_CUDNN_LSTM_BATCH):
         end = min(start + MAX_CUDNN_LSTM_BATCH, total_seqs)
-        sub_seq = sequences[start:end]
-        if lengths is None:
-            sub_out, _ = lstm(sub_seq)
-        else:
-            packed = pack_padded_sequence(
-                sub_seq, lengths[start:end], batch_first=True, enforce_sorted=False
-            )
-            packed_out, _ = lstm(packed)
-            sub_out, _ = pad_packed_sequence(
-                packed_out, batch_first=True, total_length=pad_len
-            )
-        chunks.append(sub_out)
+        sub_len = lengths[start:end] if lengths is not None else None
+        chunks.append(_exec_single(sequences[start:end], sub_len))
     return torch.cat(chunks, dim=0)
 
 
@@ -360,6 +377,7 @@ class TimeAxisBiLSTM(nn.Module):
         self.out_proj = nn.Linear(2 * lstm_hidden, hidden_channels)
         # 采用近零 LayerScale 缩放，保证多层堆叠时的训练稳定性。
         self.gamma = nn.Parameter(torch.full((hidden_channels,), 0.1))
+        self.force_fp32_lstm = False
 
     def forward(
         self,
@@ -390,7 +408,13 @@ class TimeAxisBiLSTM(nn.Module):
             if valid_sym_lengths is not None
             else None
         )
-        lstm_out = _run_bilstm_chunked(self.lstm, projected, seq_lengths, symbols)
+        lstm_out = _run_bilstm_chunked(
+            self.lstm,
+            projected,
+            seq_lengths,
+            symbols,
+            force_fp32=self.force_fp32_lstm,
+        )
         delta = self.out_proj(lstm_out) * self.gamma
         delta = delta.reshape(batch, layers, subcarriers, symbols, channels).permute(
             0, 1, 3, 2, 4
@@ -444,6 +468,7 @@ class FrequencyRBBiLSTM(nn.Module):
         self.token_up = nn.Linear(2 * rb_lstm_hidden, rb_token_dim)
         self.subcarrier_up = nn.Linear(rb_subcarrier_dim, hidden_channels)
         self.gamma = nn.Parameter(torch.full((hidden_channels,), 0.1))
+        self.force_fp32_lstm = False
 
         if self.use_local_freq_conv:
             # 沿子载波轴执行核尺寸 (1, 3) 的 NHWC 深度可分离卷积，数学等价于 Conv1d(k=3) 但免转置拷贝。
@@ -502,7 +527,11 @@ class FrequencyRBBiLSTM(nn.Module):
             # 同 RB 桶快路径：无补零 RB，直接连续送入 cuDNN BiLSTM 避免 pack/pad 开销。
             rb_tokens = self.token_norm(rb_tokens)
             flat_tokens = rb_tokens.reshape(batch * layers * symbols, max_rbs, -1)
-            lstm_out, _ = self.rb_lstm(flat_tokens)
+            lstm_out = _run_bilstm_chunked(
+                self.rb_lstm,
+                flat_tokens,
+                force_fp32=self.force_fp32_lstm,
+            )
             lstm_out = self.out_norm(lstm_out).reshape(batch, layers, symbols, max_rbs, -1)
         else:
             rb_tokens = self.token_norm(rb_tokens) * valid_rb_mask[:, None, None, :, None].to(
@@ -511,12 +540,12 @@ class FrequencyRBBiLSTM(nn.Module):
             flat_tokens = rb_tokens.reshape(batch * layers * symbols, max_rbs, -1)
             flat_lengths = rb_lengths_cpu.repeat_interleave(layers * symbols)
             # 混 RB 批次使用 pack_padded_sequence 严格按真实 num_rbs 截断前向与反向状态传递。
-            packed = pack_padded_sequence(
-                flat_tokens, flat_lengths, batch_first=True, enforce_sorted=False
-            )
-            packed_out, _ = self.rb_lstm(packed)
-            lstm_out, _ = pad_packed_sequence(
-                packed_out, batch_first=True, total_length=max_rbs
+            lstm_out = _run_bilstm_chunked(
+                self.rb_lstm,
+                flat_tokens,
+                flat_lengths,
+                max_rbs,
+                force_fp32=self.force_fp32_lstm,
             )
             lstm_out = self.out_norm(lstm_out).reshape(batch, layers, symbols, max_rbs, -1)
             lstm_out = lstm_out * valid_rb_mask[:, None, None, :, None].to(lstm_out.dtype)
@@ -556,8 +585,8 @@ class AxialPilotPropagator(nn.Module):
         in_channels: int,
         pilot_channels: int,
         rb_subcarrier_dim: int = 8,
-        rb_lstm_hidden: int = 48,
-        time_lstm_hidden: int = 24,
+        rb_lstm_hidden: int = 64,
+        time_lstm_hidden: int = 32,
         use_local_conv: bool = False,
     ) -> None:
         """初始化稀疏导频双向传播模块。
@@ -729,6 +758,7 @@ class LayerAxisBiLSTM(nn.Module):
         self.out_proj = nn.Linear(2 * lstm_hidden, hidden_channels)
         # 采用近零 LayerScale 缩放，与时间轴/频域 RB 轴 BiLSTM 保持一致的多层残差稳定性。
         self.gamma = nn.Parameter(torch.full((hidden_channels,), 0.1))
+        self.force_fp32_lstm = False
 
     def forward(
         self,
@@ -759,7 +789,9 @@ class LayerAxisBiLSTM(nn.Module):
         layer_tokens = projected.permute(0, 2, 3, 1, 4).reshape(
             batch * symbols * subcarriers, layers, self.lstm_hidden
         )
-        lstm_out = _run_bilstm_chunked(self.lstm, layer_tokens)
+        lstm_out = _run_bilstm_chunked(
+            self.lstm, layer_tokens, force_fp32=self.force_fp32_lstm
+        )
         delta = self.out_proj(self.out_norm(lstm_out)) * self.gamma
         delta = delta.reshape(batch, symbols, subcarriers, layers, channels).permute(
             0, 3, 1, 2, 4
@@ -782,7 +814,7 @@ class AxialRBLSTMBlock(nn.Module):
         rb_subcarrier_dim: int,
         rb_lstm_hidden: int,
         rb_lstm_layers: int,
-        layer_lstm_hidden: int = 48,
+        layer_lstm_hidden: int = 64,
         layer_lstm_layers: int = 1,
         use_local_freq_conv: bool = False,
     ) -> None:
@@ -943,14 +975,14 @@ class AxialRBLSTMReceiver(nn.Module):
         condition_channels: int = 16,
         pilot_channels: int = 32,
         pilot_rb_subcarrier_dim: int = 8,
-        pilot_rb_lstm_hidden: int = 48,
-        pilot_time_lstm_hidden: int = 24,
+        pilot_rb_lstm_hidden: int = 64,
+        pilot_time_lstm_hidden: int = 32,
         num_blocks: int = 3,
-        time_lstm_hidden: int = 48,
+        time_lstm_hidden: int = 64,
         rb_subcarrier_dim: int = 16,
-        rb_lstm_hidden: int = 80,
+        rb_lstm_hidden: int = 96,
         rb_lstm_layers: int = 1,
-        layer_lstm_hidden: int = 48,
+        layer_lstm_hidden: int = 64,
         layer_lstm_layers: int = 1,
         max_num_rbs: int = 275,
         supported_qm: list[int] | tuple[int, ...] = (2, 4, 6, 8, 10),
@@ -959,6 +991,7 @@ class AxialRBLSTMReceiver(nn.Module):
         validate_masks: bool = True,
         deep_supervision: bool = True,
         use_local_conv: bool = False,
+        force_fp32_lstm: bool = False,
     ) -> None:
         """初始化三轴解耦 BiLSTM 神经接收机。
 
@@ -992,6 +1025,9 @@ class AxialRBLSTMReceiver(nn.Module):
                 状态初始化首层 ``3x3`` DSConv、主干频域 ``(1, 3)`` 全分辨率 DSConv 旁路及
                 信道头 ``3x3`` DSConv）。构造器默认 ``False`` 以兼容历史纯 BiLSTM 检查点，
                 仓库默认预设 ``config/default_2x2.json`` 中默认设为 ``True``。
+            force_fp32_lstm: 是否强制所有内置 ``nn.LSTM`` 在 CUDA 上关闭 ``autocast``
+                并以 ``float32`` 执行，用于在异常 GPU/cuDNN 驱动或非 32 对齐自定义隐维下
+                充当零精度退化回退保护（不影响检查点 ``state_dict`` 结构）。
 
         Raises:
             ValueError: MIMO 规模非 2x2、调制阶数越界或块数/导频通道数/层轴维度非正时抛出。
@@ -1095,6 +1131,25 @@ class AxialRBLSTMReceiver(nn.Module):
             if self.use_local_conv
             else PointwiseHead(hidden_channels, 2 * num_rx_antennas)
         )
+        self.force_fp32_lstm = False
+        self.set_force_fp32_lstm(force_fp32_lstm)
+
+    def set_force_fp32_lstm(self, enabled: bool) -> None:
+        """统一开关全网络全部三轴 BiLSTM 子模块的 FP32 强制保护模式。
+
+        Args:
+            enabled: 为 ``True`` 时强制 ``pilot_encoder`` 与所有 ``AxialRBLSTMBlock``
+                内的 ``nn.LSTM`` 在 CUDA 上以 ``float32`` 执行；为 ``False`` 时恢复
+                跟随外层 ``torch.autocast`` 精度。
+        """
+        flag = bool(enabled)
+        self.force_fp32_lstm = flag
+        self.pilot_encoder.freq_rb_bilstm.force_fp32_lstm = flag
+        self.pilot_encoder.time_bilstm.force_fp32_lstm = flag
+        for block in self.blocks:
+            block.time_bilstm.force_fp32_lstm = flag
+            block.freq_rb_bilstm.force_fp32_lstm = flag
+            block.layer_bilstm.force_fp32_lstm = flag
 
     @property
     def max_iterations(self) -> int:

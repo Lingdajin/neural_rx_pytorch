@@ -27,7 +27,11 @@ from torch.utils.data import DataLoader
 from neural_rx_pytorch.checkpoint import load_checkpoint_file, save_checkpoint
 from neural_rx_pytorch.config import resolve_runtime_config, save_config
 from neural_rx_pytorch.data import MatlabH5Dataset, ResourceGridBatchSampler, padded_collate
-from neural_rx_pytorch.engine import calibrate_max_rbs_per_batch, run_epoch
+from neural_rx_pytorch.engine import (
+    calibrate_max_rbs_per_batch,
+    run_epoch,
+    verify_amp_fp32_consistency,
+)
 from neural_rx_pytorch.losses import ReceiverLoss
 from neural_rx_pytorch.receivers import (
     LEGACY_CNN_ARCHITECTURE,
@@ -356,6 +360,34 @@ def main() -> None:
         stale_epochs = int(checkpoint.get("stale_epochs", 0))
         history = list(checkpoint.get("history", []))
         print(f"Resumed {args.resume} at epoch {start_epoch}")
+
+    if amp_enabled:
+        # 启动前自检 CUDA AMP FP16 与 FP32 的逐 LSTM 及端到端输出一致性，防止 cuDNN 核异常静默污染权重。
+        amp_check = verify_amp_fp32_consistency(
+            model,
+            device,
+            max_num_rbs=train_batch_sampler.max_num_rbs,
+            num_symbols=train_batch_sampler.max_symbols,
+            amp_enabled=amp_enabled,
+            auto_fallback=True,
+        )
+        if amp_check["fallback_applied"]:
+            config["model"]["force_fp32_lstm"] = True
+            print(
+                "[WARNING] CUDA AMP FP16 vs FP32 mismatch detected "
+                f"(lstm_diff={amp_check['initial_max_lstm_diff']:.5f}, "
+                f"output_diff={amp_check['initial_max_output_diff']:.5f}, "
+                f"offending={amp_check['offending_modules']}); "
+                "automatically enabled force_fp32_lstm=True "
+                f"(verified lstm_diff={amp_check['max_lstm_diff']:.5f}, "
+                f"output_diff={amp_check['max_output_diff']:.5f})."
+            )
+        else:
+            print(
+                "CUDA AMP FP16 vs FP32 consistency check passed "
+                f"(max_lstm_diff={amp_check['max_lstm_diff']:.5f}, "
+                f"max_output_diff={amp_check['max_output_diff']:.5f})."
+            )
 
     if dynamic_batching and device.type == "cuda" and auto_vram_budget:
         calibration = calibrate_max_rbs_per_batch(

@@ -20,7 +20,11 @@ from neural_rx_pytorch.data import (
     ResourceGridBatchSampler,
     padded_collate,
 )
-from neural_rx_pytorch.engine import calibrate_max_rbs_per_batch, run_epoch
+from neural_rx_pytorch.engine import (
+    calibrate_max_rbs_per_batch,
+    run_epoch,
+    verify_amp_fp32_consistency,
+)
 from neural_rx_pytorch.losses import ReceiverLoss
 from neural_rx_pytorch.lstm_receiver import (
     AXIAL_RBLSTM_ARCHITECTURE,
@@ -1522,7 +1526,7 @@ class ReceiverSmokeTest(unittest.TestCase):
         self.assertEqual(adapted_to_bilstm["max_bits_per_symbol"], 4)
         self.assertEqual(adapted_to_bilstm["supported_qm"], [2, 4])
         self.assertEqual(adapted_to_bilstm["hidden_channels"], 8)
-        self.assertEqual(adapted_to_bilstm["layer_lstm_hidden"], 48)
+        self.assertEqual(adapted_to_bilstm["layer_lstm_hidden"], 64)
         self.assertEqual(adapted_to_bilstm["layer_lstm_layers"], 1)
         self.assertTrue(adapted_to_bilstm["use_local_conv"])
         self.assertFalse(adapted_to_bilstm["deep_supervision"])
@@ -2469,6 +2473,190 @@ class ReceiverSmokeTest(unittest.TestCase):
         self.assertEqual(bilstm_cfg["training"]["max_rbs_per_batch"], 2730)
         self.assertEqual(cgnn_cfg["model"]["architecture"], LEGACY_CNN_ARCHITECTURE)
         self.assertEqual(cgnn_cfg["training"]["max_rbs_per_batch"], 1200)
+
+    def test_default_bilstm_32_aligned_dims_and_force_fp32_toggle(self) -> None:
+        """验证默认 BiLSTM 预设隐维均为 32 对齐安全尺寸，且 force_fp32_lstm 开关正确下发。"""
+        preset = load_config(get_preset_config_path("bilstm"))["model"]
+        for key, expected in (
+            ("pilot_rb_lstm_hidden", 64),
+            ("pilot_time_lstm_hidden", 32),
+            ("time_lstm_hidden", 64),
+            ("rb_lstm_hidden", 96),
+            ("layer_lstm_hidden", 64),
+        ):
+            self.assertEqual(preset[key], expected)
+            self.assertEqual(preset[key] % 32, 0)
+
+        model = AxialRBLSTMReceiver(
+            hidden_channels=16,
+            condition_channels=8,
+            pilot_channels=8,
+            pilot_rb_subcarrier_dim=2,
+            pilot_rb_lstm_hidden=16,
+            pilot_time_lstm_hidden=16,
+            num_blocks=2,
+            time_lstm_hidden=16,
+            rb_subcarrier_dim=4,
+            rb_lstm_hidden=16,
+            layer_lstm_hidden=16,
+            use_local_conv=True,
+        )
+        self.assertFalse(model.force_fp32_lstm)
+        model.set_force_fp32_lstm(True)
+        self.assertTrue(model.force_fp32_lstm)
+        self.assertTrue(model.pilot_encoder.freq_rb_bilstm.force_fp32_lstm)
+        self.assertTrue(model.pilot_encoder.time_bilstm.force_fp32_lstm)
+        for block in model.blocks:
+            self.assertTrue(block.time_bilstm.force_fp32_lstm)
+            self.assertTrue(block.freq_rb_bilstm.force_fp32_lstm)
+            self.assertTrue(block.layer_bilstm.force_fp32_lstm)
+
+        # CPU 模式下 AMP 一致性校验应安全跳过且不报错。
+        cpu_check = verify_amp_fp32_consistency(
+            model, torch.device("cpu"), amp_enabled=True, auto_fallback=False
+        )
+        self.assertFalse(cpu_check["checked"])
+        self.assertTrue(cpu_check["passed"])
+
+    @unittest.skipUnless(
+        torch.cuda.is_available(), "CUDA unavailable for AMP vs FP32 consistency test"
+    )
+    def test_default_axial_rblstm_cuda_amp_fp32_consistency_and_fallback(self) -> None:
+        """验证默认 32 对齐预设在 CUDA AMP FP16 与 FP32 下严格一致，且异常隐维可被自动保护。"""
+        device = torch.device("cuda")
+        torch.manual_seed(2026)
+        preset_cfg = load_config(get_preset_config_path("bilstm"))["model"]
+        default_model = build_receiver(preset_cfg).to(device).eval()
+
+        # 1. 默认 32 对齐预设必须在不触发回退的前提下直接通过严格 AMP vs FP32 一致性自检。
+        report = verify_amp_fp32_consistency(
+            default_model,
+            device,
+            max_num_rbs=2,
+            num_symbols=14,
+            amp_enabled=True,
+            max_lstm_tol=0.01,
+            max_output_tol=0.02,
+            auto_fallback=False,
+        )
+        self.assertTrue(report["checked"])
+        self.assertTrue(report["passed"])
+        self.assertFalse(report["fallback_applied"])
+        self.assertLess(report["max_lstm_diff"], 0.01)
+        self.assertLess(report["max_output_diff"], 0.02)
+
+        # 2. 反向传播梯度一致性检查：验证 AMP FP16 反传梯度与 FP32 参考无显著偏离。
+        default_model.train()
+        batch_size, symbols, rbs = 2, 14, 2
+        subcarriers = rbs * 12
+        rx = torch.randn(batch_size, symbols, subcarriers, 2, 2, device=device)
+        dmrs_mask = torch.zeros(
+            batch_size, symbols, subcarriers, 2, dtype=torch.bool, device=device
+        )
+        dmrs_mask[:, [2, 11], 0::2, 0] = True
+        dmrs_mask[:, [2, 11], 1::2, 1] = True
+        dmrs = torch.zeros(batch_size, symbols, subcarriers, 2, 2, device=device)
+        dmrs[..., 0][dmrs_mask] = 1.0
+        data_mask = ~dmrs_mask
+        batch = {
+            "rx_grid": rx,
+            "dmrs_grid": dmrs,
+            "dmrs_mask": dmrs_mask,
+            "data_mask": data_mask,
+            "tx_symbols": torch.randn(batch_size, symbols, subcarriers, 2, 2, device=device),
+            "coded_bits": torch.randint(
+                0, 2, (batch_size, symbols, subcarriers, 2, 10), device=device
+            ).float(),
+            "ideal_channel": torch.randn(
+                batch_size, symbols, subcarriers, 2, 2, 2, device=device
+            ),
+            "qm": torch.tensor([4, 10], dtype=torch.long, device=device),
+            "code_rate": torch.full((batch_size,), 0.5, device=device),
+            "num_rbs": torch.full((batch_size,), rbs, dtype=torch.long, device=device),
+            "noise_var": torch.full((batch_size,), 0.05, device=device),
+        }
+        criterion = ReceiverLoss()
+
+        default_model.zero_grad(set_to_none=True)
+        out_fp32 = default_model(
+            batch["rx_grid"],
+            batch["dmrs_grid"],
+            batch["dmrs_mask"],
+            batch["noise_var"],
+            batch["data_mask"],
+            batch["qm"],
+            batch["code_rate"],
+            batch["num_rbs"],
+        )
+        loss_fp32 = criterion(out_fp32, batch)["loss"]
+        loss_fp32.backward()
+        grad_fp32 = default_model.blocks[0].time_bilstm.lstm.weight_hh_l0.grad.detach().clone()
+
+        default_model.zero_grad(set_to_none=True)
+        with torch.amp.autocast("cuda", dtype=torch.float16):
+            out_amp = default_model(
+                batch["rx_grid"],
+                batch["dmrs_grid"],
+                batch["dmrs_mask"],
+                batch["noise_var"],
+                batch["data_mask"],
+                batch["qm"],
+                batch["code_rate"],
+                batch["num_rbs"],
+            )
+            loss_amp = criterion(out_amp, batch)["loss"]
+        loss_amp.backward()
+        grad_amp = default_model.blocks[0].time_bilstm.lstm.weight_hh_l0.grad.detach().clone()
+        rel_grad_diff = float(
+            (grad_amp - grad_fp32).abs().max().item()
+            / max(float(grad_fp32.abs().max().item()), 1e-6)
+        )
+        self.assertLess(rel_grad_diff, 0.02)
+
+        # 3. 验证 force_fp32_lstm=True 与 auto_fallback=True 在非 32 对齐隐维 (48/80) 下均能保证一致性。
+        legacy_dim_cfg = dict(preset_cfg)
+        legacy_dim_cfg.update(
+            {
+                "pilot_rb_lstm_hidden": 48,
+                "pilot_time_lstm_hidden": 24,
+                "time_lstm_hidden": 48,
+                "rb_lstm_hidden": 80,
+                "layer_lstm_hidden": 48,
+            }
+        )
+        legacy_model = build_receiver(legacy_dim_cfg).to(device).eval()
+        # 显式开启 force_fp32_lstm 时单层 LSTM 偏差应降至常规上游 FP16 舍入量级 (< 0.01)。
+        legacy_model.set_force_fp32_lstm(True)
+        guarded_report = verify_amp_fp32_consistency(
+            legacy_model,
+            device,
+            max_num_rbs=2,
+            num_symbols=14,
+            amp_enabled=True,
+            max_lstm_tol=0.01,
+            max_output_tol=0.02,
+            auto_fallback=False,
+        )
+        self.assertTrue(guarded_report["passed"])
+        self.assertLess(guarded_report["max_lstm_diff"], 0.01)
+
+        # 关闭保护并以 auto_fallback=True 校验：在存在 cuDNN 48/80 异常的卡上应自动回退并通过。
+        legacy_model.set_force_fp32_lstm(False)
+        auto_report = verify_amp_fp32_consistency(
+            legacy_model,
+            device,
+            max_num_rbs=2,
+            num_symbols=14,
+            amp_enabled=True,
+            max_lstm_tol=0.02,
+            max_output_tol=0.05,
+            auto_fallback=True,
+        )
+        self.assertTrue(auto_report["passed"])
+        if auto_report["fallback_applied"]:
+            self.assertTrue(legacy_model.force_fp32_lstm)
+            self.assertGreater(auto_report["initial_max_lstm_diff"], 0.02)
+            self.assertLess(auto_report["max_lstm_diff"], 0.01)
 
 
 if __name__ == "__main__":
