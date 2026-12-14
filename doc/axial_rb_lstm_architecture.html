@@ -383,10 +383,11 @@
         <h1>AxialRBLSTMReceiver 模型结构图</h1>
         <span class="arch-pill mono">rb_axial_bilstm_v1</span>
       </div>
-      <p>2×2 MIMO 5G NR PDSCH 三轴解耦 BiLSTM + V5 精准局部混合卷积接收机 — 2层 3×3 DSConv 稀疏导频传播 · 65ch 增强证据 · 首层 3×3 DSConv 调制路由初始化 · 时间/频域RB(+全分辨率 1×3 旁路)/空间层三轴 BiLSTM · 3×3 DSConv 信道头 · 逐轮深监督与推理截断</p>
+      <p>2×2 MIMO 5G NR PDSCH 三轴解耦 BiLSTM（32 对齐安全隐维）+ V5 精修局部混合卷积接收机 — 数据隔离导频入口(逐点基线+3×3 DSConv 残差) · 65ch 增强证据 · 逐 RE MLP 调制路由初始化 · 时间(64)/频域 RB(96+1×3 旁路)/空间层(64)三轴 BiLSTM · 3×3 DSConv 信道头 · 逐轮深监督与推理截断</p>
       <div class="badges">
-        <span class="badge">总参数量 1,113,031 (1.113 M)</span>
-        <span class="badge">三轴 BiLSTM + V5 精准局部 DSConv (NHWC)</span>
+        <span class="badge">总参数量 1,505,545 (1.506 M)</span>
+        <span class="badge">32 对齐安全 BiLSTM (64/32/64/96/64) · AMP/FP32 一致</span>
+        <span class="badge">V5 精修局部 DSConv (NHWC · 导频数据隔离)</span>
         <span class="badge">自适应带宽 1..275 RB · 零补零污染</span>
         <span class="badge">调制路由 Q<sub>m</sub> ∈ {2, 4, 6, 8, 10}</span>
         <span class="badge">逐轮深监督 + 推理截断 (1..3 轮)</span>
@@ -709,21 +710,21 @@
 <rect class="box-cont" x="36" y="486" width="1368" height="192" rx="13" />
 <circle cx="60" cy="508" r="10" fill="var(--cont-badge)" />
 <text class="t-badge-num" x="60" y="511.8" text-anchor="middle">4</text>
-<text class="t-cont-title" x="77" y="512.5" text-anchor="start">稀疏导频双轴传播与增强证据拼接 (self.pilot_encoder，2层 3×3 DSConv 入口 + 双轴 BiLSTM)</text>
-<rect class="chip-comp" x="688" y="499" width="95" height="19" rx="5" />
-<text class="t-mono" x="735.5" y="512" text-anchor="middle">支持梯度检查点</text>
-<g class="node-card" data-tip="V5 前端 LocalConvPilotInProj：2 层严格掩码 3×3 深度可分离卷积 (NHWC 零拷贝)，在 RB 打包前完成 Comb-2 奇偶导频局部插值">
+<text class="t-cont-title" x="77" y="512.5" text-anchor="start">稀疏导频双轴传播与增强证据拼接 (self.pilot_encoder，导频数据隔离 + 逐点基线/3×3 DSConv 残差 + 双轴 BiLSTM)</text>
+<rect class="chip-comp" x="860" y="499" width="95" height="19" rx="5" />
+<text class="t-mono" x="907.5" y="512" text-anchor="middle">支持梯度检查点</text>
+<g class="node-card" data-tip="V5 精修 LocalConvPilotInProj：先按本层 dmrs_mask 屏蔽非导频 rx_features 杜绝随机 QAM 数据符号混叠，再经逐 RE 线性基线 + 2 层 3×3 DSConv 残差 (×γ, 初值 0.1) 完成 Comb-2 局部导频补全">
   <defs><clipPath id="clip_108_528_248_70"><rect x="108" y="528" width="248" height="70" rx="10" /></clipPath></defs>
   <rect class="card-comp" x="108" y="528" width="248" height="70" rx="10" filter="url(#card-shadow)" />
   <rect class="acc-comp" x="108" y="528" width="4" height="70" clip-path="url(#clip_108_528_248_70)" />
   <rect class="chip-comp" x="299" y="534" width="50" height="15" rx="4" />
   <text class="t-tag" fill="var(--comp-accent)" x="324" y="544.6" text-anchor="middle">DSConv</text>
-  <text class="t-node" x="210" y="549" text-anchor="middle">2层 3×3 局部导频入口</text>
-  <text class="t-sub" x="232" y="565.8" text-anchor="middle">2×[DSConv3×3(33→32)→LN→SiLU⊙m]</text>
+  <text class="t-node" x="204" y="549" text-anchor="middle">导频隔离逐点+3×3残差</text>
+  <text class="t-sub" x="232" y="565.8" text-anchor="middle">rx⊙dmrs → Base(33→32)+γ·2×DSConv</text>
   <rect class="chip-comp" x="148" y="574" width="168" height="18" rx="5" />
   <text class="t-mono" x="232" y="586.6" text-anchor="middle">NHWC ⊙ mask [B,2,S,K,32]</text>
 </g>
-<g class="node-card" data-tip="在导频符号上完成 RB 内 Comb-2 插值与跨 RB 平滑">
+<g class="node-card" data-tip="在导频符号上完成 RB 内 Comb-2 插值与跨 RB 平滑（32 对齐隐维 64）">
   <defs><clipPath id="clip_388_528_372_70"><rect x="388" y="528" width="372" height="70" rx="10" /></clipPath></defs>
   <rect class="card-comp" x="388" y="528" width="372" height="70" rx="10" filter="url(#card-shadow)" />
   <rect class="acc-comp" x="388" y="528" width="4" height="70" clip-path="url(#clip_388_528_372_70)" />
@@ -732,18 +733,18 @@
   <text class="t-node" x="574" y="549" text-anchor="middle">频域 RB 级导频 BiLSTM</text>
   <text class="t-sub" x="574" y="565.8" text-anchor="middle">LN→Linear(32→8)→SiLU，RB=12×8=96</text>
   <rect class="chip-comp" x="461.5" y="574" width="225" height="18" rx="5" />
-  <text class="t-mono" x="574" y="586.6" text-anchor="middle">pack BiLSTM(96→48×2) × γ<tspan baseline-shift="sub" font-size="78%">f</tspan> 残差</text>
+  <text class="t-mono" x="574" y="586.6" text-anchor="middle">pack BiLSTM(96→64×2) × γ<tspan baseline-shift="sub" font-size="78%">f</tspan> 残差</text>
 </g>
-<g class="node-card" data-tip="沿 OFDM 符号轴传播至全时隙所有数据符号">
+<g class="node-card" data-tip="沿 OFDM 符号轴传播至全时隙所有数据符号（32 对齐隐维 32）">
   <defs><clipPath id="clip_792_528_336_70"><rect x="792" y="528" width="336" height="70" rx="10" /></clipPath></defs>
   <rect class="card-comp" x="792" y="528" width="336" height="70" rx="10" filter="url(#card-shadow)" />
   <rect class="acc-comp" x="792" y="528" width="4" height="70" clip-path="url(#clip_792_528_336_70)" />
   <rect class="chip-comp" x="1070.6" y="534" width="50.4" height="15" rx="4" />
   <text class="t-tag" fill="var(--comp-accent)" x="1095.8" y="544.6" text-anchor="middle">BiLSTM</text>
   <text class="t-node" x="960" y="549" text-anchor="middle">时间轴导频 BiLSTM</text>
-  <text class="t-sub" x="960" y="565.8" text-anchor="middle">[B·2·K, S, 32] → LN(32)→Linear(32→24)</text>
+  <text class="t-sub" x="960" y="565.8" text-anchor="middle">[B·2·K, S, 32] → LN(32)→Linear(32→32)</text>
   <rect class="chip-comp" x="851.75" y="574" width="216.5" height="18" rx="5" />
-  <text class="t-mono" x="960" y="586.6" text-anchor="middle">1层 BiLSTM(24→24×2) × γ<tspan baseline-shift="sub" font-size="78%">t</tspan> 残差</text>
+  <text class="t-mono" x="960" y="586.6" text-anchor="middle">1层 BiLSTM(32→32×2) × γ<tspan baseline-shift="sub" font-size="78%">t</tspan> 残差</text>
 </g>
 <g class="node-card" data-tip="稠密化导频特征张量">
   <defs><clipPath id="clip_1160_528_224_70"><rect x="1160" y="528" width="224" height="70" rx="10" /></clipPath></defs>
@@ -781,9 +782,9 @@
 <rect class="box-cont" x="36" y="706" width="1368" height="134" rx="13" />
 <circle cx="60" cy="728" r="10" fill="var(--cont-badge)" />
 <text class="t-badge-num" x="60" y="731.8" text-anchor="middle">5</text>
-<text class="t-cont-title" x="77" y="732.5" text-anchor="start">调制阶数稀疏路由状态初始化 (self.state_inits，5 套独立 StateInitializer · 3×3 DSConv + Linear)</text>
-<rect class="chip-comp" x="752" y="719" width="202.8" height="19" rx="5" />
-<text class="t-mono" x="853.4" y="732" text-anchor="middle">训练分开更新 / 推理仅激活命中分支</text>
+<text class="t-cont-title" x="77" y="732.5" text-anchor="start">调制阶数稀疏路由状态初始化 (self.state_inits，5 套独立纯逐 RE StateInitializer MLP · 保留逐 RE 符号锐度)</text>
+<rect class="chip-comp" x="844" y="719" width="202.8" height="19" rx="5" />
+<text class="t-mono" x="945.4" y="732" text-anchor="middle">训练分开更新 / 推理仅激活命中分支</text>
 <g class="node-card" data-tip="_build_qm_routing：单调制批零拷贝直通">
   <defs><clipPath id="clip_76_752_194_72"><rect x="76" y="752" width="194" height="72" rx="10" /></clipPath></defs>
   <rect class="card-route" x="76" y="752" width="194" height="72" rx="10" filter="url(#card-shadow)" />
@@ -795,50 +796,50 @@
   <rect class="chip-route" x="115.5" y="800" width="115" height="18" rx="5" />
   <text class="t-mono" x="173" y="812.6" text-anchor="middle">未命中分支完全跳过</text>
 </g>
-<g class="node-card" data-tip="独立 V5 状态初始化分支 (Qm=2)：3×3 DSConv(65→64)+LN+SiLU → Linear(64→64)+LN+SiLU ⊙ mask">
+<g class="node-card" data-tip="独立纯逐 RE 状态初始化分支 (Qm=2)：Linear(65→64)+LN+SiLU → Linear(64→64)+LN+SiLU ⊙ mask（无卷积，杜绝邻域随机符号混叠）">
   <defs><clipPath id="clip_310_752_152_72"><rect x="310" y="752" width="152" height="72" rx="10" /></clipPath></defs>
   <rect class="card-route" x="310" y="752" width="152" height="72" rx="10" filter="url(#card-shadow)" />
   <rect class="acc-route" x="310" y="752" width="4" height="72" clip-path="url(#clip_310_752_152_72)" />
   <text class="t-mono" style="font-size:11.6px;font-weight:700" x="386" y="773.6" text-anchor="middle">state_inits["2"]</text>
   <text class="t-sub" x="386" y="790.88" text-anchor="middle">QPSK (Q<tspan baseline-shift="sub" font-size="78%">m</tspan>=2)</text>
   <rect class="chip-route" x="323.75" y="800" width="124.5" height="18" rx="5" />
-  <text class="t-mono" x="386" y="812.6" text-anchor="middle">DSConv3×3+Lin</text>
+  <text class="t-mono" x="386" y="812.6" text-anchor="middle">MLP 65→64→64</text>
 </g>
-<g class="node-card" data-tip="独立 V5 状态初始化分支 (Qm=4)：3×3 DSConv(65→64)+LN+SiLU → Linear(64→64)+LN+SiLU ⊙ mask">
+<g class="node-card" data-tip="独立纯逐 RE 状态初始化分支 (Qm=4)：Linear(65→64)+LN+SiLU → Linear(64→64)+LN+SiLU ⊙ mask（无卷积，杜绝邻域随机符号混叠）">
   <defs><clipPath id="clip_478_752_152_72"><rect x="478" y="752" width="152" height="72" rx="10" /></clipPath></defs>
   <rect class="card-route" x="478" y="752" width="152" height="72" rx="10" filter="url(#card-shadow)" />
   <rect class="acc-route" x="478" y="752" width="4" height="72" clip-path="url(#clip_478_752_152_72)" />
   <text class="t-mono" style="font-size:11.6px;font-weight:700" x="554" y="773.6" text-anchor="middle">state_inits["4"]</text>
   <text class="t-sub" x="554" y="790.88" text-anchor="middle">16QAM (Q<tspan baseline-shift="sub" font-size="78%">m</tspan>=4)</text>
   <rect class="chip-route" x="491.75" y="800" width="124.5" height="18" rx="5" />
-  <text class="t-mono" x="554" y="812.6" text-anchor="middle">DSConv3×3+Lin</text>
+  <text class="t-mono" x="554" y="812.6" text-anchor="middle">MLP 65→64→64</text>
 </g>
-<g class="node-card" data-tip="独立 V5 状态初始化分支 (Qm=6)：3×3 DSConv(65→64)+LN+SiLU → Linear(64→64)+LN+SiLU ⊙ mask">
+<g class="node-card" data-tip="独立纯逐 RE 状态初始化分支 (Qm=6)：Linear(65→64)+LN+SiLU → Linear(64→64)+LN+SiLU ⊙ mask（无卷积，杜绝邻域随机符号混叠）">
   <defs><clipPath id="clip_646_752_152_72"><rect x="646" y="752" width="152" height="72" rx="10" /></clipPath></defs>
   <rect class="card-route" x="646" y="752" width="152" height="72" rx="10" filter="url(#card-shadow)" />
   <rect class="acc-route" x="646" y="752" width="4" height="72" clip-path="url(#clip_646_752_152_72)" />
   <text class="t-mono" style="font-size:11.6px;font-weight:700" x="722" y="773.6" text-anchor="middle">state_inits["6"]</text>
   <text class="t-sub" x="722" y="790.88" text-anchor="middle">64QAM (Q<tspan baseline-shift="sub" font-size="78%">m</tspan>=6)</text>
   <rect class="chip-route" x="659.75" y="800" width="124.5" height="18" rx="5" />
-  <text class="t-mono" x="722" y="812.6" text-anchor="middle">DSConv3×3+Lin</text>
+  <text class="t-mono" x="722" y="812.6" text-anchor="middle">MLP 65→64→64</text>
 </g>
-<g class="node-card" data-tip="独立 V5 状态初始化分支 (Qm=8)：3×3 DSConv(65→64)+LN+SiLU → Linear(64→64)+LN+SiLU ⊙ mask">
+<g class="node-card" data-tip="独立纯逐 RE 状态初始化分支 (Qm=8)：Linear(65→64)+LN+SiLU → Linear(64→64)+LN+SiLU ⊙ mask（无卷积，杜绝邻域随机符号混叠）">
   <defs><clipPath id="clip_814_752_152_72"><rect x="814" y="752" width="152" height="72" rx="10" /></clipPath></defs>
   <rect class="card-route" x="814" y="752" width="152" height="72" rx="10" filter="url(#card-shadow)" />
   <rect class="acc-route" x="814" y="752" width="4" height="72" clip-path="url(#clip_814_752_152_72)" />
   <text class="t-mono" style="font-size:11.6px;font-weight:700" x="890" y="773.6" text-anchor="middle">state_inits["8"]</text>
   <text class="t-sub" x="890" y="790.88" text-anchor="middle">256QAM (Q<tspan baseline-shift="sub" font-size="78%">m</tspan>=8)</text>
   <rect class="chip-route" x="827.75" y="800" width="124.5" height="18" rx="5" />
-  <text class="t-mono" x="890" y="812.6" text-anchor="middle">DSConv3×3+Lin</text>
+  <text class="t-mono" x="890" y="812.6" text-anchor="middle">MLP 65→64→64</text>
 </g>
-<g class="node-card" data-tip="独立 V5 状态初始化分支 (Qm=10)：3×3 DSConv(65→64)+LN+SiLU → Linear(64→64)+LN+SiLU ⊙ mask">
+<g class="node-card" data-tip="独立纯逐 RE 状态初始化分支 (Qm=10)：Linear(65→64)+LN+SiLU → Linear(64→64)+LN+SiLU ⊙ mask（无卷积，杜绝邻域随机符号混叠）">
   <defs><clipPath id="clip_982_752_152_72"><rect x="982" y="752" width="152" height="72" rx="10" /></clipPath></defs>
   <rect class="card-route" x="982" y="752" width="152" height="72" rx="10" filter="url(#card-shadow)" />
   <rect class="acc-route" x="982" y="752" width="4" height="72" clip-path="url(#clip_982_752_152_72)" />
   <text class="t-mono" style="font-size:11.6px;font-weight:700" x="1058" y="773.6" text-anchor="middle">state_inits["10"]</text>
   <text class="t-sub" x="1058" y="790.88" text-anchor="middle">1024QAM (Q<tspan baseline-shift="sub" font-size="78%">m</tspan>=10)</text>
   <rect class="chip-route" x="995.75" y="800" width="124.5" height="18" rx="5" />
-  <text class="t-mono" x="1058" y="812.6" text-anchor="middle">DSConv3×3+Lin</text>
+  <text class="t-mono" x="1058" y="812.6" text-anchor="middle">MLP 65→64→64</text>
 </g>
 <g class="node-card" data-tip="非原地拼接 + argsort 逆置换还原批顺序">
   <defs><clipPath id="clip_1176_752_208_72"><rect x="1176" y="752" width="208" height="72" rx="10" /></clipPath></defs>
@@ -891,9 +892,9 @@
   <text class="t-node" x="243" y="971.8" text-anchor="middle">维度重排 &amp; 投影</text>
   <text class="t-sub" x="243" y="987.64" text-anchor="middle">[B·2·K, S, 64]</text>
   <rect class="chip-comp" x="134" y="994" width="218" height="18" rx="5" />
-  <text class="t-mono" x="243" y="1006.6" text-anchor="middle">LN(64) → Linear(64→48) → SiLU</text>
+  <text class="t-mono" x="243" y="1006.6" text-anchor="middle">LN(64) → Linear(64→64) → SiLU</text>
 </g>
-<g class="node-card" data-tip="单批次序列超 131072 时分块等价调用 cuDNN BiLSTM">
+<g class="node-card" data-tip="单批次序列超 131072 时分块等价调用 cuDNN BiLSTM（32 对齐隐维 64，AMP/FP32 数值一致）">
   <defs><clipPath id="clip_408_952_334_66"><rect x="408" y="952" width="334" height="66" rx="10" /></clipPath></defs>
   <rect class="card-comp" x="408" y="952" width="334" height="66" rx="10" filter="url(#card-shadow)" />
   <rect class="acc-comp" x="408" y="952" width="4" height="66" clip-path="url(#clip_408_952_334_66)" />
@@ -901,8 +902,8 @@
   <text class="t-tag" fill="var(--comp-accent)" x="709.8" y="968.6" text-anchor="middle">BiLSTM</text>
   <text class="t-node" x="575" y="971.8" text-anchor="middle">时间轴双向 LSTM</text>
   <text class="t-sub" x="575" y="987.64" text-anchor="middle">变长符号 pack / 大带宽分块 ≤ 131072</text>
-  <rect class="chip-comp" x="479" y="994" width="192" height="18" rx="5" />
-  <text class="t-mono" x="575" y="1006.6" text-anchor="middle">1层 BiLSTM(48 → 48×2 = 96)</text>
+  <rect class="chip-comp" x="473" y="994" width="204" height="18" rx="5" />
+  <text class="t-mono" x="575" y="1006.6" text-anchor="middle">1层 BiLSTM(64 → 64×2 = 128)</text>
 </g>
 <g class="node-card" data-tip="可学习逐通道 LayerScale 参数 gamma">
   <defs><clipPath id="clip_774_952_294_66"><rect x="774" y="952" width="294" height="66" rx="10" /></clipPath></defs>
@@ -911,7 +912,7 @@
   <rect class="chip-gate" x="1017" y="958" width="44" height="15" rx="4" />
   <text class="t-tag" fill="var(--gate-accent)" x="1039" y="968.6" text-anchor="middle">Scale</text>
   <text class="t-node" x="921" y="971.8" text-anchor="middle">输出投影 &amp; LayerScale</text>
-  <text class="t-sub" x="921" y="987.64" text-anchor="middle">Linear(96→64) × γ<tspan baseline-shift="sub" font-size="78%">t</tspan> (初值 0.1)</text>
+  <text class="t-sub" x="921" y="987.64" text-anchor="middle">Linear(128→64) × γ<tspan baseline-shift="sub" font-size="78%">t</tspan> (初值 0.1)</text>
   <rect class="chip-gate" x="841.25" y="994" width="159.5" height="18" rx="5" />
   <text class="t-mono" x="921" y="1006.6" text-anchor="middle">重排回 [B, 2, S, K, 64]</text>
 </g>
@@ -953,7 +954,7 @@
   <text class="t-node" x="594" y="1110.8" text-anchor="middle">跨 RB 变长 BiLSTM（长程主路）</text>
   <text class="t-sub" x="594" y="1129.04" text-anchor="middle">混 RB 批 pack_padded / 同 RB 批直通快路径</text>
   <rect class="chip-comp" x="491.5" y="1140" width="205" height="18" rx="5" />
-  <text class="t-mono" x="594" y="1152.6" text-anchor="middle">1层 BiLSTM(192 → 80×2 = 160)</text>
+  <text class="t-mono" x="594" y="1152.6" text-anchor="middle">1层 BiLSTM(192 → 96×2 = 192)</text>
 </g>
 <g class="node-card" data-tip="还原 12 子载波高分辨率表征并应用 LayerScale γ_f">
   <defs><clipPath id="clip_786_1088_308_76"><rect x="786" y="1088" width="308" height="76" rx="10" /></clipPath></defs>
@@ -962,7 +963,7 @@
   <rect class="chip-gate" x="1036.6" y="1094" width="50.4" height="15" rx="4" />
   <text class="t-tag" fill="var(--gate-accent)" x="1061.8" y="1104.6" text-anchor="middle">Unpack</text>
   <text class="t-node" x="940" y="1110.8" text-anchor="middle">展开 12 子载波 &amp; 上投影</text>
-  <text class="t-sub" x="940" y="1129.04" text-anchor="middle">Linear(160→192)→SiLU → Linear(16→64)×γ<tspan baseline-shift="sub" font-size="78%">f</tspan></text>
+  <text class="t-sub" x="940" y="1129.04" text-anchor="middle">Linear(192→192)→SiLU → Linear(16→64)×γ<tspan baseline-shift="sub" font-size="78%">f</tspan></text>
   <rect class="chip-gate" x="860.25" y="1140" width="159.5" height="18" rx="5" />
   <text class="t-mono" x="940" y="1152.6" text-anchor="middle">Δ<tspan baseline-shift="sub" font-size="78%">f</tspan> [B, 2, S, K, 64]</text>
 </g>
@@ -1016,11 +1017,11 @@
   <rect class="chip-comp" x="383.4" y="1354" width="37.6" height="15" rx="4" />
   <text class="t-tag" fill="var(--comp-accent)" x="402.2" y="1364.6" text-anchor="middle">Fuse</text>
   <text class="t-node" x="269" y="1367.8" text-anchor="middle">状态与证据融合投影</text>
-  <text class="t-sub" x="269" y="1383.64" text-anchor="middle">LN(64)→48 + Evid(65→48) → LN(48)→SiLU</text>
+  <text class="t-sub" x="269" y="1383.64" text-anchor="middle">LN(64)→64 + Evid(65→64) → LN(64)→SiLU</text>
   <rect class="chip-comp" x="174" y="1390" width="190" height="18" rx="5" />
-  <text class="t-mono" x="269" y="1402.6" text-anchor="middle">重排层序列 [B·S·K, L=2, 48]</text>
+  <text class="t-mono" x="269" y="1402.6" text-anchor="middle">重排层序列 [B·S·K, L=2, 64]</text>
 </g>
-<g class="node-card" data-tip="前向 l:0→1 与反向 l:1→0 双向门控串行干扰抵消，跨 RE 独立零补零串扰">
+<g class="node-card" data-tip="前向 l:0→1 与反向 l:1→0 双向门控串行干扰抵消，32 对齐隐维 64，跨 RE 独立零补零串扰">
   <defs><clipPath id="clip_460_1348_312_66"><rect x="460" y="1348" width="312" height="66" rx="10" /></clipPath></defs>
   <rect class="card-comp" x="460" y="1348" width="312" height="66" rx="10" filter="url(#card-shadow)" />
   <rect class="acc-comp" x="460" y="1348" width="4" height="66" clip-path="url(#clip_460_1348_312_66)" />
@@ -1028,8 +1029,8 @@
   <text class="t-tag" fill="var(--comp-accent)" x="739.8" y="1364.6" text-anchor="middle">BiLSTM</text>
   <text class="t-node" x="616" y="1367.8" text-anchor="middle">空间层轴双向 LSTM</text>
   <text class="t-sub" x="616" y="1383.64" text-anchor="middle">正/逆序门控干扰消除 (Bi-SIC, ≤131072 分块)</text>
-  <rect class="chip-comp" x="520" y="1390" width="192" height="18" rx="5" />
-  <text class="t-mono" x="616" y="1402.6" text-anchor="middle">1层 BiLSTM(48 → 48×2 = 96)</text>
+  <rect class="chip-comp" x="514" y="1390" width="204" height="18" rx="5" />
+  <text class="t-mono" x="616" y="1402.6" text-anchor="middle">1层 BiLSTM(64 → 64×2 = 128)</text>
 </g>
 <g class="node-card" data-tip="归一化双向层隐状态并经可学习 LayerScale 投影回 64 维主干通道">
   <defs><clipPath id="clip_804_1348_294_66"><rect x="804" y="1348" width="294" height="66" rx="10" /></clipPath></defs>
@@ -1038,7 +1039,7 @@
   <rect class="chip-gate" x="1047" y="1354" width="44" height="15" rx="4" />
   <text class="t-tag" fill="var(--gate-accent)" x="1069" y="1364.6" text-anchor="middle">Scale</text>
   <text class="t-node" x="951" y="1367.8" text-anchor="middle">输出归一化 &amp; LayerScale</text>
-  <text class="t-sub" x="951" y="1383.64" text-anchor="middle">LN(96)→Linear(96→64) × γ<tspan baseline-shift="sub" font-size="78%">l</tspan> (初值 0.1)</text>
+  <text class="t-sub" x="951" y="1383.64" text-anchor="middle">LN(128)→Linear(128→64) × γ<tspan baseline-shift="sub" font-size="78%">l</tspan> (初值 0.1)</text>
   <rect class="chip-gate" x="871.25" y="1390" width="159.5" height="18" rx="5" />
   <text class="t-mono" x="951" y="1402.6" text-anchor="middle">重排回 [B, 2, S, K, 64]</text>
 </g>
@@ -1212,7 +1213,7 @@
   <rect class="chip-prep" x="136" y="1893.5" width="1168" height="19" rx="5" />
   <text class="t-mono" x="720" y="1906.8" text-anchor="middle">L<tspan baseline-shift="sub" font-size="78%">total</tspan> = Σ<tspan baseline-shift="sub" font-size="78%">t=1..3</tspan> w<tspan baseline-shift="sub" font-size="78%">t</tspan>·(1.0·L<tspan baseline-shift="sub" font-size="78%">bit</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan> + 0.2·L<tspan baseline-shift="sub" font-size="78%">sym</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan> + 0.05·L<tspan baseline-shift="sub" font-size="78%">ch</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan> + 0.05·L<tspan baseline-shift="sub" font-size="78%">pilot</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan>)  ·  推理期通过 --num-iterations k 自由截断</text>
 </g>
-<text class="t-note" x="720" y="1938" text-anchor="middle">注：默认预设启用 V5 精准局部混合卷积（use_local_conv=True，全程逐 RE LayerNorm + 严格掩码 + NHWC 零拷贝，无 GroupNorm、无 CSI 泄露）；每轮共享 7a/7b/7c 读出头，支持 num_iterations ∈ [1, 3] 自由截断，设 use_local_conv=False 可退回纯 BiLSTM。</text>
+<text class="t-note" x="720" y="1938" text-anchor="middle">注：默认预设采用 32 对齐安全 BiLSTM 隐维 (64/32/64/96/64) + V5 精修局部混合卷积（导频数据隔离逐点+3×3残差、逐 RE state_inits MLP、频域 1×3 旁路与 3×3 信道头，NHWC 零拷贝、无 CSI 泄露）；支持 num_iterations ∈ [1, 3] 截断。</text>
         </svg>
       </div>
     </div>
@@ -1226,14 +1227,14 @@
           <tr><th>子模块</th><th>参数量</th><th>占比</th><th>说明</th></tr>
         </thead>
         <tbody>
-          <tr><td class="mono">blocks</td><td class="mono">934,272</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:83.9%"></div></div><span class="pct-text mono">83.9%</span></div></td><td>3 × AxialRBLSTMBlock (Time + Freq RB-BiLSTM &amp; 全分辨率 1×3 局部旁路 + Layer BiLSTM)</td></tr>
-          <tr><td class="mono">pilot_encoder</td><td class="mono">81,385</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:7.3%"></div></div><span class="pct-text mono">7.3%</span></div></td><td>AxialPilotPropagator (2层 3×3 DSConv 入口 + RB/时间双轴 BiLSTM)</td></tr>
-          <tr><td class="mono">state_inits</td><td class="mono">46,125</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:4.1%"></div></div><span class="pct-text mono">4.1%</span></div></td><td>5 套独立 StateInitializer (首层 3×3 DSConv + Linear，按 qm 稀疏路由)</td></tr>
-          <tr><td class="mono">bit_heads</td><td class="mono">23,390</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:2.1%"></div></div><span class="pct-text mono">2.1%</span></div></td><td>5 套调制专属 PointwiseHead MLP (64→Q<sub>m</sub>，按 qm 稀疏路由)</td></tr>
-          <tr><td class="mono">symbol_heads</td><td class="mono">22,415</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:2.0%"></div></div><span class="pct-text mono">2.0%</span></div></td><td>5 套同构独立 PointwiseHead MLP (64→3，按 qm 稀疏路由)</td></tr>
-          <tr><td class="mono">channel_head</td><td class="mono">5,124</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:0.5%"></div></div><span class="pct-text mono">0.5%</span></div></td><td>跨调制共享 LocalConvHead (3×3 DSConv 64→64→4，监督 ideal_channel)</td></tr>
+          <tr><td class="mono">blocks</td><td class="mono">1,290,480</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:85.7%"></div></div><span class="pct-text mono">85.7%</span></div></td><td>3 × AxialRBLSTMBlock (Time 64 + Freq RB 96 &amp; 全分辨率 1×3 旁路 + Layer 64)</td></tr>
+          <tr><td class="mono">pilot_encoder</td><td class="mono">120,616</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:8.0%"></div></div><span class="pct-text mono">8.0%</span></div></td><td>AxialPilotPropagator (导频数据隔离逐点基线+2层 3×3 DSConv 残差 + RB 64 / 时间 32 BiLSTM)</td></tr>
+          <tr><td class="mono">state_inits</td><td class="mono">43,200</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:2.9%"></div></div><span class="pct-text mono">2.9%</span></div></td><td>5 套独立纯逐 RE StateInitializer MLP (65→64→64，按 qm 稀疏路由)</td></tr>
+          <tr><td class="mono">bit_heads</td><td class="mono">23,390</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:1.6%"></div></div><span class="pct-text mono">1.6%</span></div></td><td>5 套调制专属 PointwiseHead MLP (64→Q<sub>m</sub>，按 qm 稀疏路由)</td></tr>
+          <tr><td class="mono">symbol_heads</td><td class="mono">22,415</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:1.5%"></div></div><span class="pct-text mono">1.5%</span></div></td><td>5 套同构独立 PointwiseHead MLP (64→3，按 qm 稀疏路由)</td></tr>
+          <tr><td class="mono">channel_head</td><td class="mono">5,124</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:0.3%"></div></div><span class="pct-text mono">0.3%</span></div></td><td>跨调制共享 LocalConvHead (3×3 DSConv 64→64→4，监督 ideal_channel)</td></tr>
           <tr><td class="mono">condition</td><td class="mono">320</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:0.0%"></div></div><span class="pct-text mono">0.0%</span></div></td><td>条件编码 MLP (2→16→16，默认不含 num_rbs)</td></tr>
-          <tr><td><strong>总计</strong></td><td class="mono"><strong>1,113,031</strong></td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:100%"></div></div><span class="pct-text mono"><strong>100.0%</strong></span></div></td><td>三轴 BiLSTM + V5 精准局部混合卷积 (NHWC) · 支持 1..275 RB 自适应与零补零污染</td></tr>
+          <tr><td><strong>总计</strong></td><td class="mono"><strong>1,505,545</strong></td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:100%"></div></div><span class="pct-text mono"><strong>100.0%</strong></span></div></td><td>32 对齐三轴 BiLSTM + V5 精修局部混合卷积 (NHWC) · 支持 1..275 RB 自适应与零补零污染</td></tr>
         </tbody>
       </table>
     </div>
@@ -1246,9 +1247,10 @@
         <tbody>
           <tr><td><strong>严禁 CSI 泄露</strong></td><td><span class="mono">channel_est</span>、<span class="mono">ideal_channel</span> 与 <span class="mono">traditional_eq</span> 绝不作为前向输入；<span class="mono">ideal_channel</span> 仅用于训练损失。</td></tr>
           <tr><td><strong>严格 RB 自适应</strong></td><td>固定尺度导频距离（Δt/14、Δf/12）+ RB 内周期编码 + 逐 RE LayerNorm + 逐层卷积掩码清零 + <span class="mono">pack_padded_sequence(num_rbs)</span>。</td></tr>
-          <tr><td><strong>V5 精准局部混合卷积</strong></td><td><span class="mono">use_local_conv=True</span>（默认预设）：导频 2 层 <span class="mono">3×3</span> DSConv、状态初始化首层 <span class="mono">3×3</span> DSConv、频域 <span class="mono">(1×3)</span> 全分辨率旁路与信道头 <span class="mono">3×3</span> DSConv（原生 NHWC 零拷贝）；符号/比特头保持逐 RE MLP；设 <span class="mono">False</span> 兼容历史纯 BiLSTM 检查点。</td></tr>
+          <tr><td><strong>32 对齐 AMP/FP32 一致性</strong></td><td>全部 5 类 BiLSTM 隐维统一 32 对齐（<span class="mono">64/32/64/96/64</span>）以规避 cuDNN FP16 Tensor Core RNN 核在 <span class="mono">48/80</span> 维下的静默精度异常；训练启动前执行 <span class="mono">verify_amp_fp32_consistency</span> 自检并在异常驱动上自动回退 <span class="mono">force_fp32_lstm=True</span>。</td></tr>
+          <tr><td><strong>V5 精修局部混合卷积</strong></td><td><span class="mono">use_local_conv=True</span>（默认预设）：导频入口先按 <span class="mono">dmrs_mask</span> 屏蔽数据 RE <span class="mono">rx_features</span> 再以逐点基线 + 2 层 <span class="mono">3×3</span> DSConv 残差插值、主干频域 <span class="mono">(1×3)</span> 全分辨率旁路与信道头 <span class="mono">3×3</span> DSConv（原生 NHWC 零拷贝）；<span class="mono">state_inits</span>/符号/比特头保持纯逐 RE MLP 防止随机符号混叠；设 <span class="mono">False</span> 兼容历史纯 BiLSTM。</td></tr>
           <tr><td><strong>调制稀疏路由</strong></td><td><span class="mono">state_inits</span>、<span class="mono">symbol_heads</span> 与 <span class="mono">bit_heads</span> 共用 <span class="mono">_build_qm_routing</span>；未命中分支梯度为 <span class="mono">None</span>，推理完全跳过。</td></tr>
-          <tr><td><strong>层轴 BiLSTM 跨层融合</strong></td><td>逐 RE 沿空间层轴 <span class="mono">L=2</span> 双向扫描（<span class="mono">layer_lstm_hidden=48</span>），双线性分支免拼接融合 <span class="mono">65ch</span> 固定证据完成正/逆序门控干扰消除（Bi-SIC），跨 RE 零串扰。</td></tr>
+          <tr><td><strong>层轴 BiLSTM 跨层融合</strong></td><td>逐 RE 沿空间层轴 <span class="mono">L=2</span> 双向扫描（<span class="mono">layer_lstm_hidden=64</span>），双线性分支免拼接融合 <span class="mono">65ch</span> 固定证据完成正/逆序门控干扰消除（Bi-SIC），跨 RE 零串扰。</td></tr>
           <tr><td><strong>逐轮深监督与截断</strong></td><td><span class="mono">deep_supervision=True</span> 时每轮三轴块后均经共享读出层并由 <span class="mono">ReceiverLoss</span> 累加全轮损失；推理期经 <span class="mono">num_iterations</span> / <span class="mono">--num-iterations</span> 自由截断深度（<span class="mono">1..3</span>）且跳过后续块。</td></tr>
           <tr><td><strong>LLR 符号约定</strong></td><td><span class="mono">bit_logits</span> 正值表示 bit 1（<span class="mono">infer.py</span> 导出字段名 <span class="mono">bit_llr_positive_one</span>）。</td></tr>
         </tbody>

@@ -2181,13 +2181,17 @@ class ReceiverSmokeTest(unittest.TestCase):
         self.assertIsInstance(model, AxialRBLSTMReceiver)
         self.assertTrue(model.use_local_conv)
 
-        # 1. 核验 V5 各子模块拓扑与 NHWC (channels_last) 权重布局。
+        # 1. 核验 V5 精修版各子模块拓扑与 NHWC (channels_last) 权重布局。
         self.assertIsInstance(model.pilot_encoder.in_proj, LocalConvPilotInProj)
+        self.assertIsInstance(model.pilot_encoder.in_proj.base_proj, torch.nn.Linear)
+        self.assertIsInstance(model.pilot_encoder.in_proj.conv1, MaskedDepthwiseSeparableConv2d)
+        self.assertIsInstance(model.pilot_encoder.in_proj.conv2, MaskedDepthwiseSeparableConv2d)
         self.assertIsNone(model.pilot_encoder.freq_rb_bilstm.local_freq_conv)
         for init_mod in model.state_inits.values():
-            self.assertTrue(init_mod.use_local_conv)
-            self.assertIsInstance(init_mod.conv1, MaskedDepthwiseSeparableConv2d)
-            self.assertIsInstance(init_mod.linear2, torch.nn.Linear)
+            # P1 精修：state_inits 保持纯逐 RE MLP，杜绝 3x3 卷积混叠相邻 RE 的随机 QAM 数据符号。
+            self.assertFalse(
+                any(isinstance(m, torch.nn.Conv2d) for m in init_mod.modules())
+            )
         for block in model.blocks:
             self.assertIsInstance(
                 block.freq_rb_bilstm.local_freq_conv, MaskedDepthwiseSeparableConv2d
@@ -2345,6 +2349,48 @@ class ReceiverSmokeTest(unittest.TestCase):
         rb_block.zero_grad(set_to_none=True)
         out_packed.square().mean().backward()
         torch.testing.assert_close(g_fast, x_packed.grad, atol=1e-5, rtol=1e-5)
+
+        # 5. P1 物理隔离验证：对纯数据 RE 的 rx_grid 施加保功率 90° 旋转（保持 RMS 完全不变），
+        #    pilot_encoder 输出必须严格不受任何数据符号扰动；单数据 RE 扰动不得串扰至其他 RE 的 State0。
+        model.eval()
+        captured_pilot: list[torch.Tensor] = []
+        captured_state0: list[torch.Tensor] = []
+        h_pilot = model.pilot_encoder.register_forward_hook(
+            lambda _m, _i, out: captured_pilot.append(out.detach().clone())
+        )
+        h_state = model.state_inits["2"].register_forward_hook(
+            lambda _m, _i, out: captured_state0.append(out.detach().clone())
+        )
+        try:
+            rx_rot_all = rx.clone()
+            pure_data_re = (~dmrs_mask.any(dim=-1)) & data_mask.any(dim=-1)
+            re_part = rx_rot_all[..., 0].clone()
+            im_part = rx_rot_all[..., 1].clone()
+            rx_rot_all[..., 0] = torch.where(pure_data_re[..., None], -im_part, re_part)
+            rx_rot_all[..., 1] = torch.where(pure_data_re[..., None], re_part, im_part)
+
+            # 仅对样本 0 的单个数据 RE (s=0, k=0) 做保功率取反，检验 state_inits 无邻域串扰。
+            rx_rot_one = rx.clone()
+            self.assertTrue(bool(pure_data_re[0, 0, 0]))
+            rx_rot_one[0, 0, 0] = -rx_rot_one[0, 0, 0]
+
+            with torch.no_grad():
+                _ = model(rx, dmrs, dmrs_mask, noise_var, data_mask, qm, code_rate, num_rbs)
+                _ = model(rx_rot_all, dmrs, dmrs_mask, noise_var, data_mask, qm, code_rate, num_rbs)
+                _ = model(rx_rot_one, dmrs, dmrs_mask, noise_var, data_mask, qm, code_rate, num_rbs)
+        finally:
+            h_pilot.remove()
+            h_state.remove()
+
+        # 全部数据 RE 符号翻转对导频分支输出的影响必须严格为零。
+        torch.testing.assert_close(captured_pilot[0], captured_pilot[1], atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(captured_pilot[0], captured_pilot[2], atol=1e-6, rtol=1e-6)
+        # 仅翻转 (s=0, k=0) 时，样本 0 在 (s=0, k=0) 自身 State0 应变化，但所有其他 RE 的 State0 必须严格不变。
+        state0_diff = (captured_state0[0] - captured_state0[2]).abs()
+        self.assertGreater(float(state0_diff[0, :, 0, 0].max()), 1e-4)
+        state0_diff_others = state0_diff.clone()
+        state0_diff_others[0, :, 0, 0] = 0.0
+        self.assertEqual(float(state0_diff_others.max()), 0.0)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable for V5 AMP test")
     def test_v5_hybrid_local_conv_cuda_amp_and_sparse_routing(self) -> None:

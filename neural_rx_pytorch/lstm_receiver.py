@@ -7,11 +7,14 @@
 ``symbol_heads`` 与 ``bit_heads``，加跨调制共享的 ``channel_head``）组成，通过将多
 RB 拆分后按序列送入双向 LSTM 实现任意 RB 带宽自适应（支持 ``1..275`` RB）。
 
-支持通过配置项 ``use_local_conv`` 启用 **V5 精准局部混合卷积**（默认预设开启，构造器
-默认值保持 ``False`` 以向后兼容既有纯 MLP 检查点与零卷积消融实验）：
-- ``pilot_encoder.in_proj``：2 层严格掩码 ``3x3`` 深度可分离卷积（NHWC 零拷贝布局），
-  在 RB 打包前直接完成 Comb-2 奇偶导频局部插值；
-- ``state_inits``：1 层严格掩码 ``3x3`` 深度可分离卷积 + 1 层逐 RE 线性映射；
+支持通过配置项 ``use_local_conv`` 启用 **V5 精修版精准局部混合卷积**（默认预设开启，
+构造器默认值保持 ``False`` 以向后兼容既有纯 MLP 检查点与零卷积消融实验）：
+- ``pilot_encoder.in_proj``：先按 ``dmrs_mask`` 严格屏蔽非导频数据 RE 上的接收信号
+  ``rx_features``（阻断相邻随机 QAM 数据符号混入稀疏导频），再采用“逐 RE 线性基线 +
+  2 层严格掩码 ``3x3`` 深度可分离卷积残差（``LayerScale`` 缩放）”在 RB 打包前无损完成
+  Comb-2 奇偶导频局部插值；
+- ``state_inits``：保持纯逐 RE 两层 MLP（按调制阶数稀疏路由），确保每个 RE 独立随机的
+  ``rx_grid`` 符号观测逐点直通 ``State0``，杜绝邻域卷积模糊首轮迭代特征；
 - 主干 ``FrequencyRBBiLSTM``：并联全分辨率频域局部 ``(1, 3)`` 深度可分离卷积残差旁路，
   绕过 RB Token 压缩瓶颈并缝合跨 RB 边界；
 - ``channel_head``：跨调制共享的严格掩码 ``3x3`` 深度可分离卷积读出头，直击高 SNR
@@ -298,55 +301,64 @@ class MaskedDepthwiseSeparableConv2d(nn.Module):
 
 
 class LocalConvPilotInProj(nn.Module):
-    """基于两层严格掩码 ``3x3`` 深度可分离卷积的稀疏导频入口投影模块（V5 前端）。
+    """基于逐 RE 基线 + 两层严格掩码 ``3x3`` 深度可分离卷积残差的稀疏导频入口模块（V5 精修）。
 
-    在进入 RB 打包压缩前，先通过两层 ``3x3`` 深度可分离卷积直接覆盖相邻奇偶子载波与符号，
-    以平移等变方式完成 Comb-2 DM-RS 局部导频补全，并在每层归一化激活后立即清零补零区。
+    接收已按 ``dmrs_mask`` 隔离数据 RE 接收信号的纯导频侧原始证据：
+    1. 主路通过逐 RE ``Linear + LayerNorm + SiLU`` 完整保留稀疏 DM-RS 位置的原始 LS
+       信道观测锐度，避免空间卷积模糊导频点自身表征而拉高导频重构损失；
+    2. 残差支路通过两层严格掩码 ``3x3`` 深度可分离卷积与 ``LayerScale`` 缩放，在零数据
+       符号污染的前提下以平移等变方式完成 Comb-2 奇偶子载波与相邻符号的局部导频补全。
     """
 
     def __init__(self, in_channels: int, pilot_channels: int) -> None:
-        """初始化两层局部卷积导频输入编码器。
+        """初始化逐点基线与两层局部卷积残差导频输入编码器。
 
         Args:
-            in_channels: 原始证据通道数 ``C_raw``。
+            in_channels: 原始导频侧证据通道数 ``C_raw``。
             pilot_channels: 导频传播隐状态通道数 ``C_pilot``。
         """
         super().__init__()
+        self.base_proj = nn.Linear(in_channels, pilot_channels)
+        self.base_norm = nn.LayerNorm(pilot_channels)
         self.conv1 = MaskedDepthwiseSeparableConv2d(
-            in_channels, pilot_channels, kernel_size=(3, 3), padding=(1, 1)
+            pilot_channels, pilot_channels, kernel_size=(3, 3), padding=(1, 1)
         )
         self.norm1 = nn.LayerNorm(pilot_channels)
         self.conv2 = MaskedDepthwiseSeparableConv2d(
             pilot_channels, pilot_channels, kernel_size=(3, 3), padding=(1, 1)
         )
         self.norm2 = nn.LayerNorm(pilot_channels)
+        # 采用近零 LayerScale 缩放残差分支，初期保持逐点基线稳定并平滑引入局部导频插值。
+        self.conv_gamma = nn.Parameter(torch.full((pilot_channels,), 0.1))
 
-    def forward(self, raw_evidence: Tensor, active_mask: Tensor) -> Tensor:
-        """对原始证据执行两层局部时频卷积映射并保持严格补零隔离。
+    def forward(self, pilot_evidence: Tensor, active_mask: Tensor) -> Tensor:
+        """在导频隔离证据上执行逐点投影与两层局部时频卷积残差增强并严格屏蔽补零区。
 
         Args:
-            raw_evidence: 原始物理证据，形状为 ``[B, L, S, K, C_raw]``。
+            pilot_evidence: 已屏蔽非导频数据 ``rx_features`` 的原始证据，形状为
+                ``[B, L, S, K, C_raw]``。
             active_mask: 有效 RE 浮点掩码，形状为 ``[B, 1, S, K, 1]``。
 
         Returns:
             局部导频增强特征，形状为 ``[B, L, S, K, C_pilot]``，补零位严格为零。
         """
-        mask = active_mask.to(dtype=raw_evidence.dtype)
+        mask = active_mask.to(dtype=pilot_evidence.dtype)
+        # 逐 RE 基线直通保留导频 RE 锐度，并立即清零补零位防止 LayerNorm 偏置泄漏进 conv1。
+        base = F.silu(self.base_norm(self.base_proj(pilot_evidence))) * mask
         # 两层空间卷积之间必须乘 mask 清零补零位与 LayerNorm 偏置，杜绝第 2 层将补零值反卷回有效边缘 RE。
         hidden = (
-            F.silu(self.norm1(self.conv1(raw_evidence, active_mask, mask_output=False)))
-            * mask
-        )
-        return (
             F.silu(
-                self.norm2(
-                    self.conv2(
-                        hidden, active_mask, input_is_masked=True, mask_output=False
-                    )
+                self.norm1(
+                    self.conv1(base, active_mask, input_is_masked=True, mask_output=False)
                 )
             )
             * mask
         )
+        # 末层经 LayerNorm 输出零均值正负对称残差，由可学习 LayerScale 回加至逐点基线。
+        delta = self.norm2(
+            self.conv2(hidden, active_mask, input_is_masked=True, mask_output=False)
+        )
+        return (base + delta * self.conv_gamma) * mask
 
 
 class TimeAxisBiLSTM(nn.Module):
@@ -657,47 +669,37 @@ class AxialPilotPropagator(nn.Module):
 
 
 class StateInitializer(nn.Module):
-    """由增强证据初始化主干隐状态的映射模块（支持纯 MLP 与 V5 混合局部卷积）。
+    """由增强证据初始化主干隐状态的纯逐 RE 两层 MLP 映射模块（无空间卷积）。
 
-    接收“原始证据 + 稀疏导频传播特征”拼接后的增强证据 ``evidence``，生成进入三轴 BiLSTM
-    堆叠块的初始状态 ``State0``。开启 ``use_local_conv`` 时采用“1 层严格掩码 ``3x3`` 深度
-    可分离卷积 + 1 层逐 RE 线性映射”，否则退化为两层纯逐 RE MLP。
+    接收“原始证据 + 稀疏导频传播特征”拼接后的增强证据 ``evidence``，逐 RE 独立生成
+    进入三轴 BiLSTM 堆叠块的初始状态 ``State0``。由于各数据 RE 上的发送 QAM 符号彼此
+    统计独立，保持逐 RE 映射可避免空间卷积将相邻 RE 的随机数据符号混叠进当前 RE，
+    从而保证首轮迭代的均衡与软比特判别锐度。
     """
 
     def __init__(
         self,
         evidence_channels: int,
         hidden_channels: int,
-        use_local_conv: bool = False,
     ) -> None:
-        """初始化状态初始化模块。
+        """初始化纯逐 RE 两层 MLP 状态初始化模块。
 
         Args:
             evidence_channels: 拼接后增强证据通道数 ``C_raw + C_pilot``。
             hidden_channels: 主干隐状态维度 ``d``。
-            use_local_conv: 为 ``True`` 时首层采用严格掩码 ``3x3`` 深度可分离卷积以提取局部时频梯度。
         """
         super().__init__()
-        self.use_local_conv = bool(use_local_conv)
-        if self.use_local_conv:
-            self.conv1 = MaskedDepthwiseSeparableConv2d(
-                evidence_channels, hidden_channels, kernel_size=(3, 3), padding=(1, 1)
-            )
-            self.norm1 = nn.LayerNorm(hidden_channels)
-            self.linear2 = nn.Linear(hidden_channels, hidden_channels)
-            self.norm2 = nn.LayerNorm(hidden_channels)
-        else:
-            self.net = nn.Sequential(
-                nn.Linear(evidence_channels, hidden_channels),
-                nn.LayerNorm(hidden_channels),
-                nn.SiLU(),
-                nn.Linear(hidden_channels, hidden_channels),
-                nn.LayerNorm(hidden_channels),
-                nn.SiLU(),
-            )
+        self.net = nn.Sequential(
+            nn.Linear(evidence_channels, hidden_channels),
+            nn.LayerNorm(hidden_channels),
+            nn.SiLU(),
+            nn.Linear(hidden_channels, hidden_channels),
+            nn.LayerNorm(hidden_channels),
+            nn.SiLU(),
+        )
 
     def forward(self, evidence: Tensor, active_mask: Tensor) -> Tensor:
-        """根据增强证据生成初始逐层隐状态并屏蔽补零区域。
+        """根据增强证据逐 RE 生成初始逐层隐状态并屏蔽补零区域。
 
         Args:
             evidence: 增强证据张量，形状为 ``[B, L, S, K, C_e]``。
@@ -707,10 +709,6 @@ class StateInitializer(nn.Module):
             初始逐层隐状态 ``State0``，形状为 ``[B, L, S, K, d]``，补零位严格为零。
         """
         mask = active_mask.to(dtype=evidence.dtype)
-        if self.use_local_conv:
-            # norm1、linear2 与 norm2 均为逐 RE 算子，首层入口清零配合末尾统一掩码即可严格隔离补零区。
-            hidden = F.silu(self.norm1(self.conv1(evidence, active_mask, mask_output=False)))
-            return F.silu(self.norm2(self.linear2(hidden))) * mask
         return self.net(evidence) * mask
 
 
@@ -953,9 +951,10 @@ class AxialRBLSTMReceiver(nn.Module):
     空间层轴) + 按调制阶数稀疏路由的符号头/比特头与跨调制共享信道头”构成，并严格兼容仓库
     既有的 8 项前向输入与 4 项输出字典契约（含 ``ideal_channel`` 信道标签监督）。
 
-    当 ``use_local_conv=True`` 时启用 V5 精准局部混合卷积增强（导频 2 层 ``3x3`` DSConv
-    入口、状态初始化首层 ``3x3`` DSConv、主干频域全分辨率 ``(1, 3)`` DSConv 残差旁路及
-    信道头 ``3x3`` DSConv），同时保留 ``symbol_heads`` 与 ``bit_heads`` 为逐 RE MLP。
+    当 ``use_local_conv=True`` 时启用 V5 精修版精准局部混合卷积增强（导频入口经
+    ``dmrs_mask`` 隔离数据符号后的逐点基线 + 两层 ``3x3`` DSConv 残差、主干频域全分辨率
+    ``(1, 3)`` DSConv 残差旁路及信道头 ``3x3`` DSConv），同时保留 ``state_inits``、
+    ``symbol_heads`` 与 ``bit_heads`` 为纯逐 RE MLP 以维护独立数据符号判别锐度。
     当 ``use_local_conv=False`` 时退化为全程零 2D 卷积的纯三轴 BiLSTM 架构，保持对历史
     检查点与纯 LSTM 消融实验的完全兼容。
 
@@ -1021,10 +1020,11 @@ class AxialRBLSTMReceiver(nn.Module):
                 评估与推理阶段始终执行校验，训练阶段关闭可消除多余的 CPU-GPU 同步停顿。
             deep_supervision: 训练模式下默认是否在每轮三轴块之后均接入共享读出层并
                 返回 ``iteration_outputs`` 列表，默认开启以支持推理期自由截断深度。
-            use_local_conv: 是否启用 V5 精准局部混合卷积增强（导频 2 层 ``3x3`` DSConv、
-                状态初始化首层 ``3x3`` DSConv、主干频域 ``(1, 3)`` 全分辨率 DSConv 旁路及
-                信道头 ``3x3`` DSConv）。构造器默认 ``False`` 以兼容历史纯 BiLSTM 检查点，
-                仓库默认预设 ``config/default_2x2.json`` 中默认设为 ``True``。
+            use_local_conv: 是否启用 V5 精修版精准局部混合卷积增强（导频隔离数据符号的
+                逐点基线 + 2 层 ``3x3`` DSConv 残差、主干频域 ``(1, 3)`` 全分辨率 DSConv
+                旁路及信道头 ``3x3`` DSConv；``state_inits``/``symbol_heads``/``bit_heads``
+                保持逐 RE MLP）。构造器默认 ``False`` 以兼容历史纯 BiLSTM 检查点，仓库默认
+                预设 ``config/default_2x2.json`` 中默认设为 ``True``。
             force_fp32_lstm: 是否强制所有内置 ``nn.LSTM`` 在 CUDA 上关闭 ``autocast``
                 并以 ``float32`` 执行，用于在异常 GPU/cuDNN 驱动或非 32 对齐自定义隐维下
                 充当零精度退化回退保护（不影响检查点 ``state_dict`` 结构）。
@@ -1091,7 +1091,6 @@ class AxialRBLSTMReceiver(nn.Module):
                 str(order): StateInitializer(
                     evidence_channels,
                     hidden_channels,
-                    use_local_conv=self.use_local_conv,
                 )
                 for order in self.supported_qm
             }
@@ -1620,10 +1619,33 @@ class AxialRBLSTMReceiver(nn.Module):
         )
 
         # 1) 稀疏导频双向传播：沿频域 RB 与时间轴将稀疏 DM-RS 传播至全网格。
-        if self.gradient_checkpointing and self.training and raw_evidence.requires_grad:
+        # 启用局部卷积入口时，先按本层 dmrs_mask 屏蔽非导频 RE 的 rx_features，彻底防止相邻数据 RE 的
+        # 随机 QAM 符号经 3x3 卷积混入稀疏导频观测（纯逐点模式保持 raw_evidence 以向后兼容旧权重）。
+        if self.use_local_conv:
+            pilot_in_evidence = (
+                torch.cat(
+                    (
+                        rx_features * dmrs_mask_features,
+                        dmrs_features,
+                        dmrs_mask_features,
+                        matched_features,
+                        position_features,
+                        intra_rb_pos,
+                        data_features,
+                        log_n0,
+                        conditions,
+                    ),
+                    dim=-1,
+                )
+                * active_mask_5d
+            )
+        else:
+            pilot_in_evidence = raw_evidence
+
+        if self.gradient_checkpointing and self.training and pilot_in_evidence.requires_grad:
             pilot_features = grad_checkpoint(
                 self.pilot_encoder,
-                raw_evidence,
+                pilot_in_evidence,
                 active_mask_5d,
                 valid_sym_lengths,
                 rb_lengths_cpu,
@@ -1632,7 +1654,7 @@ class AxialRBLSTMReceiver(nn.Module):
             )
         else:
             pilot_features = self.pilot_encoder(
-                raw_evidence,
+                pilot_in_evidence,
                 active_mask_5d,
                 valid_sym_lengths,
                 rb_lengths_cpu,
