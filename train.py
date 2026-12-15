@@ -38,6 +38,8 @@ from neural_rx_pytorch.receivers import (
     MODEL_CLI_CHOICES,
     build_receiver,
     get_model_architecture,
+    get_supported_model_keys,
+    resolve_architecture,
 )
 from neural_rx_pytorch.splits import (
     load_splits,
@@ -100,6 +102,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--num-workers", type=int, default=None)
     parser.add_argument("--prefetch-factor", type=int, default=None)
+    parser.add_argument(
+        "--use-symbol-head",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable the equalized symbol output head (rb_axial_bilstm_v1 ablation switch)",
+    )
     return parser.parse_args()
 
 
@@ -140,11 +148,18 @@ def plot_history(history: list[dict[str, float]], path: Path) -> None:
         for row in history
     ]
     axes[1].semilogy(epochs, plotted_ber, label="BER (95% upper bound if 0 errors)")
-    axes[1].plot(
-        epochs,
-        [100.0 * row["validation_neural_evm"] for row in history],
-        label="Neural EVM (%)",
-    )
+    # 关闭均衡符号输出头时历史记录不含 validation_neural_evm，仅在可用时叠加绘制 EVM 曲线。
+    evm_points = [
+        (int(row["epoch"]), 100.0 * row["validation_neural_evm"])
+        for row in history
+        if "validation_neural_evm" in row and np.isfinite(row["validation_neural_evm"])
+    ]
+    if evm_points:
+        axes[1].plot(
+            [point[0] for point in evm_points],
+            [point[1] for point in evm_points],
+            label="Neural EVM (%)",
+        )
     axes[1].set(xlabel="Epoch", title="Validation metrics")
     axes[1].grid(alpha=0.3)
     axes[1].legend()
@@ -177,6 +192,13 @@ def main() -> None:
     config = resolve_runtime_config(
         args.config, model_name=args.model, checkpoint=resume_checkpoint
     )
+    if args.use_symbol_head is not None:
+        target_arch = resolve_architecture(config["model"])
+        if "use_symbol_head" not in get_supported_model_keys(target_arch):
+            raise ValueError(
+                f"--use-symbol-head/--no-use-symbol-head is not supported by architecture {target_arch!r}."
+            )
+        config["model"]["use_symbol_head"] = bool(args.use_symbol_head)
     training = config["training"]
     epochs = args.epochs or int(training["epochs"])
     batch_size = args.batch_size or int(training["batch_size"])
@@ -508,12 +530,17 @@ def main() -> None:
             writer.writeheader()
             writer.writerows(history)
         plot_history(history, output_dir / "loss.png")
+        evm_summary = (
+            f"EVM={100*validation_metrics['neural_evm']:.2f}%"
+            if "neural_evm" in validation_metrics
+            else "EVM=N/A (symbol head disabled)"
+        )
         print(
             f"Epoch {epoch:03d}/{epochs:03d} train={train_metrics['loss']:.6f} "
             f"val={validation_metrics['loss']:.6f} BER={validation_metrics['ber']:.3e} "
             f"({int(validation_metrics['bit_errors'])}/{int(validation_metrics['bit_count'])} bits; "
             f"95% upper={validation_metrics['ber_upper_95']:.3e}) "
-            f"EVM={100*validation_metrics['neural_evm']:.2f}%"
+            f"{evm_summary}"
         )
         if stale_epochs >= int(training["early_stop_patience"]):
             print("Early stopping: validation loss did not improve.")

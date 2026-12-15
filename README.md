@@ -15,9 +15,9 @@ complex noise variance (`noise_var`), and scheduling parameters (`qm`,
 nor LMMSE/traditional equalized outputs (`traditional_eq`) enter the neural
 forward path. It jointly outputs:
 
-- `equalized_symbols`: neural equalized constellation symbols (`[B, S, K, 2, 2]`);
+- `equalized_symbols`: neural equalized constellation symbols (`[B, S, K, 2, 2]`, optional on `rb_axial_bilstm_v1` via `model.use_symbol_head`);
 - `bit_logits`: coded-bit soft logits for up to 1024-QAM (`[B, S, K, 2, 10]`, **positive means bit 1**);
-- `log_symbol_var`: per-symbol log-variance estimate (`[B, S, K, 2]`);
+- `log_symbol_var`: per-symbol log-variance estimate (`[B, S, K, 2]`, optional on `rb_axial_bilstm_v1` via `model.use_symbol_head`);
 - `refined_channel`: RMS-rescaled internal effective channel estimate (`[B, S, K, 2, 2, 2]`).
 
 Standards-sensitive downstream stages (rate recovery, LDPC decoding,
@@ -40,6 +40,7 @@ inference-time depth truncation**.
 Key design highlights of the default `rb_axial_bilstm_v1` model:
 - **32-aligned tri-axial BiLSTM with refined V5 targeted hybrid local convolutions (`use_local_conv`)**: each `AxialRBLSTMBlock` scans along the OFDM time axis (`TimeAxisBiLSTM`, `64`), the 12-subcarrier RB frequency axis (`FrequencyRBBiLSTM`, `96`), and the MIMO spatial layer axis (`LayerAxisBiLSTM`, `64`, `L = 2`, bidirectional gated Bi-SIC). All five BiLSTM hidden sizes in `config/default_2x2.json` are 32-aligned (`64/32/64/96/64`) to avoid cuDNN FP16 Tensor Core RNN kernel corruption on non-32-aligned dimensions (such as `48`/`80`), reinforced by a startup `verify_amp_fp32_consistency` check in `train.py` with automatic `force_fp32_lstm` fallback. With `use_local_conv: true` (refined V5, zero-copy `channels_last` NHWC DSConvs): `pilot_encoder` strictly masks out non-pilot `rx_features` via `dmrs_mask` before a pointwise base + 2-layer masked `3×3` DSConv residual (`LocalConvPilotInProj`) to prevent random data-symbol leakage into DM-RS; `FrequencyRBBiLSTM` runs a parallel full-resolution `(1, 3)` local frequency DSConv residual bypass around the RB compression bottleneck; and `channel_head` uses a masked `3×3` DSConv (`LocalConvHead`), while `state_inits`, `symbol_heads`, and `bit_heads` remain pure pointwise MLPs to preserve crisp per-RE symbol boundaries. The constructor defaults to `use_local_conv=False` for full backward compatibility with legacy pure-BiLSTM checkpoints.
 - **Strict arbitrary-bandwidth generalization (`1..275` RBs)**: fixed-scale pilot distances (`Δt/14`, `Δf/12`), periodic intra-RB subcarrier encoding (`k mod 12`), pointwise `LayerNorm`, per-layer convolution masking, `use_num_rbs_condition=false` by default, and `pack_padded_sequence` (with a mathematically equivalent contiguous fast path for homogeneous RB/symbol buckets) prevent padding pollution in both forward and backward passes.
+- **Optional equalized symbol head ablation switch (`model.use_symbol_head`, default `true`)**: set `"use_symbol_head": false` in config (or pass `--no-use-symbol-head` to `train.py`) to disable `symbol_heads` for ablation experiments without touching loss config. Disabling it removes all 5 routed symbol heads (`1,505,545` → `1,483,130` params, `-22,415`), omits `equalized_symbols` and `log_symbol_var` from forward outputs, automatically zeros `symbol_loss` in `ReceiverLoss` and omits `neural_evm` in training/validation logs & `summary.json`, records `use_symbol_head: false` in `summary.json` and `use_symbol_head = 0` in `infer.py` `.mat` outputs, and fails fast in `export_constellation.py`.
 - **Per-iteration shared readout & free truncation (both models)**:
   - During training (`model.deep_supervision = true`), every iteration passes through the **shared** readout heads (`symbol_heads`, `bit_heads`, `channel_head`, **0 extra parameters**) and returns `iteration_outputs`.
   - `ReceiverLoss` accumulates the multi-task masked loss across all iterations (default `loss.iteration_loss_reduction = "sum"`, also supporting `"mean"` and custom `loss.iteration_loss_weights`) and logs per-iteration losses `iter_1_loss..iter_T_loss` in `history.csv`.
@@ -102,6 +103,9 @@ On CUDA devices, `train.py` first runs a lightweight `verify_amp_fp32_consistenc
 ```bash
 # Train default Axial RB BiLSTM model (rb_axial_bilstm_v1)
 python train.py --data dataset_h5/*.h5 --model bilstm --output-dir runs/rb_lstm_2x2 --device cuda
+
+# Ablation: train Axial RB BiLSTM without the equalized symbol output head
+python train.py --data dataset_h5/*.h5 --model bilstm --no-use-symbol-head --output-dir runs/rb_lstm_no_sym --device cuda
 
 # Train Dilated Conv CGNN model (joint_dmrs_cgnn_v1)
 python train.py --data dataset_h5/*.h5 --model cgnn --output-dir runs/cgnn_2x2 --device cuda

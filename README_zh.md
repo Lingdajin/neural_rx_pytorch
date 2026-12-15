@@ -11,9 +11,9 @@ MATLAB 链路级 PDSCH 接收流程无缝协同。单个检查点即可覆盖多
 `num_rbs`）作为前向输入，**严禁将传统信道估计 `channel_est` 或传统均衡输出
 `traditional_eq` 传入网络前向**。模型联合输出：
 
-- `equalized_symbols`：神经均衡后的复数星座符号（`[B, S, K, 2, 2]`）；
+- `equalized_symbols`：神经均衡后的复数星座符号（`[B, S, K, 2, 2]`，`rb_axial_bilstm_v1` 可通过 `model.use_symbol_head` 开关控制）；
 - `bit_logits`：编码软比特 logits（`[B, S, K, 2, 10]`，**正值表示 bit 1**）；
-- `log_symbol_var`：逐符号对数方差不确定度（`[B, S, K, 2]`）；
+- `log_symbol_var`：逐符号对数方差不确定度（`[B, S, K, 2]`，`rb_axial_bilstm_v1` 可通过 `model.use_symbol_head` 开关控制）；
 - `refined_channel`：恢复 RMS 物理尺度后的内部有效信道估计（`[B, S, K, 2, 2, 2]`）。
 
 速率恢复、LDPC 译码、解扰与 CRC 校验等标准敏感模块保留在 MATLAB 侧，不通过神经网络复现。
@@ -34,6 +34,7 @@ MATLAB 链路级 PDSCH 接收流程无缝协同。单个检查点即可覆盖多
 
 - **32 对齐三轴解耦 BiLSTM 与 V5 精修局部混合卷积（`use_local_conv`）**：每个 `AxialRBLSTMBlock` 依次沿时间符号轴（`TimeAxisBiLSTM`，`64`）、频域 RB 轴（`FrequencyRBBiLSTM`，`96`）与 MIMO 空间发送层轴（`LayerAxisBiLSTM`，`64`，`L = 2`，正/逆序门控 Bi-SIC）执行双向 LSTM 扫描。默认预设 `config/default_2x2.json` 将全部 5 类 BiLSTM 隐维统一对齐为 32 的整数倍（`64/32/64/96/64`），从根源规避 cuDNN FP16 Tensor Core RNN 核在非 32 对齐隐维（如 `48`/`80`）下的静默数值损坏，并配合 `train.py` 启动期 `verify_amp_fp32_consistency` 自检与 `force_fp32_lstm` 自动保护回退。开启 `use_local_conv: true`（V5 精修版，原生 `channels_last` NHWC 零拷贝布局）时：导频入口先按 `dmrs_mask` 严格屏蔽非导频数据 RE 的 `rx_features`，再通过“逐 RE 线性基线 + 2 层严格掩码 `3×3` 深度可分离卷积残差”无损补全 Comb-2 局部导频；主干 `FrequencyRBBiLSTM` 并联全分辨率 `(1, 3)` 频域局部卷积残差旁路绕过 RB 打包压缩瓶颈；跨调制共享的 `channel_head` 采用 `3×3` DSConv 平滑信道估计；而 `state_inits`、`symbol_heads` 与 `bit_heads` 全部保持纯逐 RE MLP，杜绝邻域卷积混叠独立随机 QAM 符号。构造器默认 `use_local_conv=False`，保证既有纯 BiLSTM 检查点与零卷积消融实验完全兼容。
 - **任意 RB 带宽自适应与零补零污染（`rb_axial_bilstm_v1`）**：采用固定尺度最近导频距离（`Δt/14`、`Δf/12`）、RB 内周期正余弦位置编码（`k mod 12`）、逐 RE `LayerNorm`、卷积前后严格掩码清零、默认关闭 `use_num_rbs_condition` 防止过拟合离散 RB 档位，并结合 `pack_padded_sequence`（同 RB/同符号桶走数学等价的连续 cuDNN 快路径），确保混合 RB 批次的补零区域在前向与反传中严格隔离。
+- **均衡符号输出头消融开关（`model.use_symbol_head`，默认 `true`）**：在配置文件中设置 `"use_symbol_head": false`（或在 `train.py` 传入 `--no-use-symbol-head`）即可在无需修改损失权重的前提下关闭 `symbol_heads` 进行消融实验。关闭后不再构建 5 套调制路由符号头（参数量由 `1,505,545` 降至 `1,483,130`，减少 `22,415`），前向输出省略 `equalized_symbols` 与 `log_symbol_var`，`ReceiverLoss` 自动跳过符号损失并置零，训练/验证日志与 `summary.json` 省略 `neural_evm` 并记录 `use_symbol_head: false`，`infer.py` 导出 `bit_llr_positive_one`、`refined_channel` 与 `use_symbol_head=0`，`export_constellation.py` 遇到该检查点会直接抛出清晰错误提示。
 - **逐轮共享读出深监督与推理深度自由截断（两种模型均支持）**：
   - **训练阶段**（默认 `model.deep_supervision = true`）：在每一轮迭代之后均接入**跨轮共享**的多任务读出头（`symbol_heads`、`bit_heads`、`channel_head`，**零新增参数**，保持检查点权重键兼容），返回顶层末轮输出及逐轮列表 `iteration_outputs`。
   - **全轮损失累加**：`ReceiverLoss` 对每一轮读出分别计算四项掩码损失（比特 BCE + 符号归一化 MSE + 理想信道监督 + 导频一致性）并默认等权累加（`loss.iteration_loss_reduction = "sum"`，亦支持 `"mean"` 与自定义 `loss.iteration_loss_weights`），同时在 `history.csv` 中记录每轮独立损失 `iter_1_loss..iter_T_loss`。
@@ -97,8 +98,11 @@ python inspect_dataset.py --data dataset_h5/*.h5 --output dataset_report.json
 在 CUDA 设备上开启 `amp: true` 训练时，`train.py` 会在首轮迭代前先执行一次无副作用的 `verify_amp_fp32_consistency` 自检（核验逐 `nn.LSTM` 及端到端 AMP FP16 与 FP32 数值一致性；若在自定义非 32 对齐维度或异常驱动下检测到偏差超限，会自动启用 `force_fp32_lstm=True` 并二次复检）。启用动态 RB 配批时，随后执行单步显存探测（`auto_vram_budget: true`、`vram_budget_fraction: 0.80`），按当前模型实测的 MB/RB 与可用显存自动钳位 `max_rbs_per_batch`（不修改模型权重与优化器状态）；若运行期仍触发 CUDA 显存溢出，`run_epoch` 会自动折半拆分为微批次并通过加权梯度累计完成当前步，同时在后续轮次自动下调采样器 RB 预算。
 
 ```bash
-# 训练默认三轴纯 BiLSTM 模型（rb_axial_bilstm_v1）
+# 训练默认三轴 BiLSTM 模型（rb_axial_bilstm_v1）
 python train.py --data dataset_h5/*.h5 --model bilstm --output-dir runs/rb_lstm_2x2 --device cuda
+
+# 消融实验：关闭均衡符号输出头训练三轴 BiLSTM 模型
+python train.py --data dataset_h5/*.h5 --model bilstm --no-use-symbol-head --output-dir runs/rb_lstm_no_sym --device cuda
 
 # 训练空洞卷积 CGNN 模型（joint_dmrs_cgnn_v1）
 python train.py --data dataset_h5/*.h5 --model cgnn --output-dir runs/cgnn_2x2 --device cuda

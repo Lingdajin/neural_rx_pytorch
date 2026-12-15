@@ -171,13 +171,15 @@ class ReceiverMetricAccumulator:
         errors, bits = masked_ber_counts(
             outputs["bit_logits"], batch["coded_bits"], batch["data_mask"], batch["qm"]
         )
-        neural_error, neural_reference = masked_evm_sums(
-            outputs["equalized_symbols"], batch["tx_symbols"], batch["data_mask"]
-        )
         self.bit_errors += float(errors)
         self.bit_count += float(bits)
-        self.neural_error_power += float(neural_error)
-        self.neural_reference_power += float(neural_reference)
+        # 当模型关闭均衡符号输出头（use_symbol_head=False）时跳过神经 EVM 统计。
+        if "equalized_symbols" in outputs:
+            neural_error, neural_reference = masked_evm_sums(
+                outputs["equalized_symbols"], batch["tx_symbols"], batch["data_mask"]
+            )
+            self.neural_error_power += float(neural_error)
+            self.neural_reference_power += float(neural_reference)
         if traditional is not None:
             traditional_error, traditional_reference = masked_evm_sums(
                 traditional, batch["tx_symbols"], batch["data_mask"]
@@ -206,8 +208,9 @@ class ReceiverMetricAccumulator:
         """汇总所有已累计批次的最终指标。
 
         Returns:
-            包含平均损失、``ber``、``bit_errors``、``bit_count``、``ber_upper_95``、
-            ``neural_evm`` 以及（当提供传统均衡参考时）``traditional_evm`` 的字典。
+            包含平均损失、``ber``、``bit_errors``、``bit_count``、``ber_upper_95``，
+            以及（在启用符号输出头时）``neural_evm`` 与（在提供传统均衡参考时）
+            ``traditional_evm`` 的字典。
         """
         result = self.losses.compute()
         result["ber"] = self.bit_errors / max(1.0, self.bit_count)
@@ -220,9 +223,10 @@ class ReceiverMetricAccumulator:
             if self.bit_errors == 0.0
             else result["ber"]
         )
-        result["neural_evm"] = (
-            self.neural_error_power / max(1e-12, self.neural_reference_power)
-        ) ** 0.5
+        if self.neural_reference_power > 0:
+            result["neural_evm"] = (
+                self.neural_error_power / max(1e-12, self.neural_reference_power)
+            ) ** 0.5
         if self.traditional_reference_power > 0:
             result["traditional_evm"] = (
                 self.traditional_error_power / self.traditional_reference_power

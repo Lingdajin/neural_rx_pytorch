@@ -70,6 +70,7 @@ _DEFAULT_MODEL_CONFIGS: dict[str, dict[str, Any]] = {
         "validate_masks": False,
         "deep_supervision": True,
         "use_local_conv": True,
+        "use_symbol_head": True,
     },
     LEGACY_CNN_ARCHITECTURE: {
         "architecture": LEGACY_CNN_ARCHITECTURE,

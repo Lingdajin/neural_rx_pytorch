@@ -180,6 +180,7 @@ def main() -> None:
     summary = {
         "split": args.split,
         "architecture": get_model_architecture(model),
+        "use_symbol_head": bool(getattr(model, "use_symbol_head", True)),
         "num_iterations": used_iterations,
         "max_iterations": max_iterations,
         "samples": len(indices),

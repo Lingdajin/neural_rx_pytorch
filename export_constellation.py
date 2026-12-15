@@ -85,6 +85,12 @@ def main() -> None:
     )
     model = build_receiver(config["model"]).to(device)
     apply_model_checkpoint(checkpoint, model)
+    if not bool(getattr(model, "use_symbol_head", True)):
+        dataset.close()
+        raise ValueError(
+            "Cannot export neural constellation points because this checkpoint was built with "
+            "use_symbol_head=False (equalized_symbols output head is disabled)."
+        )
     max_iterations = int(getattr(model, "max_iterations", 1))
     used_iterations = (
         max_iterations if args.num_iterations is None else int(args.num_iterations)

@@ -93,17 +93,23 @@ def main() -> None:
             num_iterations=used_iterations,
         )
     result = {
-        "equalized_symbols": as_complex(outputs["equalized_symbols"]),
         "refined_channel": as_complex(outputs["refined_channel"]),
         "bit_llr_positive_one": outputs["bit_logits"].cpu().numpy(),
-        "log_symbol_variance": outputs["log_symbol_var"].cpu().numpy(),
         "data_mask": batch["data_mask"].cpu().numpy(),
         "dmrs_mask": batch["dmrs_mask"].cpu().numpy(),
         "mcs_index": batch["mcs_index"].cpu().numpy(),
         "qm": batch["qm"].cpu().numpy(),
         "num_rbs": batch["num_rbs"].cpu().numpy(),
         "num_iterations": np.asarray([used_iterations], dtype=np.int32),
+        "use_symbol_head": np.asarray(
+            [int("equalized_symbols" in outputs)], dtype=np.int32
+        ),
     }
+    # 仅在启用均衡符号输出头时导出均衡星座与符号对数方差字段。
+    if "equalized_symbols" in outputs:
+        result["equalized_symbols"] = as_complex(outputs["equalized_symbols"])
+    if "log_symbol_var" in outputs:
+        result["log_symbol_variance"] = outputs["log_symbol_var"].cpu().numpy()
     output = Path(args.output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     savemat(output, result, do_compression=True)

@@ -2741,6 +2741,418 @@ class ReceiverSmokeTest(unittest.TestCase):
             self.assertTrue(legacy_model.force_fp32_lstm)
             self.assertEqual(trained_legacy_report["max_lstm_diff"], 0.0)
 
+    def test_axial_rblstm_use_symbol_head_ablation_switch(self) -> None:
+        """验证 BiLSTM 均衡符号输出头开关（use_symbol_head）的参数消融、前向/损失/指标与配置适配。"""
+        from neural_rx_pytorch.metrics import ReceiverMetricAccumulator
+
+        # 1. 预设配置默认开启 use_symbol_head，跨架构适配时正确保留或剔除。
+        preset_cfg = load_config(get_preset_config_path("bilstm"))["model"]
+        self.assertTrue(preset_cfg["use_symbol_head"])
+        disabled_cfg = dict(preset_cfg, use_symbol_head=False)
+        self.assertFalse(
+            adapt_model_config(disabled_cfg, AXIAL_RBLSTM_ARCHITECTURE)["use_symbol_head"]
+        )
+        self.assertNotIn(
+            "use_symbol_head",
+            adapt_model_config(disabled_cfg, LEGACY_CNN_ARCHITECTURE),
+        )
+        cgnn_cfg = load_config(get_preset_config_path("cgnn"))["model"]
+        self.assertTrue(
+            adapt_model_config(cgnn_cfg, AXIAL_RBLSTM_ARCHITECTURE)["use_symbol_head"]
+        )
+
+        # 校验默认配置关闭 symbol_heads 精确减少 5 * 4483 = 22,415 个参数。
+        default_on = build_receiver(preset_cfg)
+        default_off = build_receiver(disabled_cfg)
+        self.assertIsNotNone(default_on.symbol_heads)
+        self.assertIsNone(default_off.symbol_heads)
+        params_on = sum(p.numel() for p in default_on.parameters())
+        params_off = sum(p.numel() for p in default_off.parameters())
+        self.assertEqual(params_on - params_off, 22415)
+
+        # 2. 小规模模型验证前向输出键、补零隔离、推理截断、深监督损失与稀疏梯度隔离。
+        torch.manual_seed(3031)
+        small_cfg = {
+            "architecture": AXIAL_RBLSTM_ARCHITECTURE,
+            "max_bits_per_symbol": 10,
+            "hidden_channels": 16,
+            "condition_channels": 8,
+            "pilot_channels": 8,
+            "pilot_rb_subcarrier_dim": 4,
+            "pilot_rb_lstm_hidden": 8,
+            "pilot_time_lstm_hidden": 4,
+            "num_blocks": 2,
+            "time_lstm_hidden": 8,
+            "rb_subcarrier_dim": 4,
+            "rb_lstm_hidden": 16,
+            "rb_lstm_layers": 1,
+            "layer_lstm_hidden": 8,
+            "layer_lstm_layers": 1,
+            "max_num_rbs": 275,
+            "supported_qm": [2, 4, 6, 8, 10],
+            "use_num_rbs_condition": False,
+            "gradient_checkpointing": False,
+            "deep_supervision": True,
+            "use_local_conv": True,
+            "use_symbol_head": False,
+        }
+        model = build_receiver(small_cfg)
+        self.assertIsInstance(model, AxialRBLSTMReceiver)
+        self.assertFalse(model.use_symbol_head)
+        self.assertIsNone(model.symbol_heads)
+
+        specs = [(4, 1, 2), (6, 2, 10)]
+        max_s, max_rbs = 6, 2
+        max_k = max_rbs * 12
+        bs = len(specs)
+        rx = torch.zeros(bs, max_s, max_k, 2, 2)
+        dmrs = torch.zeros(bs, max_s, max_k, 2, 2)
+        dmrs_mask = torch.zeros(bs, max_s, max_k, 2, dtype=torch.bool)
+        data_mask = torch.zeros(bs, max_s, max_k, 2, dtype=torch.bool)
+        tx = torch.zeros(bs, max_s, max_k, 2, 2)
+        ideal_h = torch.zeros(bs, max_s, max_k, 2, 2, 2)
+        coded_bits = torch.zeros(bs, max_s, max_k, 2, 10)
+        qm = torch.tensor([q for _, _, q in specs], dtype=torch.long)
+        code_rate = torch.full((bs,), 0.5)
+        num_rbs = torch.tensor([r for _, r, _ in specs], dtype=torch.long)
+        noise_var = torch.full((bs,), 0.1)
+        for idx, (sym, rbs, order) in enumerate(specs):
+            k_len = rbs * 12
+            rx[idx, :sym, :k_len] = torch.randn(sym, k_len, 2, 2)
+            dmrs_mask[idx, 1, 0:k_len:2, 0] = True
+            dmrs_mask[idx, 1, 1:k_len:2, 1] = True
+            dmrs[idx, :sym, :k_len, :, 0][dmrs_mask[idx, :sym, :k_len]] = 1.0
+            data_mask[idx, :sym, :k_len] = ~dmrs_mask[idx, :sym, :k_len]
+            tx[idx, :sym, :k_len] = torch.randn(sym, k_len, 2, 2)
+            ideal_h[idx, :sym, :k_len, 0, 0, 0] = 1.0
+            ideal_h[idx, :sym, :k_len, 1, 1, 0] = 1.0
+            coded_bits[idx, :sym, :k_len, :, :order] = torch.randint(
+                0, 2, (sym, k_len, 2, order), dtype=torch.float32
+            )
+
+        model.eval()
+        with torch.no_grad():
+            eval_out = model(
+                rx, dmrs, dmrs_mask, noise_var, data_mask, qm, code_rate, num_rbs
+            )
+            trunc_out = model(
+                rx, dmrs, dmrs_mask, noise_var, data_mask, qm, code_rate, num_rbs,
+                num_iterations=1,
+            )
+            all_out = model(
+                rx, dmrs, dmrs_mask, noise_var, data_mask, qm, code_rate, num_rbs,
+                return_all_iterations=True,
+            )
+        self.assertEqual(set(eval_out.keys()), {"bit_logits", "refined_channel"})
+        self.assertEqual(set(trunc_out.keys()), {"bit_logits", "refined_channel"})
+        self.assertEqual(len(all_out["iteration_outputs"]), 2)
+        for step_dict in all_out["iteration_outputs"]:
+            self.assertEqual(set(step_dict.keys()), {"bit_logits", "refined_channel"})
+        for key in ("bit_logits", "refined_channel"):
+            self.assertEqual(float(eval_out[key][0, :, 12:].abs().max()), 0.0)
+            self.assertEqual(float(eval_out[key][0, 4:, :].abs().max()), 0.0)
+            torch.testing.assert_close(
+                trunc_out[key], all_out["iteration_outputs"][0][key], atol=1e-6, rtol=1e-6
+            )
+
+        # 训练模式深监督 + symbol_weight > 0 时，symbol_loss 必须严格为 0 且不要求 tx_symbols。
+        model.train()
+        train_out = model(
+            rx, dmrs, dmrs_mask, noise_var, data_mask, qm, code_rate, num_rbs
+        )
+        batch_no_tx = {
+            "rx_grid": rx,
+            "dmrs_grid": dmrs,
+            "dmrs_mask": dmrs_mask,
+            "data_mask": data_mask,
+            "coded_bits": coded_bits,
+            "ideal_channel": ideal_h,
+            "qm": qm,
+            "code_rate": code_rate,
+            "num_rbs": num_rbs,
+            "noise_var": noise_var,
+        }
+        criterion = ReceiverLoss(bit_weight=1.0, symbol_weight=0.2, channel_weight=0.05, pilot_weight=0.05)
+        losses = criterion(train_out, batch_no_tx)
+        self.assertEqual(float(losses["symbol_loss"]), 0.0)
+        self.assertTrue(torch.isfinite(losses["loss"]))
+        losses["loss"].backward()
+
+        unrouted_ids: set[int] = set()
+        for group_name in ("state_inits", "bit_heads"):
+            module_dict = getattr(model, group_name)
+            for routed_key in ("2", "10"):
+                self.assertTrue(
+                    all(
+                        param.grad is not None and torch.isfinite(param.grad).all()
+                        for param in module_dict[routed_key].parameters()
+                    )
+                )
+            for skipped_key in ("4", "6", "8"):
+                for param in module_dict[skipped_key].parameters():
+                    unrouted_ids.add(id(param))
+                    self.assertIsNone(param.grad)
+        self.assertTrue(
+            all(
+                param.grad is not None and torch.isfinite(param.grad).all()
+                for param in model.parameters()
+                if id(param) not in unrouted_ids
+            )
+        )
+
+        # 3. 指标累计器在关闭符号头时不输出 neural_evm，但正常统计 ber 与 traditional_evm。
+        batch_with_tx = dict(batch_no_tx, tx_symbols=tx)
+        acc = ReceiverMetricAccumulator()
+        acc.update(losses, train_out, batch_with_tx, traditional=tx + 0.1)
+        computed = acc.compute()
+        self.assertNotIn("neural_evm", computed)
+        self.assertIn("ber", computed)
+        self.assertIn("traditional_evm", computed)
+
+        # 4. CUDA 可用时验证关闭符号头同样通过启动期 AMP/FP32 一致性自检。
+        if torch.cuda.is_available():
+            cuda_model = build_receiver(disabled_cfg).to(torch.device("cuda")).eval()
+            amp_report = verify_amp_fp32_consistency(
+                cuda_model,
+                torch.device("cuda"),
+                max_num_rbs=2,
+                num_symbols=14,
+                amp_enabled=True,
+                auto_fallback=False,
+            )
+            self.assertTrue(amp_report["passed"])
+            self.assertNotIn("equalized_symbols", amp_report["output_diffs"])
+            self.assertNotIn("log_symbol_var", amp_report["output_diffs"])
+            self.assertIn("bit_logits", amp_report["output_diffs"])
+            self.assertIn("refined_channel", amp_report["output_diffs"])
+
+    def test_axial_rblstm_symbol_head_disabled_cli_entrypoints(self) -> None:
+        """验证关闭均衡符号输出头时 train(--no-use-symbol-head/--resume)/validate/infer/export/count 全链路。"""
+        import count_model_params
+        import export_constellation
+        import infer
+        import train
+        import validate
+        from scipy.io import loadmat
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_path = root / "ablation_data.h5"
+            create_dataset(data_path, axis_order="matlab")
+            cfg_path = root / "ablation_cfg.json"
+            run_dir = root / "run_no_sym"
+            val_dir = root / "val_no_sym"
+            infer_out = root / "infer_no_sym.mat"
+            const_out = root / "const_no_sym.mat"
+            params_out = root / "params_no_sym.json"
+
+            cfg = {
+                "model": {
+                    "architecture": AXIAL_RBLSTM_ARCHITECTURE,
+                    "num_rx_antennas": 2,
+                    "num_layers": 2,
+                    "max_bits_per_symbol": 4,
+                    "hidden_channels": 8,
+                    "condition_channels": 4,
+                    "pilot_channels": 4,
+                    "pilot_rb_subcarrier_dim": 2,
+                    "pilot_rb_lstm_hidden": 4,
+                    "pilot_time_lstm_hidden": 4,
+                    "num_blocks": 2,
+                    "time_lstm_hidden": 4,
+                    "rb_subcarrier_dim": 2,
+                    "rb_lstm_hidden": 4,
+                    "rb_lstm_layers": 1,
+                    "layer_lstm_hidden": 4,
+                    "layer_lstm_layers": 1,
+                    "max_num_rbs": 2,
+                    "supported_qm": [2, 4],
+                    "use_num_rbs_condition": False,
+                    "gradient_checkpointing": False,
+                    "deep_supervision": True,
+                    "use_local_conv": True,
+                    "use_symbol_head": True,
+                },
+                "training": {
+                    "epochs": 1,
+                    "batch_size": 4,
+                    "num_workers": 0,
+                    "learning_rate": 0.001,
+                    "weight_decay": 0.0,
+                    "gradient_clip_norm": 1.0,
+                    "early_stop_patience": 2,
+                    "amp": False,
+                    "seed": 42,
+                },
+                "split": {"train": 0.5, "validation": 0.25, "test": 0.25},
+                "loss": {
+                    "bit_weight": 1.0,
+                    "symbol_weight": 0.2,
+                    "channel_weight": 0.05,
+                    "pilot_weight": 0.05,
+                    "iteration_loss_reduction": "sum",
+                },
+            }
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+            # 1. 对不支持该开关的 CGNN 架构传入 --no-use-symbol-head 必须报错拦截。
+            with self.assertRaises(ValueError):
+                with patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "train.py",
+                        "--data",
+                        str(data_path),
+                        "--config",
+                        str(cfg_path),
+                        "--model",
+                        "cgnn",
+                        "--no-use-symbol-head",
+                        "--output-dir",
+                        str(root / "bad_cgnn"),
+                        "--device",
+                        "cpu",
+                    ],
+                ):
+                    train.main()
+
+            # 2. 通过 --no-use-symbol-head 覆盖配置训练 1 轮并续训至第 2 轮。
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "train.py",
+                    "--data",
+                    str(data_path),
+                    "--config",
+                    str(cfg_path),
+                    "--no-use-symbol-head",
+                    "--output-dir",
+                    str(run_dir),
+                    "--device",
+                    "cpu",
+                ],
+            ):
+                train.main()
+            saved_cfg = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+            self.assertFalse(saved_cfg["model"]["use_symbol_head"])
+            self.assertTrue((run_dir / "loss.png").is_file())
+            history_text = (run_dir / "history.csv").read_text(encoding="utf-8")
+            self.assertNotIn("validation_neural_evm", history_text)
+
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "train.py",
+                    "--data",
+                    str(data_path),
+                    "--output-dir",
+                    str(run_dir),
+                    "--resume",
+                    str(run_dir / "last.pt"),
+                    "--epochs",
+                    "2",
+                    "--device",
+                    "cpu",
+                ],
+            ):
+                train.main()
+
+            # 3. validate.py 应自动识别检查点内 use_symbol_head=False，跳过 neural_evm 并写入标记。
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "validate.py",
+                    "--data",
+                    str(data_path),
+                    "--checkpoint",
+                    str(run_dir / "best.pt"),
+                    "--splits",
+                    str(run_dir / "splits.npz"),
+                    "--split",
+                    "validation",
+                    "--output-dir",
+                    str(val_dir),
+                    "--device",
+                    "cpu",
+                    "--num-workers",
+                    "0",
+                ],
+            ):
+                validate.main()
+            summary = json.loads((val_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertFalse(summary["use_symbol_head"])
+            self.assertEqual(summary["metrics"]["symbol_loss"], 0.0)
+            self.assertNotIn("neural_evm", summary["metrics"])
+            self.assertIn("traditional_evm", summary["metrics"])
+
+            # 4. infer.py 应正常导出 bit_llr_positive_one 与 refined_channel，且不含 equalized_symbols。
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "infer.py",
+                    "--input",
+                    str(data_path),
+                    "--checkpoint",
+                    str(run_dir / "best.pt"),
+                    "--output",
+                    str(infer_out),
+                    "--device",
+                    "cpu",
+                ],
+            ):
+                infer.main()
+            mat = loadmat(infer_out)
+            self.assertEqual(int(mat["use_symbol_head"].squeeze()), 0)
+            self.assertNotIn("equalized_symbols", mat)
+            self.assertNotIn("log_symbol_variance", mat)
+            self.assertIn("bit_llr_positive_one", mat)
+            self.assertIn("refined_channel", mat)
+
+            # 5. export_constellation.py 遇到无符号头检查点时应清晰报错，而非 KeyError。
+            with self.assertRaises(ValueError):
+                with patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "export_constellation.py",
+                        "--data",
+                        str(data_path),
+                        "--checkpoint",
+                        str(run_dir / "best.pt"),
+                        "--splits",
+                        str(run_dir / "splits.npz"),
+                        "--split",
+                        "test",
+                        "--output",
+                        str(const_out),
+                        "--device",
+                        "cpu",
+                    ],
+                ):
+                    export_constellation.main()
+
+            # 6. count_model_params.py 读取关闭符号头配置时 breakdown 不含 symbol_heads。
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "count_model_params.py",
+                    "--config",
+                    str(run_dir / "config.json"),
+                    "--breakdown",
+                    "--json",
+                    str(params_out),
+                ],
+            ):
+                count_model_params.main()
+            params_payload = json.loads(params_out.read_text(encoding="utf-8"))
+            self.assertNotIn("symbol_heads", params_payload["breakdown"])
+
 
 if __name__ == "__main__":
     unittest.main()

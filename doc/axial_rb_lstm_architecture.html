@@ -383,13 +383,14 @@
         <h1>AxialRBLSTMReceiver 模型结构图</h1>
         <span class="arch-pill mono">rb_axial_bilstm_v1</span>
       </div>
-      <p>2×2 MIMO 5G NR PDSCH 三轴解耦 BiLSTM（32 对齐安全隐维）+ V5 精修局部混合卷积接收机 — 数据隔离导频入口(逐点基线+3×3 DSConv 残差) · 65ch 增强证据 · 逐 RE MLP 调制路由初始化 · 时间(64)/频域 RB(96+1×3 旁路)/空间层(64)三轴 BiLSTM · 3×3 DSConv 信道头 · 逐轮深监督与推理截断</p>
+      <p>2×2 MIMO 5G NR PDSCH 三轴解耦 BiLSTM（32 对齐安全隐维）+ V5 精修局部混合卷积接收机 — 数据隔离导频入口(逐点基线+3×3 DSConv 残差) · 65ch 增强证据 · 逐 RE MLP 调制路由初始化 · 时间(64)/频域 RB(96+1×3 旁路)/空间层(64)三轴 BiLSTM · 3×3 DSConv 信道头 · 可选均衡符号头开关 · 逐轮深监督与推理截断</p>
       <div class="badges">
-        <span class="badge">总参数量 1,505,545 (1.506 M)</span>
+        <span class="badge">总参数量 1,505,545 (关闭符号头 1,483,130)</span>
         <span class="badge">32 对齐安全 BiLSTM (64/32/64/96/64) · AMP/FP32 一致</span>
         <span class="badge">V5 精修局部 DSConv (NHWC · 导频数据隔离)</span>
         <span class="badge">自适应带宽 1..275 RB · 零补零污染</span>
         <span class="badge">调制路由 Q<sub>m</sub> ∈ {2, 4, 6, 8, 10}</span>
+        <span class="badge">符号头消融开关 use_symbol_head (默认开)</span>
         <span class="badge">逐轮深监督 + 推理截断 (1..3 轮)</span>
         <span class="badge">无 CSI 输入泄露</span>
       </div>
@@ -1081,7 +1082,7 @@
   <text class="t-tag" fill="var(--gate-accent)" x="1265" y="1496.6" text-anchor="middle">DeepSup / Trunc</text>
   <text class="t-node" x="730" y="1501.2" text-anchor="middle">逐轮共享读出调度 (_readout) · 零新增参数</text>
   <rect class="chip-gate" x="210" y="1509.8" width="1040" height="19" rx="5" />
-  <text class="t-mono" x="730" y="1523.1" text-anchor="middle">训练 (deep_supervision=True): t=1..3 每轮 state<tspan baseline-shift="sub" font-size="78%">t</tspan> 均接入 7a/7b/7c → iteration_outputs[0..2]  |  推理 (eval): 仅在截断轮 k 读出一次</text>
+  <text class="t-mono" x="730" y="1523.1" text-anchor="middle">训练 (deep_supervision=True): t=1..3 每轮 state<tspan baseline-shift="sub" font-size="78%">t</tspan> 均接入 7a(可选)/7b/7c → iteration_outputs[0..2]  |  推理 (eval): 仅在截断轮 k 读出一次</text>
 </g>
 <path class="wire-main" d="M 723 1534 L 723 1552" />
 <circle class="dot-main" cx="723" cy="1552" r="3.3" />
@@ -1091,8 +1092,10 @@
 <rect class="box-cont" x="36" y="1568" width="430" height="164" rx="13" />
 <circle cx="60" cy="1590" r="10" fill="var(--cont-badge)" />
 <text class="t-badge-num" x="60" y="1593.8" text-anchor="middle">7a</text>
-<text class="t-cont-title" x="77" y="1594.5" text-anchor="start">共享调制路由符号头 (self.symbol_heads)</text>
-<g class="node-card">
+<text class="t-cont-title" x="77" y="1594.5" text-anchor="start">共享调制路由符号头 (symbol_heads)</text>
+<rect class="chip-gate" x="334" y="1580.5" width="120" height="19" rx="5" />
+<text class="t-mono" fill="var(--gate-accent)" x="394" y="1593.5" text-anchor="middle">use_symbol_head</text>
+<g class="node-card" data-tip="受 model.use_symbol_head 控制（默认 True）；设为 False 时不构建 symbol_heads（省 22,415 参数）并跳过符号头前向、符号损失与神经 EVM">
   <defs><clipPath id="clip_52_1606_398_46"><rect x="52" y="1606" width="398" height="46" rx="10" /></clipPath></defs>
   <rect class="card-route" x="52" y="1606" width="398" height="46" rx="10" filter="url(#card-shadow)" />
   <rect class="acc-route" x="52" y="1606" width="4" height="46" clip-path="url(#clip_52_1606_398_46)" />
@@ -1157,20 +1160,24 @@
   <text class="t-sub" x="1192" y="1703.76" text-anchor="middle">LocalConvHead (NHWC) · 重排 [B,S,K,2,2,2] × rms ⊙ mask</text>
 </g>
 <path class="wire-main" d="M 1192 1652 L 1192 1662" marker-end="url(#arrow-main)" />
-<g class="node-card" data-tip="均衡后的复数星座符号估计">
+<g class="node-card" data-tip="均衡后的复数星座符号估计（仅 use_symbol_head=True 时输出）">
   <defs><clipPath id="clip_36_1764_206_70"><rect x="36" y="1764" width="206" height="70" rx="10" /></clipPath></defs>
   <rect class="card-io" x="36" y="1764" width="206" height="70" rx="10" filter="url(#card-shadow)" />
   <rect class="acc-io" x="36" y="1764" width="4" height="70" clip-path="url(#clip_36_1764_206_70)" />
-  <text class="t-node" x="139" y="1785" text-anchor="middle">equalized_symbols</text>
+  <rect class="chip-gate" x="196" y="1770" width="40" height="14" rx="4" />
+  <text class="t-tag" fill="var(--gate-accent)" x="216" y="1780" text-anchor="middle">可选</text>
+  <text class="t-node" x="128" y="1785" text-anchor="middle">equalized_symbols</text>
   <text class="t-sub" x="139" y="1801.8" text-anchor="middle">sym_out ⊙ valid_data_mask</text>
   <rect class="chip-io" x="82.25" y="1810" width="113.5" height="18" rx="5" />
   <text class="t-mono" x="139" y="1822.6" text-anchor="middle">[B, S, K, 2, 2]</text>
 </g>
-<g class="node-card" data-tip="符号对数不确定度预测">
+<g class="node-card" data-tip="符号对数不确定度预测（仅 use_symbol_head=True 时输出）">
   <defs><clipPath id="clip_260_1764_206_70"><rect x="260" y="1764" width="206" height="70" rx="10" /></clipPath></defs>
   <rect class="card-io" x="260" y="1764" width="206" height="70" rx="10" filter="url(#card-shadow)" />
   <rect class="acc-io" x="260" y="1764" width="4" height="70" clip-path="url(#clip_260_1764_206_70)" />
-  <text class="t-node" x="363" y="1785" text-anchor="middle">log_symbol_var</text>
+  <rect class="chip-gate" x="420" y="1770" width="40" height="14" rx="4" />
+  <text class="t-tag" fill="var(--gate-accent)" x="440" y="1780" text-anchor="middle">可选</text>
+  <text class="t-node" x="352" y="1785" text-anchor="middle">log_symbol_var</text>
   <text class="t-sub" x="363" y="1801.8" text-anchor="middle">clamp[-10, 6] ⊙ mask</text>
   <rect class="chip-io" x="316" y="1810" width="94" height="18" rx="5" />
   <text class="t-mono" x="363" y="1822.6" text-anchor="middle">[B, S, K, 2]</text>
@@ -1203,17 +1210,17 @@
 <path class="wire-evi" d="M 723 1834 L 723 1848" />
 <circle class="dot-evi" cx="723" cy="1848" r="3.1" />
 <path class="wire-evi-solid" d="M 723 1848 L 723 1862" marker-end="url(#arrow-evi)" />
-<g class="node-card" data-tip="ReceiverLoss 对每轮读出分别计算四项掩码损失并默认等权累加 (sum)，同时记录 iter_1_loss..iter_3_loss">
+<g class="node-card" data-tip="ReceiverLoss 对每轮读出分别计算掩码损失并默认等权累加 (sum)，关闭 use_symbol_head 时自动跳过 L_sym 并置零，同时记录 iter_1_loss..iter_3_loss">
   <defs><clipPath id="clip_36_1862_1368_56"><rect x="36" y="1862" width="1368" height="56" rx="10" /></clipPath></defs>
   <rect class="card-prep" x="36" y="1862" width="1368" height="56" rx="10" filter="url(#card-shadow)" />
   <rect class="acc-prep" x="36" y="1862" width="4" height="56" clip-path="url(#clip_36_1862_1368_56)" />
   <rect class="chip-prep" x="1312" y="1868" width="84" height="15" rx="4" />
   <text class="t-tag" fill="var(--prep-accent)" x="1354" y="1878.6" text-anchor="middle">Train Loss</text>
   <text class="t-node" x="720" y="1884" text-anchor="middle">训练期逐轮多任务损失累加 (ReceiverLoss · iteration_loss_reduction="sum")</text>
-  <rect class="chip-prep" x="136" y="1893.5" width="1168" height="19" rx="5" />
-  <text class="t-mono" x="720" y="1906.8" text-anchor="middle">L<tspan baseline-shift="sub" font-size="78%">total</tspan> = Σ<tspan baseline-shift="sub" font-size="78%">t=1..3</tspan> w<tspan baseline-shift="sub" font-size="78%">t</tspan>·(1.0·L<tspan baseline-shift="sub" font-size="78%">bit</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan> + 0.2·L<tspan baseline-shift="sub" font-size="78%">sym</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan> + 0.05·L<tspan baseline-shift="sub" font-size="78%">ch</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan> + 0.05·L<tspan baseline-shift="sub" font-size="78%">pilot</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan>)  ·  推理期通过 --num-iterations k 自由截断</text>
+  <rect class="chip-prep" x="106" y="1893.5" width="1228" height="19" rx="5" />
+  <text class="t-mono" x="720" y="1906.8" text-anchor="middle">L<tspan baseline-shift="sub" font-size="78%">total</tspan> = Σ<tspan baseline-shift="sub" font-size="78%">t=1..3</tspan> w<tspan baseline-shift="sub" font-size="78%">t</tspan>·(1.0·L<tspan baseline-shift="sub" font-size="78%">bit</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan> + 0.2·L<tspan baseline-shift="sub" font-size="78%">sym</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan>[可选] + 0.05·L<tspan baseline-shift="sub" font-size="78%">ch</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan> + 0.05·L<tspan baseline-shift="sub" font-size="78%">pilot</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan>) · 推理通过 --num-iterations k 截断</text>
 </g>
-<text class="t-note" x="720" y="1938" text-anchor="middle">注：默认预设采用 32 对齐安全 BiLSTM 隐维 (64/32/64/96/64) + V5 精修局部混合卷积（导频数据隔离逐点+3×3残差、逐 RE state_inits MLP、频域 1×3 旁路与 3×3 信道头，NHWC 零拷贝、无 CSI 泄露）；支持 num_iterations ∈ [1, 3] 截断。</text>
+<text class="t-note" x="720" y="1938" text-anchor="middle">注：默认预设采用 32 对齐安全 BiLSTM 隐维 (64/32/64/96/64) + V5 精修局部混合卷积（NHWC 零拷贝、无 CSI 泄露）；支持 use_symbol_head 消融开关（默认开启）及 num_iterations ∈ [1, 3] 截断。</text>
         </svg>
       </div>
     </div>
@@ -1231,7 +1238,7 @@
           <tr><td class="mono">pilot_encoder</td><td class="mono">120,616</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:8.0%"></div></div><span class="pct-text mono">8.0%</span></div></td><td>AxialPilotPropagator (导频数据隔离逐点基线+2层 3×3 DSConv 残差 + RB 64 / 时间 32 BiLSTM)</td></tr>
           <tr><td class="mono">state_inits</td><td class="mono">43,200</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:2.9%"></div></div><span class="pct-text mono">2.9%</span></div></td><td>5 套独立纯逐 RE StateInitializer MLP (65→64→64，按 qm 稀疏路由)</td></tr>
           <tr><td class="mono">bit_heads</td><td class="mono">23,390</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:1.6%"></div></div><span class="pct-text mono">1.6%</span></div></td><td>5 套调制专属 PointwiseHead MLP (64→Q<sub>m</sub>，按 qm 稀疏路由)</td></tr>
-          <tr><td class="mono">symbol_heads</td><td class="mono">22,415</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:1.5%"></div></div><span class="pct-text mono">1.5%</span></div></td><td>5 套同构独立 PointwiseHead MLP (64→3，按 qm 稀疏路由)</td></tr>
+          <tr><td class="mono">symbol_heads</td><td class="mono">22,415</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:1.5%"></div></div><span class="pct-text mono">1.5%</span></div></td><td>5 套同构独立 PointwiseHead MLP (64→3，按 qm 稀疏路由；<span class="mono">use_symbol_head=false</span> 时移除，总参降至 1,483,130)</td></tr>
           <tr><td class="mono">channel_head</td><td class="mono">5,124</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:0.3%"></div></div><span class="pct-text mono">0.3%</span></div></td><td>跨调制共享 LocalConvHead (3×3 DSConv 64→64→4，监督 ideal_channel)</td></tr>
           <tr><td class="mono">condition</td><td class="mono">320</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:0.0%"></div></div><span class="pct-text mono">0.0%</span></div></td><td>条件编码 MLP (2→16→16，默认不含 num_rbs)</td></tr>
           <tr><td><strong>总计</strong></td><td class="mono"><strong>1,505,545</strong></td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:100%"></div></div><span class="pct-text mono"><strong>100.0%</strong></span></div></td><td>32 对齐三轴 BiLSTM + V5 精修局部混合卷积 (NHWC) · 支持 1..275 RB 自适应与零补零污染</td></tr>
@@ -1249,7 +1256,8 @@
           <tr><td><strong>严格 RB 自适应</strong></td><td>固定尺度导频距离（Δt/14、Δf/12）+ RB 内周期编码 + 逐 RE LayerNorm + 逐层卷积掩码清零 + <span class="mono">pack_padded_sequence(num_rbs)</span>。</td></tr>
           <tr><td><strong>32 对齐 AMP/FP32 一致性</strong></td><td>全部 5 类 BiLSTM 隐维统一 32 对齐（<span class="mono">64/32/64/96/64</span>）以规避 cuDNN FP16 Tensor Core RNN 核在 <span class="mono">48/80</span> 维下的静默精度异常；训练启动前执行 <span class="mono">verify_amp_fp32_consistency</span> 自检并在异常驱动上自动回退 <span class="mono">force_fp32_lstm=True</span>。</td></tr>
           <tr><td><strong>V5 精修局部混合卷积</strong></td><td><span class="mono">use_local_conv=True</span>（默认预设）：导频入口先按 <span class="mono">dmrs_mask</span> 屏蔽数据 RE <span class="mono">rx_features</span> 再以逐点基线 + 2 层 <span class="mono">3×3</span> DSConv 残差插值、主干频域 <span class="mono">(1×3)</span> 全分辨率旁路与信道头 <span class="mono">3×3</span> DSConv（原生 NHWC 零拷贝）；<span class="mono">state_inits</span>/符号/比特头保持纯逐 RE MLP 防止随机符号混叠；设 <span class="mono">False</span> 兼容历史纯 BiLSTM。</td></tr>
-          <tr><td><strong>调制稀疏路由</strong></td><td><span class="mono">state_inits</span>、<span class="mono">symbol_heads</span> 与 <span class="mono">bit_heads</span> 共用 <span class="mono">_build_qm_routing</span>；未命中分支梯度为 <span class="mono">None</span>，推理完全跳过。</td></tr>
+          <tr><td><strong>调制稀疏路由</strong></td><td><span class="mono">state_inits</span>、<span class="mono">symbol_heads</span>（启用时）与 <span class="mono">bit_heads</span> 共用 <span class="mono">_build_qm_routing</span>；未命中分支梯度为 <span class="mono">None</span>，推理完全跳过。</td></tr>
+          <tr><td><strong>均衡符号头消融开关</strong></td><td><span class="mono">use_symbol_head=True</span>（默认预设）：输出 <span class="mono">equalized_symbols</span> 与 <span class="mono">log_symbol_var</span> 并参与符号 MSE 损失与神经 EVM 统计；设为 <span class="mono">False</span>（或 <span class="mono">train.py --no-use-symbol-head</span>）时不构建 <span class="mono">symbol_heads</span>（减少 22,415 参数），自动跳过符号损失与神经 EVM，便于开展纯 LLR+信道监督消融实验。</td></tr>
           <tr><td><strong>层轴 BiLSTM 跨层融合</strong></td><td>逐 RE 沿空间层轴 <span class="mono">L=2</span> 双向扫描（<span class="mono">layer_lstm_hidden=64</span>），双线性分支免拼接融合 <span class="mono">65ch</span> 固定证据完成正/逆序门控干扰消除（Bi-SIC），跨 RE 零串扰。</td></tr>
           <tr><td><strong>逐轮深监督与截断</strong></td><td><span class="mono">deep_supervision=True</span> 时每轮三轴块后均经共享读出层并由 <span class="mono">ReceiverLoss</span> 累加全轮损失；推理期经 <span class="mono">num_iterations</span> / <span class="mono">--num-iterations</span> 自由截断深度（<span class="mono">1..3</span>）且跳过后续块。</td></tr>
           <tr><td><strong>LLR 符号约定</strong></td><td><span class="mono">bit_logits</span> 正值表示 bit 1（<span class="mono">infer.py</span> 导出字段名 <span class="mono">bit_llr_positive_one</span>）。</td></tr>

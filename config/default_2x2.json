@@ -57,6 +57,8 @@
     "deep_supervision": true,
     // 是否启用 V5 精修版精准局部混合卷积（导频数据隔离逐点基线+3x3 DSConv 残差、频域 1x3 全分辨率残差旁路及信道头 3x3 DSConv；state_inits/symbol_heads/bit_heads 保持逐 RE MLP）；设为 false 可退回零卷积纯 BiLSTM。
     "use_local_conv": true,
+    // 是否启用按调制阶数稀疏路由的均衡符号输出头（symbol_heads，输出 equalized_symbols 与 log_symbol_var）；设为 false 时不构建该输出头并自动跳过符号损失与神经 EVM 统计，便于开展消融实验。
+    "use_symbol_head": true,
   },
 
   // 训练循环、动态 RB 分桶配批、显存自适应校准、优化器与早停控制（由 train.py 读取）。

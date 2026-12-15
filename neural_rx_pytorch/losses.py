@@ -100,7 +100,7 @@ class ReceiverLoss(nn.Module):
         data_mask: Tensor,
         bit_mask: Tensor,
         bit_mask_sum: Tensor,
-        reference_power_sum: Tensor,
+        reference_power_sum: Tensor | None,
         has_channel_target: bool,
         channel_mask: Tensor | None,
         channel_power_sum: Tensor | None,
@@ -115,9 +115,12 @@ class ReceiverLoss(nn.Module):
         )
         bit_loss = (raw_bce * bit_mask).sum() / bit_mask_sum
 
-        # 以真实发送符号能量归一化误差功率，避免不同星座平均功率或 RB 数量带来的尺度偏移。
-        error_power = (step_outputs["equalized_symbols"] - batch["tx_symbols"]).square().sum(-1)
-        symbol_loss = (error_power * data_mask).sum() / reference_power_sum
+        symbol_loss = bit_loss.new_zeros(())
+        if "equalized_symbols" in step_outputs:
+            assert reference_power_sum is not None
+            # 以真实发送符号能量归一化误差功率，避免不同星座平均功率或 RB 数量带来的尺度偏移。
+            error_power = (step_outputs["equalized_symbols"] - batch["tx_symbols"]).square().sum(-1)
+            symbol_loss = (error_power * data_mask).sum() / reference_power_sum
 
         channel_loss = bit_loss.new_zeros(())
         if has_channel_target:
@@ -160,12 +163,13 @@ class ReceiverLoss(nn.Module):
         各截断深度的收敛曲线；否则退化为单轮读出损失计算。
 
         Args:
-            outputs: 模型前向输出字典，需包含 ``bit_logits``（正值表示 bit 1）、
-                ``equalized_symbols`` 与 ``refined_channel``，可选包含
+            outputs: 模型前向输出字典，需包含 ``bit_logits``（正值表示 bit 1）与
+                ``refined_channel``，可选包含 ``equalized_symbols``（当关闭均衡符号输出头
+                ``use_symbol_head=False`` 时自动跳过符号损失并置零）以及
                 ``iteration_outputs`` 列表。
             batch: 批数据字典，需包含 ``data_mask``、``dmrs_mask``、``dmrs_grid``、
-                ``rx_grid``、``qm``、``coded_bits``、``tx_symbols``，以及可选的
-                ``ideal_channel``。
+                ``rx_grid``、``qm``、``coded_bits``，以及（在输出含 ``equalized_symbols``
+                时的）``tx_symbols`` 和可选的 ``ideal_channel``。
 
         Returns:
             包含 ``loss``、``bit_loss``、``symbol_loss``、``channel_loss`` 和
@@ -182,8 +186,16 @@ class ReceiverLoss(nn.Module):
         bit_mask = data_mask[..., None] & (bit_positions < batch["qm"][:, None, None, None, None])
         bit_mask_sum = bit_mask.sum().clamp_min(1)
 
-        reference_power = batch["tx_symbols"].square().sum(-1)
-        reference_power_sum = (reference_power * data_mask).sum().clamp_min(1e-8)
+        iteration_outputs = outputs.get("iteration_outputs")
+        has_symbol_output = (
+            any("equalized_symbols" in step for step in iteration_outputs)
+            if iteration_outputs is not None
+            else "equalized_symbols" in outputs
+        )
+        reference_power_sum: Tensor | None = None
+        if has_symbol_output:
+            reference_power = batch["tx_symbols"].square().sum(-1)
+            reference_power_sum = (reference_power * data_mask).sum().clamp_min(1e-8)
 
         has_channel_target = "ideal_channel" in batch and self.channel_weight > 0.0
         channel_mask: Tensor | None = None
@@ -215,7 +227,6 @@ class ReceiverLoss(nn.Module):
             pilot_power_sum=pilot_power_sum,
         )
 
-        iteration_outputs = outputs.get("iteration_outputs")
         if iteration_outputs is None:
             return self._compute_step_losses(outputs, batch, **shared_stats)
 

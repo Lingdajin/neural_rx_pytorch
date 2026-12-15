@@ -990,6 +990,7 @@ class AxialRBLSTMReceiver(nn.Module):
         validate_masks: bool = True,
         deep_supervision: bool = True,
         use_local_conv: bool = False,
+        use_symbol_head: bool = True,
         force_fp32_lstm: bool = False,
     ) -> None:
         """初始化三轴解耦 BiLSTM 神经接收机。
@@ -1025,6 +1026,10 @@ class AxialRBLSTMReceiver(nn.Module):
                 旁路及信道头 ``3x3`` DSConv；``state_inits``/``symbol_heads``/``bit_heads``
                 保持逐 RE MLP）。构造器默认 ``False`` 以兼容历史纯 BiLSTM 检查点，仓库默认
                 预设 ``config/default_2x2.json`` 中默认设为 ``True``。
+            use_symbol_head: 是否构建并启用按调制阶数稀疏路由的均衡符号输出头
+                （``symbol_heads``）。默认 ``True`` 以兼容既有四项输出契约与检查点；
+                设为 ``False`` 时跳过 ``symbol_heads`` 实例化与前向读出，输出字典不再包含
+                ``equalized_symbols`` 与 ``log_symbol_var``，用于均衡符号辅助任务消融实验。
             force_fp32_lstm: 是否强制所有内置 ``nn.LSTM`` 在 CUDA 上关闭 ``autocast``
                 并以 ``float32`` 执行，用于在异常 GPU/cuDNN 驱动或非 32 对齐自定义隐维下
                 充当零精度退化回退保护（不影响检查点 ``state_dict`` 结构）。
@@ -1054,6 +1059,7 @@ class AxialRBLSTMReceiver(nn.Module):
         self.validate_masks = bool(validate_masks)
         self.deep_supervision = bool(deep_supervision)
         self.use_local_conv = bool(use_local_conv)
+        self.use_symbol_head = bool(use_symbol_head)
 
         cond_in_dim = 3 if self.use_num_rbs_condition else 2
         self.condition = nn.Sequential(
@@ -1111,13 +1117,18 @@ class AxialRBLSTMReceiver(nn.Module):
             for _ in range(num_blocks)
         )
 
-        # 符号头与比特头均按调制阶数独立建枝并稀疏路由，始终保持逐 RE MLP 以维护高阶 QAM 判决锐度；
-        # 信道头跨调制共享，启用 V5 局部卷积时采用严格掩码 3x3 深度可分离卷积以平滑有效信道估计。
-        self.symbol_heads = nn.ModuleDict(
-            {
-                str(order): PointwiseHead(hidden_channels, 3)
-                for order in self.supported_qm
-            }
+        # 符号头（受 use_symbol_head 开关控制）与比特头均按调制阶数独立建枝并稀疏路由，
+        # 始终保持逐 RE MLP 以维护高阶 QAM 判决锐度；信道头跨调制共享，启用 V5 局部卷积时
+        # 采用严格掩码 3x3 深度可分离卷积以平滑有效信道估计。
+        self.symbol_heads: nn.ModuleDict | None = (
+            nn.ModuleDict(
+                {
+                    str(order): PointwiseHead(hidden_channels, 3)
+                    for order in self.supported_qm
+                }
+            )
+            if self.use_symbol_head
+            else None
         )
         self.bit_heads = nn.ModuleDict(
             {
@@ -1213,20 +1224,27 @@ class AxialRBLSTMReceiver(nn.Module):
             rms: 每样本接收网格 RMS 归一化因子，形状 ``[B]``。
 
         Returns:
-            包含 ``equalized_symbols``、``bit_logits``、``log_symbol_var`` 与
-            ``refined_channel`` 的单轮输出字典，补零区域严格置零。
+            包含 ``bit_logits`` 与 ``refined_channel`` 的单轮输出字典；当
+            ``use_symbol_head=True`` 时同时包含 ``equalized_symbols`` 与
+            ``log_symbol_var``，补零区域严格置零。
         """
         batch, _, symbols, subcarriers, _ = state.shape
-        # 符号头与比特头均按样本调制阶数 qm 稀疏路由；信道头跨调制共享。
-        symbol_output = self._route_symbol_heads(state, active_groups, inv_indices)
-        symbol_mask = valid_data_mask.to(symbol_output.dtype)
-        equalized = symbol_output[..., :2].permute(0, 2, 3, 1, 4) * symbol_mask[..., None]
-        log_symbol_var = (
-            symbol_output[..., 2].permute(0, 2, 3, 1).clamp(-10.0, 6.0) * symbol_mask
-        )
+        outputs: dict[str, Tensor] = {}
+        # 符号头（按 use_symbol_head 可选启用）与比特头按样本调制阶数 qm 稀疏路由；信道头跨调制共享。
+        if self.use_symbol_head:
+            symbol_output = self._route_symbol_heads(state, active_groups, inv_indices)
+            symbol_mask = valid_data_mask.to(symbol_output.dtype)
+            equalized = symbol_output[..., :2].permute(0, 2, 3, 1, 4) * symbol_mask[..., None]
+            log_symbol_var = (
+                symbol_output[..., 2].permute(0, 2, 3, 1).clamp(-10.0, 6.0) * symbol_mask
+            )
+            outputs["equalized_symbols"] = equalized
 
         bit_logits = self._route_bit_heads(state, active_groups, inv_indices)
         bit_logits = bit_logits * valid_data_mask.to(bit_logits.dtype)[..., None]
+        outputs["bit_logits"] = bit_logits
+        if self.use_symbol_head:
+            outputs["log_symbol_var"] = log_symbol_var
 
         # 有效信道输出头：乘回每样本 RMS 恢复物理幅度，与 ideal_channel 对齐。
         if self.use_local_conv:
@@ -1244,13 +1262,8 @@ class AxialRBLSTMReceiver(nn.Module):
             * rms.to(channel.dtype)[:, None, None, None, None, None]
             * active_grid_mask[:, :, :, None, None, None].to(channel.dtype)
         )
-
-        return {
-            "equalized_symbols": equalized,
-            "bit_logits": bit_logits,
-            "log_symbol_var": log_symbol_var,
-            "refined_channel": channel,
-        }
+        outputs["refined_channel"] = channel
+        return outputs
 
     def _build_qm_routing_from_values(
         self, qm_values: list[int], device: torch.device
@@ -1358,7 +1371,12 @@ class AxialRBLSTMReceiver(nn.Module):
 
         Returns:
             按原批次顺序排列的符号头原始输出，形状 ``[B, L, S, K, 3]``。
+
+        Raises:
+            RuntimeError: 当 ``use_symbol_head=False`` 未初始化 ``symbol_heads`` 时抛出。
         """
+        if self.symbol_heads is None:
+            raise RuntimeError("symbol_heads is disabled (use_symbol_head=False).")
         if len(active_groups) == 1:
             order = active_groups[0][0]
             return self.symbol_heads[str(order)](state)
@@ -1432,13 +1450,13 @@ class AxialRBLSTMReceiver(nn.Module):
                 ``deep_supervision`` 时自动启用，评估/推理模式下关闭以节省读出开销。
 
         Returns:
-            包含以下输出键的字典（顶层 4 项始终对应最后执行轮次的结果）：
-            - ``equalized_symbols``: 均衡复数符号 ``[B, S, K, 2, 2]``；
+            包含以下输出键的字典（顶层输出始终对应最后执行轮次的结果）：
+            - ``equalized_symbols``（仅 ``use_symbol_head=True`` 时提供）: 均衡复数符号 ``[B, S, K, 2, 2]``；
             - ``bit_logits``: 软比特 logits ``[B, S, K, 2, Qmax]``（正值表示 bit 1）；
-            - ``log_symbol_var``: 符号对数不确定度 ``[B, S, K, 2]``；
+            - ``log_symbol_var``（仅 ``use_symbol_head=True`` 时提供）: 符号对数不确定度 ``[B, S, K, 2]``；
             - ``refined_channel``: 恢复 RMS 尺度后的有效信道估计 ``[B, S, K, 2, 2, 2]``；
             - ``iteration_outputs``（仅在收集全轮读出时提供）: 长度为执行轮数的列表，
-              第 ``t-1`` 项为第 ``t`` 轮三轴块后经共享读出层得到的四项输出字典。
+              第 ``t-1`` 项为第 ``t`` 轮三轴块后经共享读出层得到的输出字典。
 
         Raises:
             ValueError: 输入维度、掩码重叠、子载波非 12 倍数、RB 越界、调制非法或
