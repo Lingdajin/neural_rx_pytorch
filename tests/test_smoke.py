@@ -2671,7 +2671,7 @@ class ReceiverSmokeTest(unittest.TestCase):
             }
         )
         legacy_model = build_receiver(legacy_dim_cfg).to(device).eval()
-        # 显式开启 force_fp32_lstm 时单层 LSTM 偏差应降至常规上游 FP16 舍入量级 (< 0.01)。
+        # 显式开启 force_fp32_lstm 时，逐 nn.LSTM 同输入隔离偏差必须严格为 0.0。
         legacy_model.set_force_fp32_lstm(True)
         guarded_report = verify_amp_fp32_consistency(
             legacy_model,
@@ -2684,7 +2684,8 @@ class ReceiverSmokeTest(unittest.TestCase):
             auto_fallback=False,
         )
         self.assertTrue(guarded_report["passed"])
-        self.assertLess(guarded_report["max_lstm_diff"], 0.01)
+        self.assertEqual(guarded_report["max_lstm_diff"], 0.0)
+        self.assertLess(guarded_report["max_output_diff"], 0.01)
 
         # 关闭保护并以 auto_fallback=True 校验：在存在 cuDNN 48/80 异常的卡上应自动回退并通过。
         legacy_model.set_force_fp32_lstm(False)
@@ -2702,7 +2703,43 @@ class ReceiverSmokeTest(unittest.TestCase):
         if auto_report["fallback_applied"]:
             self.assertTrue(legacy_model.force_fp32_lstm)
             self.assertGreater(auto_report["initial_max_lstm_diff"], 0.02)
-            self.assertLess(auto_report["max_lstm_diff"], 0.01)
+            self.assertEqual(auto_report["max_lstm_diff"], 0.0)
+
+        # 4. 模拟断点续训场景（已训练模型 bit_logits 幅值高达 ±90 且权重放大）：
+        #    健康的 32 对齐模型不得因高幅值 LLR 的正常 FP16 ULP 精度误触发回退或报错，
+        #    而非 32 对齐旧检查点在自动回退至 force_fp32_lstm=True 后也必须稳定通过。
+        with torch.no_grad():
+            for head in default_model.bit_heads.values():
+                head.net[-1].weight.mul_(180.0)
+            for head in legacy_model.bit_heads.values():
+                head.net[-1].weight.mul_(180.0)
+        default_model.eval()
+        trained_report = verify_amp_fp32_consistency(
+            default_model,
+            device,
+            max_num_rbs=2,
+            num_symbols=14,
+            amp_enabled=True,
+            auto_fallback=False,
+        )
+        self.assertTrue(trained_report["passed"])
+        self.assertFalse(trained_report["fallback_applied"])
+        self.assertLess(trained_report["max_lstm_diff"], 0.01)
+        self.assertLess(trained_report["max_output_diff"], 0.02)
+
+        legacy_model.set_force_fp32_lstm(False)
+        trained_legacy_report = verify_amp_fp32_consistency(
+            legacy_model,
+            device,
+            max_num_rbs=2,
+            num_symbols=14,
+            amp_enabled=True,
+            auto_fallback=True,
+        )
+        self.assertTrue(trained_legacy_report["passed"])
+        if trained_legacy_report["fallback_applied"]:
+            self.assertTrue(legacy_model.force_fp32_lstm)
+            self.assertEqual(trained_legacy_report["max_lstm_diff"], 0.0)
 
 
 if __name__ == "__main__":

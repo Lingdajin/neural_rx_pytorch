@@ -376,17 +376,17 @@ def main() -> None:
             print(
                 "[WARNING] CUDA AMP FP16 vs FP32 mismatch detected "
                 f"(lstm_diff={amp_check['initial_max_lstm_diff']:.5f}, "
-                f"output_diff={amp_check['initial_max_output_diff']:.5f}, "
+                f"output_rel_rms={amp_check['initial_max_output_diff']:.5f}, "
                 f"offending={amp_check['offending_modules']}); "
                 "automatically enabled force_fp32_lstm=True "
                 f"(verified lstm_diff={amp_check['max_lstm_diff']:.5f}, "
-                f"output_diff={amp_check['max_output_diff']:.5f})."
+                f"output_rel_rms={amp_check['max_output_diff']:.5f})."
             )
         else:
             print(
                 "CUDA AMP FP16 vs FP32 consistency check passed "
                 f"(max_lstm_diff={amp_check['max_lstm_diff']:.5f}, "
-                f"max_output_diff={amp_check['max_output_diff']:.5f})."
+                f"max_output_rel_rms={amp_check['max_output_diff']:.5f})."
             )
 
     if dynamic_batching and device.type == "cuda" and auto_vram_budget:

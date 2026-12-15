@@ -10,10 +10,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+import math
 from typing import Any
 
 import torch
 from torch import Tensor, nn
+from torch.nn.utils.rnn import PackedSequence
 
 from .metrics import ReceiverMetricAccumulator
 
@@ -32,7 +34,11 @@ MODEL_INPUTS = (
 
 # 多 RB 桶混训与混合调制稀疏路由场景下的经验分配器碎片冗余系数（实测约 1.18x）。
 DEFAULT_VRAM_FRAGMENTATION_FACTOR = 1.18
-# 启动期 AMP FP16 与 FP32 数值一致性自检默认容差（正常 FP16 LSTM 偏差约 3e-4，cuDNN 异常达 0.2~0.5）。
+# 启动期 AMP FP16 与 FP32 数值一致性自检默认容差：
+# - DEFAULT_AMP_LSTM_MAX_DIFF: 逐 nn.LSTM 同输入隔离对比的最大绝对偏差上限
+#   （健康 32 对齐 FP16 LSTM 实测 <= 2e-3，Blackwell cuDNN 异常可达 0.3~1.85）。
+# - DEFAULT_AMP_OUTPUT_MAX_DIFF: 端到端四项输出经尺度归一化的相对 RMS 偏差上限
+#   （rms(amp - fp32) / max(rms(fp32), 1.0)；健康训练态实测 ~0.002，异常可达 0.3~0.7）。
 DEFAULT_AMP_LSTM_MAX_DIFF = 0.02
 DEFAULT_AMP_OUTPUT_MAX_DIFF = 0.05
 
@@ -151,59 +157,98 @@ def _probe_single_step_bytes(
 def _measure_amp_fp32_diffs(
     model: nn.Module,
     probe_batch: dict[str, Tensor],
-) -> tuple[float, float, list[tuple[str, float]], bool]:
-    """在同一合成批次上对比 FP32 与 CUDA AMP FP16 的逐 LSTM 层及端到端输出偏差。"""
-    lstm_fp32: dict[str, list[Tensor]] = {}
-    lstm_amp: dict[str, list[Tensor]] = {}
-    active_store: dict[str, list[Tensor]] = lstm_fp32
+) -> tuple[float, float, list[tuple[str, float]], dict[str, float], bool]:
+    """在同一合成批次上隔离核验逐 ``nn.LSTM`` FP16 内核误差与端到端输出相对 RMS 偏差。
+
+    与简单钩取整网前后向输出不同，本函数在 AMP 前向执行到每个 ``nn.LSTM`` 时，直接取该层
+    收到的完全相同的实际输入张量，关闭 ``autocast`` 并升至 ``float32`` 计算参考输出，
+    从而将“``nn.LSTM`` 自身 cuDNN FP16 内核误差”与“上游已训练 ``Linear``/``Conv2d``
+    的常规 FP16 舍入传播误差”彻底解耦；端到端四项输出则按 ``rms(amp - ref) / max(rms(ref), 1.0)``
+    归一化衡量，避免已训练模型的高幅值 ``bit_logits``（可达 ``±90``，单次 FP16 ULP 即
+    为 ``0.0625``）触发绝对阈值误报。
+
+    Args:
+        model: 处于 ``eval()`` 模式的待测神经接收机模型。
+        probe_batch: 位于目标 CUDA 设备上的合法合成探测批次。
+
+    Returns:
+        五元组 ``(max_lstm_diff, max_output_diff, lstm_diffs, output_diffs, all_finite)``，
+        其中 ``max_lstm_diff`` 为所有 ``nn.LSTM`` 隔离同输入对比的最大绝对偏差，
+        ``max_output_diff`` 为端到端四项输出的最大尺度归一化相对 RMS 偏差。
+    """
+    all_finite = True
+    lstm_max_by_name: dict[str, float] = {}
+    in_ref_eval = False
     handles = []
 
+    def _extract_tensor(raw: Any) -> Tensor:
+        """从 dense Tensor 或 PackedSequence 中提取底层浮点张量视图。"""
+        if isinstance(raw, PackedSequence):
+            return raw.data.detach().float()
+        return raw.detach().float()
+
     def _make_hook(module_name: str):
-        def _hook(_mod: nn.Module, _inp: Any, output: Any) -> None:
-            raw = output[0] if isinstance(output, tuple) else output
-            if isinstance(raw, torch.nn.utils.rnn.PackedSequence):
-                tensor = raw.data
+        def _hook(mod: nn.Module, inputs: tuple[Any, ...], output: Any) -> None:
+            nonlocal all_finite, in_ref_eval
+            if in_ref_eval:
+                return
+            actual_raw = output[0] if isinstance(output, tuple) else output
+            actual_t = _extract_tensor(actual_raw)
+
+            seq_in = inputs[0]
+            if isinstance(seq_in, PackedSequence):
+                seq_f32: Any = PackedSequence(
+                    seq_in.data.detach().float(),
+                    seq_in.batch_sizes,
+                    seq_in.sorted_indices,
+                    seq_in.unsorted_indices,
+                )
             else:
-                tensor = raw
-            active_store.setdefault(module_name, []).append(tensor.detach().float())
+                seq_f32 = seq_in.detach().float()
+            hx_f32 = None
+            if len(inputs) > 1 and inputs[1] is not None:
+                hx_f32 = tuple(state.detach().float() for state in inputs[1])
+
+            # 用同一实际输入关闭 autocast 执行 FP32 参考前向，剔除上游 Linear/Conv 舍入累积。
+            in_ref_eval = True
+            try:
+                with torch.amp.autocast("cuda", enabled=False):
+                    ref_out = mod(seq_f32) if hx_f32 is None else mod(seq_f32, hx_f32)
+            finally:
+                in_ref_eval = False
+
+            ref_raw = ref_out[0] if isinstance(ref_out, tuple) else ref_out
+            ref_t = _extract_tensor(ref_raw)
+            if not (torch.isfinite(actual_t).all() and torch.isfinite(ref_t).all()):
+                all_finite = False
+                diff = float("inf")
+            else:
+                diff = float((actual_t - ref_t).abs().max().item())
+            prev = lstm_max_by_name.get(module_name, 0.0)
+            if diff > prev:
+                lstm_max_by_name[module_name] = diff
 
         return _hook
 
-    for name, module in model.named_modules():
-        if isinstance(module, nn.LSTM):
-            handles.append(module.register_forward_hook(_make_hook(name)))
-
     try:
         with torch.no_grad():
-            active_store = lstm_fp32
             with torch.amp.autocast("cuda", enabled=False):
                 out_fp32 = model(*(probe_batch[name] for name in MODEL_INPUTS))
-            active_store = lstm_amp
+            for name, module in model.named_modules():
+                if isinstance(module, nn.LSTM):
+                    lstm_max_by_name[name] = 0.0
+                    handles.append(module.register_forward_hook(_make_hook(name)))
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=True):
                 out_amp = model(*(probe_batch[name] for name in MODEL_INPUTS))
     finally:
         for handle in handles:
             handle.remove()
 
-    all_finite = True
-    max_lstm_diff = 0.0
-    lstm_diffs: list[tuple[str, float]] = []
-    for name, fp32_list in lstm_fp32.items():
-        amp_list = lstm_amp.get(name, [])
-        mod_max = 0.0
-        for ref_t, amp_t in zip(fp32_list, amp_list):
-            if not (torch.isfinite(ref_t).all() and torch.isfinite(amp_t).all()):
-                all_finite = False
-                mod_max = float("inf")
-                break
-            diff = float((amp_t - ref_t).abs().max().item())
-            if diff > mod_max:
-                mod_max = diff
-        lstm_diffs.append((name, mod_max))
-        if mod_max > max_lstm_diff:
-            max_lstm_diff = mod_max
+    lstm_diffs = list(lstm_max_by_name.items())
+    max_lstm_diff = max((diff for _, diff in lstm_diffs), default=0.0)
 
     max_output_diff = 0.0
+    output_diffs: dict[str, float] = {}
     for key in ("equalized_symbols", "bit_logits", "log_symbol_var", "refined_channel"):
         if key not in out_fp32 or key not in out_amp:
             continue
@@ -211,13 +256,17 @@ def _measure_amp_fp32_diffs(
         amp_val = out_amp[key].detach().float()
         if not (torch.isfinite(ref_val).all() and torch.isfinite(amp_val).all()):
             all_finite = False
+            output_diffs[key] = float("inf")
             max_output_diff = float("inf")
-            break
-        diff = float((amp_val - ref_val).abs().max().item())
-        if diff > max_output_diff:
-            max_output_diff = diff
+            continue
+        err_rms = float((amp_val - ref_val).square().mean().sqrt().item())
+        ref_rms = float(ref_val.square().mean().sqrt().item())
+        rel_rms = err_rms / max(ref_rms, 1.0)
+        output_diffs[key] = rel_rms
+        if rel_rms > max_output_diff:
+            max_output_diff = rel_rms
 
-    return max_lstm_diff, max_output_diff, lstm_diffs, all_finite
+    return max_lstm_diff, max_output_diff, lstm_diffs, output_diffs, all_finite
 
 
 def verify_amp_fp32_consistency(
@@ -235,8 +284,10 @@ def verify_amp_fp32_consistency(
 
     构造不含真值依赖的小规模合成批次（默认 ``B=2, S=14, RB=2``，使时间/频域/层轴
     BiLSTM 的序列批维均为 8 的整数倍，精准覆盖 cuDNN FP16 Tensor Core RNN 核异常
-    触发边界），在隔离随机数状态与 ``eval()`` 无梯度模式下对比 FP32 与 AMP FP16 的
-    逐 ``nn.LSTM`` 层及端到端四项输出偏差。
+    触发边界），在隔离随机数状态与 ``eval()`` 无梯度模式下，同时检查：
+    1. 逐 ``nn.LSTM`` 同输入隔离对比的最大绝对偏差（解耦上游已训练层 FP16 舍入）；
+    2. 端到端四项输出张量的尺度归一化相对 RMS 偏差（兼容断点续训高幅值 ``bit_logits``）
+       及严格有限性（无 ``NaN``/``Inf``）。
 
     Args:
         model: 已部署至 ``device`` 的神经接收机模型实例。
@@ -244,14 +295,14 @@ def verify_amp_fp32_consistency(
         max_num_rbs: 数据集或模型允许的最大 RB 数，用于限制合成探测带宽。
         num_symbols: 合成探测批次的 OFDM 符号数（常规 5G NR 为 14）。
         amp_enabled: 训练/推理是否启用 CUDA float16 自动混合精度。
-        max_lstm_tol: 单个 ``nn.LSTM`` 子模块允许的最大绝对偏差上限。
-        max_output_tol: 端到端四项输出张量允许的最大绝对偏差上限。
-        auto_fallback: 检测到偏差超限时，若模型支持 ``set_force_fp32_lstm``，是否
-            自动开启 FP32 LSTM 保护并二次复检；为 ``False`` 时直接抛出 ``RuntimeError``。
+        max_lstm_tol: 单个 ``nn.LSTM`` 子模块同输入隔离对比允许的最大绝对偏差上限。
+        max_output_tol: 端到端四项输出张量允许的最大尺度归一化相对 RMS 偏差上限。
+        auto_fallback: 检测到偏差超限时，若模型支持 ``set_force_fp32_lstm`` 且尚未开启，
+            是否自动开启 FP32 LSTM 保护并二次复检；为 ``False`` 时直接抛出 ``RuntimeError``。
 
     Returns:
         包含 ``checked``、``passed``、``fallback_applied``、``max_lstm_diff``、
-        ``max_output_diff`` 及 ``offending_modules`` 的诊断字典。
+        ``max_output_diff``、``output_diffs`` 及 ``offending_modules`` 的诊断字典。
 
     Raises:
         RuntimeError: 偏差超限且未启用回退、模型不支持回退，或回退后仍无法通过校验时抛出。
@@ -263,6 +314,7 @@ def verify_amp_fp32_consistency(
             "fallback_applied": False,
             "max_lstm_diff": 0.0,
             "max_output_diff": 0.0,
+            "output_diffs": {},
             "offending_modules": [],
         }
 
@@ -285,11 +337,13 @@ def verify_amp_fp32_consistency(
                 probe_rbs,
                 has_ideal_channel=False,
             )
-            max_lstm_diff, max_output_diff, lstm_diffs, all_finite = (
+            max_lstm_diff, max_output_diff, lstm_diffs, output_diffs, all_finite = (
                 _measure_amp_fp32_diffs(model, probe_batch)
             )
             offending = [
-                (name, diff) for name, diff in lstm_diffs if diff > max_lstm_tol
+                (name, diff)
+                for name, diff in lstm_diffs
+                if (not math.isfinite(diff)) or diff > max_lstm_tol
             ]
             passed = (
                 all_finite
@@ -303,16 +357,22 @@ def verify_amp_fp32_consistency(
                     "fallback_applied": False,
                     "max_lstm_diff": max_lstm_diff,
                     "max_output_diff": max_output_diff,
+                    "output_diffs": output_diffs,
                     "offending_modules": [],
                 }
 
             initial_lstm_diff = max_lstm_diff
             initial_output_diff = max_output_diff
             offending_names = [f"{name}={diff:.4f}" for name, diff in offending]
+            prev_force_fp32 = bool(getattr(model, "force_fp32_lstm", False))
 
-            if auto_fallback and hasattr(model, "set_force_fp32_lstm"):
+            if (
+                auto_fallback
+                and hasattr(model, "set_force_fp32_lstm")
+                and not prev_force_fp32
+            ):
                 model.set_force_fp32_lstm(True)
-                fb_lstm_diff, fb_output_diff, fb_diffs, fb_finite = (
+                fb_lstm_diff, fb_output_diff, fb_diffs, fb_output_diffs, fb_finite = (
                     _measure_amp_fp32_diffs(model, probe_batch)
                 )
                 fb_passed = (
@@ -329,20 +389,32 @@ def verify_amp_fp32_consistency(
                         "initial_max_output_diff": initial_output_diff,
                         "max_lstm_diff": fb_lstm_diff,
                         "max_output_diff": fb_output_diff,
+                        "output_diffs": fb_output_diffs,
                         "offending_modules": offending_names,
                     }
+                model.set_force_fp32_lstm(prev_force_fp32)
+                formatted_outputs = {
+                    k: round(v, 5) if math.isfinite(v) else v
+                    for k, v in fb_output_diffs.items()
+                }
                 raise RuntimeError(
                     "CUDA AMP FP16 vs FP32 consistency check failed even after enabling "
                     f"force_fp32_lstm fallback (lstm_diff={fb_lstm_diff:.5f}, "
-                    f"output_diff={fb_output_diff:.5f}, finite={fb_finite}, "
-                    f"details={[f'{n}={d:.4f}' for n, d in fb_diffs if d > max_lstm_tol]})."
+                    f"output_rel_rms={fb_output_diff:.5f}, output_diffs={formatted_outputs}, "
+                    f"finite={fb_finite}, "
+                    f"offending_lstm={[f'{n}={d:.4f}' for n, d in fb_diffs if (not math.isfinite(d)) or d > max_lstm_tol]})."
                 )
 
+            formatted_outputs = {
+                k: round(v, 5) if math.isfinite(v) else v
+                for k, v in output_diffs.items()
+            }
             raise RuntimeError(
                 "CUDA AMP FP16 vs FP32 consistency check failed: "
                 f"max_lstm_diff={initial_lstm_diff:.5f} (tol={max_lstm_tol}), "
-                f"max_output_diff={initial_output_diff:.5f} (tol={max_output_tol}), "
-                f"finite={all_finite}, offending_lstm={offending_names}. "
+                f"max_output_rel_rms={initial_output_diff:.5f} (tol={max_output_tol}), "
+                f"output_diffs={formatted_outputs}, finite={all_finite}, "
+                f"offending_lstm={offending_names}. "
                 "Use 32-aligned BiLSTM hidden sizes (e.g. 32/64/96) or enable force_fp32_lstm."
             )
     finally:
