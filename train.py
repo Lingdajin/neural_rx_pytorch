@@ -108,6 +108,24 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Enable or disable the equalized symbol output head (rb_axial_bilstm_v1 ablation switch)",
     )
+    parser.add_argument(
+        "--use-symbol-sth",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable training-only STH + residual layer on symbol heads to mitigate MMSE-scatterplot",
+    )
+    parser.add_argument(
+        "--symbol-sth-residual-weight",
+        type=float,
+        default=None,
+        help="Residual identity branch weight alpha in [0.0, 1.0) for STH symbol head (default 0.5)",
+    )
+    parser.add_argument(
+        "--symbol-sth-init-sigma2",
+        type=float,
+        default=None,
+        help="Optional explicit initial STH variance sigma^2 shared across modulations (default auto per Qm)",
+    )
     return parser.parse_args()
 
 
@@ -192,13 +210,38 @@ def main() -> None:
     config = resolve_runtime_config(
         args.config, model_name=args.model, checkpoint=resume_checkpoint
     )
+    target_arch = resolve_architecture(config["model"])
+    supported_model_keys = get_supported_model_keys(target_arch)
     if args.use_symbol_head is not None:
-        target_arch = resolve_architecture(config["model"])
-        if "use_symbol_head" not in get_supported_model_keys(target_arch):
+        if "use_symbol_head" not in supported_model_keys:
             raise ValueError(
                 f"--use-symbol-head/--no-use-symbol-head is not supported by architecture {target_arch!r}."
             )
         config["model"]["use_symbol_head"] = bool(args.use_symbol_head)
+    if args.use_symbol_sth is not None:
+        if "use_symbol_sth" not in supported_model_keys:
+            raise ValueError(
+                f"--use-symbol-sth/--no-use-symbol-sth is not supported by architecture {target_arch!r}."
+            )
+        if args.use_symbol_sth and not bool(config["model"].get("use_symbol_head", True)):
+            raise ValueError(
+                "Cannot enable --use-symbol-sth when use_symbol_head is disabled."
+            )
+        config["model"]["use_symbol_sth"] = bool(args.use_symbol_sth)
+    if args.symbol_sth_residual_weight is not None:
+        if "symbol_sth_residual_weight" not in supported_model_keys:
+            raise ValueError(
+                f"--symbol-sth-residual-weight is not supported by architecture {target_arch!r}."
+            )
+        config["model"]["symbol_sth_residual_weight"] = float(
+            args.symbol_sth_residual_weight
+        )
+    if args.symbol_sth_init_sigma2 is not None:
+        if "symbol_sth_init_sigma2" not in supported_model_keys:
+            raise ValueError(
+                f"--symbol-sth-init-sigma2 is not supported by architecture {target_arch!r}."
+            )
+        config["model"]["symbol_sth_init_sigma2"] = float(args.symbol_sth_init_sigma2)
     training = config["training"]
     epochs = args.epochs or int(training["epochs"])
     batch_size = args.batch_size or int(training["batch_size"])
@@ -499,6 +542,10 @@ def main() -> None:
         row: dict[str, float] = {"epoch": float(epoch), "lr": optimizer.param_groups[0]["lr"]}
         row.update({f"train_{key}": value for key, value in train_metrics.items()})
         row.update({f"validation_{key}": value for key, value in validation_metrics.items()})
+        # 启用均衡符号头 STH 时记录各调制阶数当前学习到的方差 sigma^2，便于追踪收敛与早停状态。
+        if hasattr(model, "get_symbol_sth_sigma2"):
+            for order, sigma2_val in sorted(model.get_symbol_sth_sigma2().items()):
+                row[f"sth_sigma2_qm{order}"] = float(sigma2_val)
         history.append(row)
 
         improved = validation_metrics["loss"] < best_loss

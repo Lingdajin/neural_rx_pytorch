@@ -181,6 +181,7 @@ def main() -> None:
         "split": args.split,
         "architecture": get_model_architecture(model),
         "use_symbol_head": bool(getattr(model, "use_symbol_head", True)),
+        "use_symbol_sth": bool(getattr(model, "use_symbol_sth", False)),
         "num_iterations": used_iterations,
         "max_iterations": max_iterations,
         "samples": len(indices),

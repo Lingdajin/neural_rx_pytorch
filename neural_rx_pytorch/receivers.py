@@ -71,6 +71,9 @@ _DEFAULT_MODEL_CONFIGS: dict[str, dict[str, Any]] = {
         "deep_supervision": True,
         "use_local_conv": True,
         "use_symbol_head": True,
+        "use_symbol_sth": True,
+        "symbol_sth_residual_weight": 0.5,
+        "symbol_sth_init_sigma2": None,
     },
     LEGACY_CNN_ARCHITECTURE: {
         "architecture": LEGACY_CNN_ARCHITECTURE,
@@ -84,6 +87,9 @@ _DEFAULT_MODEL_CONFIGS: dict[str, dict[str, Any]] = {
         "max_num_rbs": 275,
         "supported_qm": [2, 4, 6, 8, 10],
         "deep_supervision": True,
+        "use_symbol_sth": True,
+        "symbol_sth_residual_weight": 0.5,
+        "symbol_sth_init_sigma2": None,
     },
 }
 

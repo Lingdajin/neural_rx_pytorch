@@ -30,6 +30,12 @@
     "supported_qm": [2, 4, 6, 8, 10],
     // 训练期是否在每一轮迭代后均接入共享读出头并返回 iteration_outputs 累加损失，从而支持推理期自由截断迭代深度。
     "deep_supervision": true,
+    // 是否在均衡符号输出头后端挂载训练期软阈值（STH）+ 尺度保持残差连接层以缓解星座牢窗/网格畸变（评估与推理期自动移除，零额外推理开销）。
+    "use_symbol_sth": true,
+    // STH 残差连接恒等支路 r_2 的凸组合权重 alpha ∈ [0.0, 1.0)；默认 0.5 对应对称尺度保持均值 0.5 * (r_2 + STH(r_2))，设为 0.0 退化为无残差纯 STH。
+    "symbol_sth_residual_weight": 0.5,
+    // 可选的统一初始 STH 方差 sigma^2；设为 null 时按各调制阶数自动初始化为半相邻间距平方 3 / (2 * (2^Qm - 1))。
+    "symbol_sth_init_sigma2": null,
   },
 
   // 训练循环、动态 RB 分桶配批、显存自适应校准、优化器与早停控制（由 train.py 读取）。

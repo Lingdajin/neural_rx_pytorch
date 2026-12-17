@@ -46,6 +46,12 @@ from neural_rx_pytorch.receivers import (
     normalize_architecture,
 )
 from neural_rx_pytorch.splits import load_splits, make_stratified_splits, save_splits
+from neural_rx_pytorch.sth import (
+    ResidualSoftThresholding,
+    STHSymbolHead,
+    default_sth_sigma2,
+    qam_pam_levels,
+)
 
 
 def create_dataset(
@@ -2761,14 +2767,22 @@ class ReceiverSmokeTest(unittest.TestCase):
             adapt_model_config(cgnn_cfg, AXIAL_RBLSTM_ARCHITECTURE)["use_symbol_head"]
         )
 
-        # 校验默认配置关闭 symbol_heads 精确减少 5 * 4483 = 22,415 个参数。
+        # 校验默认配置（启用 STH 时）关闭 symbol_heads 精确减少 5 * (4483 + 1) = 22,420 个参数，
+        # 关闭 STH 时精确减少 5 * 4483 = 22,415 个参数，且关闭 symbol_head 时自动停用 STH。
         default_on = build_receiver(preset_cfg)
+        default_no_sth = build_receiver(dict(preset_cfg, use_symbol_sth=False))
         default_off = build_receiver(disabled_cfg)
         self.assertIsNotNone(default_on.symbol_heads)
+        self.assertTrue(default_on.use_symbol_sth)
+        self.assertFalse(default_no_sth.use_symbol_sth)
         self.assertIsNone(default_off.symbol_heads)
+        self.assertFalse(default_off.use_symbol_sth)
         params_on = sum(p.numel() for p in default_on.parameters())
+        params_no_sth = sum(p.numel() for p in default_no_sth.parameters())
         params_off = sum(p.numel() for p in default_off.parameters())
-        self.assertEqual(params_on - params_off, 22415)
+        self.assertEqual(params_on - params_no_sth, 5)
+        self.assertEqual(params_no_sth - params_off, 22415)
+        self.assertEqual(params_on - params_off, 22420)
 
         # 2. 小规模模型验证前向输出键、补零隔离、推理截断、深监督损失与稀疏梯度隔离。
         torch.manual_seed(3031)
@@ -3152,6 +3166,589 @@ class ReceiverSmokeTest(unittest.TestCase):
                 count_model_params.main()
             params_payload = json.loads(params_out.read_text(encoding="utf-8"))
             self.assertNotIn("symbol_heads", params_payload["breakdown"])
+
+    def test_sth_math_equivalence_scale_preservation_and_residual_grad(self) -> None:
+        """验证可分离 1D PAM STH 与二维式 (5) 严格等价、星座不动点保尺度、训练/推理分离及防梯度消失。"""
+        torch.manual_seed(2026)
+
+        # 1. 覆盖全部 5 种 5G NR 方形 M-QAM：校验单位平均功率、默认 sigma2 及二维精确等价性。
+        for qm in (2, 4, 6, 8, 10):
+            levels = qam_pam_levels(qm, dtype=torch.float64)
+            side = 1 << (qm // 2)
+            self.assertEqual(levels.shape, (side,))
+            # 二维复符号单位平均功率：E[I^2 + Q^2] = 2 * E[A^2] == 1.0。
+            mean_power = float(2.0 * levels.square().mean().item())
+            self.assertAlmostEqual(mean_power, 1.0, places=6)
+
+            expected_s2 = 3.0 / (2.0 * ((1 << qm) - 1))
+            self.assertAlmostEqual(default_sth_sigma2(qm), expected_s2, places=10)
+
+            sth = ResidualSoftThresholding(qm=qm, residual_weight=0.5)
+            self.assertAlmostEqual(float(sth.sigma2.item()), expected_s2, places=6)
+
+            # 对比可分离 1D PAM 实现与论文式 (5) 显式二维 2^qm 星座求和。
+            sample_r = torch.randn(16, 2, dtype=torch.float32) * 0.9
+            sep_y = sth.soft_threshold(sample_r)
+
+            grid_i, grid_q = torch.meshgrid(levels.float(), levels.float(), indexing="ij")
+            constellation_2d = torch.stack((grid_i.reshape(-1), grid_q.reshape(-1)), dim=-1)
+            sq_dist_2d = (sample_r[:, None, :] - constellation_2d[None, :, :]).square().sum(dim=-1)
+            weights_2d = torch.softmax(-sq_dist_2d / sth.sigma2, dim=-1)
+            naive_2d_y = weights_2d @ constellation_2d
+            torch.testing.assert_close(sep_y, naive_2d_y, atol=1e-6, rtol=1e-5)
+
+            # 星座不动点保尺度校验：极小方差下输入理想星座点时，r_3 = alpha*x + (1-alpha)*x == x。
+            sharp_sth = ResidualSoftThresholding(qm=qm, residual_weight=0.5, init_sigma2=1e-5)
+            sharp_sth.train()
+            ideal_pts = torch.stack((levels.float(), levels.float()), dim=-1)
+            torch.testing.assert_close(sharp_sth(ideal_pts), ideal_pts, atol=1e-5, rtol=1e-5)
+
+        # 2. 训练/评估模式分离：eval() 零改动直通，train() 仅变换 I/Q 并保持 log_symbol_var 不变。
+        for channel_dim, tensor_shape in ((-1, (2, 2, 4, 12, 8)), (1, (4, 8, 4, 12))):
+            base = (
+                PointwiseHead(8, 3)
+                if channel_dim == -1
+                else torch.nn.Conv2d(8, 3, kernel_size=1)
+            )
+            wrapped = STHSymbolHead(base, qm=6, channel_dim=channel_dim, residual_weight=0.5)
+            x_in = torch.randn(*tensor_shape)
+
+            wrapped.eval()
+            with torch.no_grad():
+                eval_out = wrapped(x_in)
+                raw_out = base(x_in)
+            torch.testing.assert_close(eval_out, raw_out, atol=0.0, rtol=0.0)
+
+            wrapped.train()
+            train_out = wrapped(x_in)
+            if channel_dim == -1:
+                self.assertGreater(
+                    float((train_out[..., :2] - raw_out[..., :2]).detach().abs().max()),
+                    1e-4,
+                )
+                torch.testing.assert_close(train_out[..., 2:], raw_out[..., 2:], atol=0.0, rtol=0.0)
+            else:
+                self.assertGreater(
+                    float((train_out[:, :2] - raw_out[:, :2]).detach().abs().max()),
+                    1e-4,
+                )
+                torch.testing.assert_close(train_out[:, 2:], raw_out[:, 2:], atol=0.0, rtol=0.0)
+
+        # 3. 小 sigma2 (1e-5, 1024-QAM) 梯度防消失验证：无残差梯度大面积坍缩，有残差保持健康梯度。
+        levels_1024 = qam_pam_levels(10)
+        targets = levels_1024[torch.randint(0, len(levels_1024), (512, 2))]
+        r2_init = torch.randn(512, 2) * 0.5
+
+        r2_no_res = r2_init.clone().requires_grad_(True)
+        sth_no_res = ResidualSoftThresholding(qm=10, residual_weight=0.0, init_sigma2=1e-5).train()
+        (sth_no_res(r2_no_res) - targets).square().mean().backward()
+        dead_no_res = float((r2_no_res.grad.abs() < 1e-7).float().mean().item())
+
+        r2_with_res = r2_init.clone().requires_grad_(True)
+        sth_with_res = ResidualSoftThresholding(qm=10, residual_weight=0.5, init_sigma2=1e-5).train()
+        (sth_with_res(r2_with_res) - targets).square().mean().backward()
+        dead_with_res = float((r2_with_res.grad.abs() < 1e-7).float().mean().item())
+
+        self.assertGreater(dead_no_res, 0.85)
+        self.assertLess(dead_with_res, 0.02)
+        self.assertIsNotNone(sth_with_res.log_sigma2.grad)
+        self.assertTrue(torch.isfinite(sth_with_res.log_sigma2.grad).all())
+
+        # 4. 非法超参数拦截。
+        for bad_weight in (-0.1, 1.0, 1.5, float("nan")):
+            with self.assertRaises(ValueError):
+                ResidualSoftThresholding(qm=4, residual_weight=bad_weight)
+        for bad_sigma2 in (0.0, -0.01, float("inf")):
+            with self.assertRaises(ValueError):
+                ResidualSoftThresholding(qm=4, init_sigma2=bad_sigma2)
+        for bad_qm in (1, 3, 5, 0):
+            with self.assertRaises(ValueError):
+                qam_pam_levels(bad_qm)
+
+    def test_symbol_sth_both_architectures_sparse_routing_padding_and_cuda_amp(self) -> None:
+        """验证双模型挂载 STH+残差后的推理等价、补零隔离、稀疏调制梯度隔离与 CUDA AMP 稳定性。"""
+        torch.manual_seed(4041)
+
+        configs = [
+            (
+                AXIAL_RBLSTM_ARCHITECTURE,
+                {
+                    "architecture": AXIAL_RBLSTM_ARCHITECTURE,
+                    "max_bits_per_symbol": 10,
+                    "hidden_channels": 16,
+                    "condition_channels": 8,
+                    "pilot_channels": 8,
+                    "pilot_rb_subcarrier_dim": 4,
+                    "pilot_rb_lstm_hidden": 8,
+                    "pilot_time_lstm_hidden": 4,
+                    "num_blocks": 2,
+                    "time_lstm_hidden": 8,
+                    "rb_subcarrier_dim": 4,
+                    "rb_lstm_hidden": 16,
+                    "rb_lstm_layers": 1,
+                    "layer_lstm_hidden": 8,
+                    "layer_lstm_layers": 1,
+                    "max_num_rbs": 275,
+                    "supported_qm": [2, 4, 6, 8, 10],
+                    "use_num_rbs_condition": False,
+                    "gradient_checkpointing": False,
+                    "deep_supervision": True,
+                    "use_local_conv": True,
+                    "use_symbol_head": True,
+                    "use_symbol_sth": True,
+                    "symbol_sth_residual_weight": 0.5,
+                    "symbol_sth_init_sigma2": None,
+                },
+            ),
+            (
+                LEGACY_CNN_ARCHITECTURE,
+                {
+                    "architecture": LEGACY_CNN_ARCHITECTURE,
+                    "max_bits_per_symbol": 10,
+                    "hidden_channels": 8,
+                    "condition_channels": 4,
+                    "pilot_channels": 4,
+                    "num_iterations": 2,
+                    "max_num_rbs": 275,
+                    "supported_qm": [2, 4, 6, 8, 10],
+                    "deep_supervision": True,
+                    "use_symbol_sth": True,
+                    "symbol_sth_residual_weight": 0.5,
+                    "symbol_sth_init_sigma2": None,
+                },
+            ),
+        ]
+
+        # 构造混调制 (Qm=2, 10) + 变长 (RB=1, 2; S=4, 6) 批次。
+        specs = [(4, 1, 2), (6, 2, 10)]
+        max_s, max_rbs = 6, 2
+        max_k = max_rbs * 12
+        bs = len(specs)
+        rx = torch.zeros(bs, max_s, max_k, 2, 2)
+        dmrs = torch.zeros(bs, max_s, max_k, 2, 2)
+        dmrs_mask = torch.zeros(bs, max_s, max_k, 2, dtype=torch.bool)
+        data_mask = torch.zeros(bs, max_s, max_k, 2, dtype=torch.bool)
+        tx = torch.zeros(bs, max_s, max_k, 2, 2)
+        ideal_h = torch.zeros(bs, max_s, max_k, 2, 2, 2)
+        coded_bits = torch.zeros(bs, max_s, max_k, 2, 10)
+        qm = torch.tensor([q for _, _, q in specs], dtype=torch.long)
+        code_rate = torch.full((bs,), 0.5)
+        num_rbs = torch.tensor([r for _, r, _ in specs], dtype=torch.long)
+        noise_var = torch.full((bs,), 0.05)
+        for idx, (sym, rbs, order) in enumerate(specs):
+            k_len = rbs * 12
+            rx[idx, :sym, :k_len] = torch.randn(sym, k_len, 2, 2)
+            dmrs_mask[idx, 1, 0:k_len:2, 0] = True
+            dmrs_mask[idx, 1, 1:k_len:2, 1] = True
+            dmrs[idx, :sym, :k_len, :, 0][dmrs_mask[idx, :sym, :k_len]] = 1.0
+            data_mask[idx, :sym, :k_len] = ~dmrs_mask[idx, :sym, :k_len]
+            tx[idx, :sym, :k_len] = torch.randn(sym, k_len, 2, 2)
+            ideal_h[idx, :sym, :k_len, 0, 0, 0] = 1.0
+            ideal_h[idx, :sym, :k_len, 1, 1, 0] = 1.0
+            coded_bits[idx, :sym, :k_len, :, :order] = torch.randint(
+                0, 2, (sym, k_len, 2, order), dtype=torch.float32
+            )
+
+        criterion = ReceiverLoss()
+        for arch_name, cfg in configs:
+            plain_cfg = dict(cfg, use_symbol_sth=False)
+            model_sth = build_receiver(cfg)
+            model_plain = build_receiver(plain_cfg)
+            self.assertEqual(
+                sum(p.numel() for p in model_sth.parameters())
+                - sum(p.numel() for p in model_plain.parameters()),
+                5,
+            )
+            self.assertTrue(model_sth.use_symbol_sth)
+            self.assertEqual(set(model_sth.get_symbol_sth_sigma2().keys()), {2, 4, 6, 8, 10})
+            self.assertEqual(model_plain.get_symbol_sth_sigma2(), {})
+
+            # 将 model_plain 权重拷贝至 model_sth 的主干及 symbol_heads.*.head，验证 eval 模式下逐元素等价。
+            with torch.no_grad():
+                plain_state = model_plain.state_dict()
+                mapped_state = dict(model_sth.state_dict())
+                for key, val in plain_state.items():
+                    if key.startswith("symbol_heads."):
+                        parts = key.split(".", 2)
+                        mapped_key = f"{parts[0]}.{parts[1]}.head.{parts[2]}"
+                        mapped_state[mapped_key] = val.clone()
+                    else:
+                        mapped_state[key] = val.clone()
+                model_sth.load_state_dict(mapped_state)
+
+            model_sth.eval()
+            model_plain.eval()
+            with torch.no_grad():
+                eval_sth = model_sth(
+                    rx, dmrs, dmrs_mask, noise_var, data_mask, qm, code_rate, num_rbs
+                )
+                eval_plain = model_plain(
+                    rx, dmrs, dmrs_mask, noise_var, data_mask, qm, code_rate, num_rbs
+                )
+            for out_key in ("equalized_symbols", "bit_logits", "log_symbol_var", "refined_channel"):
+                torch.testing.assert_close(
+                    eval_sth[out_key], eval_plain[out_key], atol=0.0, rtol=0.0
+                )
+
+            # 训练模式：STH+残差生效使 equalized_symbols 区别于 eval 输出，补零位保持严格为零，
+            # 且未路由调制分支 (4/6/8) 的 STH log_sigma2 梯度必须严格为 None。
+            model_sth.train()
+            model_sth.zero_grad(set_to_none=True)
+            rx_grad = rx.clone()
+            if arch_name == AXIAL_RBLSTM_ARCHITECTURE:
+                rx_grad[0, :, 12:] = 1e4
+                rx_grad[0, 4:, :] = -1e4
+            rx_grad.requires_grad_(True)
+            train_out = model_sth(
+                rx_grad, dmrs, dmrs_mask, noise_var, data_mask, qm, code_rate, num_rbs
+            )
+            self.assertGreater(
+                float((train_out["equalized_symbols"] - eval_sth["equalized_symbols"]).detach().abs().max()),
+                1e-4,
+            )
+            torch.testing.assert_close(
+                train_out["log_symbol_var"], eval_sth["log_symbol_var"], atol=1e-5, rtol=1e-5
+            )
+            self.assertEqual(float(train_out["equalized_symbols"][0, :, 12:].detach().abs().max()), 0.0)
+            self.assertEqual(float(train_out["equalized_symbols"][0, 4:, :].detach().abs().max()), 0.0)
+
+            batch = {
+                "rx_grid": rx_grad,
+                "dmrs_grid": dmrs,
+                "dmrs_mask": dmrs_mask,
+                "data_mask": data_mask,
+                "tx_symbols": tx,
+                "coded_bits": coded_bits,
+                "ideal_channel": ideal_h,
+                "qm": qm,
+                "code_rate": code_rate,
+                "num_rbs": num_rbs,
+                "noise_var": noise_var,
+            }
+            losses = criterion(train_out, batch)
+            self.assertTrue(torch.isfinite(losses["loss"]))
+            losses["loss"].backward()
+
+            if arch_name == AXIAL_RBLSTM_ARCHITECTURE:
+                self.assertEqual(float(rx_grad.grad[0, :, 12:].abs().max()), 0.0)
+                self.assertEqual(float(rx_grad.grad[0, 4:, :].abs().max()), 0.0)
+
+            for routed_key in ("2", "10"):
+                head = model_sth.symbol_heads[routed_key]
+                self.assertIsInstance(head, STHSymbolHead)
+                self.assertIsNotNone(head.sth.log_sigma2.grad)
+                self.assertTrue(torch.isfinite(head.sth.log_sigma2.grad).all())
+            for skipped_key in ("4", "6", "8"):
+                head = model_sth.symbol_heads[skipped_key]
+                self.assertIsInstance(head, STHSymbolHead)
+                self.assertIsNone(head.sth.log_sigma2.grad)
+
+        # CUDA AMP 极端小 sigma2 (1e-5 @ 1024-QAM) 前向/反传有限性及 AMP/FP32 启动自检。
+        if torch.cuda.is_available():
+            device = torch.device("cuda")
+            preset_bilstm = load_config(get_preset_config_path("bilstm"))["model"]
+            self.assertTrue(preset_bilstm["use_symbol_sth"])
+            self.assertEqual(preset_bilstm["symbol_sth_residual_weight"], 0.5)
+            cuda_model = build_receiver(
+                dict(preset_bilstm, symbol_sth_init_sigma2=1e-5)
+            ).to(device)
+            amp_report = verify_amp_fp32_consistency(
+                cuda_model,
+                device,
+                max_num_rbs=2,
+                num_symbols=14,
+                amp_enabled=True,
+                auto_fallback=False,
+            )
+            self.assertTrue(amp_report["passed"])
+
+            cuda_model.train()
+            cuda_model.zero_grad(set_to_none=True)
+            cuda_batch = {
+                name: value.to(device)
+                for name, value in {
+                    "rx_grid": rx,
+                    "dmrs_grid": dmrs,
+                    "dmrs_mask": dmrs_mask,
+                    "data_mask": data_mask,
+                    "tx_symbols": tx,
+                    "coded_bits": coded_bits,
+                    "ideal_channel": ideal_h,
+                    "qm": qm,
+                    "code_rate": code_rate,
+                    "num_rbs": num_rbs,
+                    "noise_var": noise_var,
+                }.items()
+            }
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                amp_out = cuda_model(
+                    cuda_batch["rx_grid"],
+                    cuda_batch["dmrs_grid"],
+                    cuda_batch["dmrs_mask"],
+                    cuda_batch["noise_var"],
+                    cuda_batch["data_mask"],
+                    cuda_batch["qm"],
+                    cuda_batch["code_rate"],
+                    cuda_batch["num_rbs"],
+                )
+                amp_loss = criterion(amp_out, cuda_batch)["loss"]
+            self.assertTrue(torch.isfinite(amp_loss))
+            amp_loss.backward()
+            for routed_key in ("2", "10"):
+                grad = cuda_model.symbol_heads[routed_key].sth.log_sigma2.grad
+                self.assertIsNotNone(grad)
+                self.assertTrue(torch.isfinite(grad).all())
+
+    def test_symbol_sth_cli_ablation_logging_and_resume(self) -> None:
+        """验证 STH+残差机制在 train(--use-symbol-sth/--no-use-symbol-sth/--resume)/validate/export/infer 全链路。"""
+        import csv
+        import export_constellation
+        import infer
+        import train
+        import validate
+
+        # 跨架构配置适配应保留全部 STH 超参数。
+        bilstm_preset = load_config(get_preset_config_path("bilstm"))["model"]
+        cgnn_preset = load_config(get_preset_config_path("cgnn"))["model"]
+        self.assertTrue(bilstm_preset["use_symbol_sth"])
+        self.assertTrue(cgnn_preset["use_symbol_sth"])
+        custom_sth_cfg = dict(
+            bilstm_preset,
+            use_symbol_sth=True,
+            symbol_sth_residual_weight=0.35,
+            symbol_sth_init_sigma2=0.025,
+        )
+        adapted_cgnn = adapt_model_config(custom_sth_cfg, LEGACY_CNN_ARCHITECTURE)
+        self.assertTrue(adapted_cgnn["use_symbol_sth"])
+        self.assertEqual(adapted_cgnn["symbol_sth_residual_weight"], 0.35)
+        self.assertEqual(adapted_cgnn["symbol_sth_init_sigma2"], 0.025)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_path = root / "sth_data.h5"
+            create_dataset(data_path, axis_order="matlab")
+            cfg_path = root / "sth_cfg.json"
+            run_on = root / "run_sth_on"
+            run_off = root / "run_sth_off"
+            val_dir = root / "val_sth_on"
+            const_out = root / "const_sth.mat"
+            infer_out = root / "infer_sth.mat"
+
+            cfg = {
+                "model": {
+                    "architecture": AXIAL_RBLSTM_ARCHITECTURE,
+                    "num_rx_antennas": 2,
+                    "num_layers": 2,
+                    "max_bits_per_symbol": 4,
+                    "hidden_channels": 8,
+                    "condition_channels": 4,
+                    "pilot_channels": 4,
+                    "pilot_rb_subcarrier_dim": 2,
+                    "pilot_rb_lstm_hidden": 4,
+                    "pilot_time_lstm_hidden": 4,
+                    "num_blocks": 2,
+                    "time_lstm_hidden": 4,
+                    "rb_subcarrier_dim": 2,
+                    "rb_lstm_hidden": 4,
+                    "rb_lstm_layers": 1,
+                    "layer_lstm_hidden": 4,
+                    "layer_lstm_layers": 1,
+                    "max_num_rbs": 2,
+                    "supported_qm": [2, 4],
+                    "use_num_rbs_condition": False,
+                    "gradient_checkpointing": False,
+                    "deep_supervision": True,
+                    "use_local_conv": True,
+                    "use_symbol_head": True,
+                    "use_symbol_sth": False,
+                    "symbol_sth_residual_weight": 0.5,
+                    "symbol_sth_init_sigma2": None,
+                },
+                "training": {
+                    "epochs": 1,
+                    "batch_size": 4,
+                    "num_workers": 0,
+                    "learning_rate": 0.001,
+                    "weight_decay": 0.0,
+                    "gradient_clip_norm": 1.0,
+                    "early_stop_patience": 2,
+                    "amp": False,
+                    "seed": 42,
+                },
+                "split": {"train": 0.5, "validation": 0.25, "test": 0.25},
+                "loss": {
+                    "bit_weight": 1.0,
+                    "symbol_weight": 0.2,
+                    "channel_weight": 0.05,
+                    "pilot_weight": 0.05,
+                    "iteration_loss_reduction": "sum",
+                },
+            }
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+            # 1. 同时显式关闭符号头并开启 STH 必须报错拦截。
+            with self.assertRaises(ValueError):
+                with patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "train.py",
+                        "--data",
+                        str(data_path),
+                        "--config",
+                        str(cfg_path),
+                        "--no-use-symbol-head",
+                        "--use-symbol-sth",
+                        "--output-dir",
+                        str(root / "bad_conflict"),
+                        "--device",
+                        "cpu",
+                    ],
+                ):
+                    train.main()
+
+            # 2. 命令行开启 --use-symbol-sth 并覆盖超参训练 + 续训。
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "train.py",
+                    "--data",
+                    str(data_path),
+                    "--config",
+                    str(cfg_path),
+                    "--use-symbol-sth",
+                    "--symbol-sth-residual-weight",
+                    "0.35",
+                    "--symbol-sth-init-sigma2",
+                    "0.05",
+                    "--output-dir",
+                    str(run_on),
+                    "--device",
+                    "cpu",
+                ],
+            ):
+                train.main()
+            saved_on = json.loads((run_on / "config.json").read_text(encoding="utf-8"))
+            self.assertTrue(saved_on["model"]["use_symbol_sth"])
+            self.assertEqual(saved_on["model"]["symbol_sth_residual_weight"], 0.35)
+            self.assertEqual(saved_on["model"]["symbol_sth_init_sigma2"], 0.05)
+
+            with (run_on / "history.csv").open(encoding="utf-8") as handle:
+                rows_on = list(csv.DictReader(handle))
+            self.assertEqual(len(rows_on), 1)
+            self.assertIn("sth_sigma2_qm2", rows_on[0])
+            self.assertIn("sth_sigma2_qm4", rows_on[0])
+            self.assertGreater(float(rows_on[0]["sth_sigma2_qm2"]), 0.0)
+
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "train.py",
+                    "--data",
+                    str(data_path),
+                    "--output-dir",
+                    str(run_on),
+                    "--resume",
+                    str(run_on / "last.pt"),
+                    "--epochs",
+                    "2",
+                    "--device",
+                    "cpu",
+                ],
+            ):
+                train.main()
+
+            # 3. 验证 validate / export_constellation / infer 均可自动读取带 STH 检查点并剥离 STH 推理。
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "validate.py",
+                    "--data",
+                    str(data_path),
+                    "--checkpoint",
+                    str(run_on / "best.pt"),
+                    "--splits",
+                    str(run_on / "splits.npz"),
+                    "--split",
+                    "validation",
+                    "--output-dir",
+                    str(val_dir),
+                    "--device",
+                    "cpu",
+                    "--num-workers",
+                    "0",
+                ],
+            ):
+                validate.main()
+            summary_on = json.loads((val_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertTrue(summary_on["use_symbol_sth"])
+
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "export_constellation.py",
+                    "--data",
+                    str(data_path),
+                    "--checkpoint",
+                    str(run_on / "best.pt"),
+                    "--splits",
+                    str(run_on / "splits.npz"),
+                    "--split",
+                    "test",
+                    "--output",
+                    str(const_out),
+                    "--device",
+                    "cpu",
+                    "--max-samples",
+                    "2",
+                ],
+            ):
+                export_constellation.main()
+            self.assertTrue(const_out.is_file())
+
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "infer.py",
+                    "--input",
+                    str(data_path),
+                    "--checkpoint",
+                    str(run_on / "best.pt"),
+                    "--output",
+                    str(infer_out),
+                    "--device",
+                    "cpu",
+                ],
+            ):
+                infer.main()
+            self.assertTrue(infer_out.is_file())
+
+            # 4. 命令行 --no-use-symbol-sth 消融对照不写入 sth_sigma2 列。
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "train.py",
+                    "--data",
+                    str(data_path),
+                    "--config",
+                    str(cfg_path),
+                    "--no-use-symbol-sth",
+                    "--output-dir",
+                    str(run_off),
+                    "--device",
+                    "cpu",
+                ],
+            ):
+                train.main()
+            with (run_off / "history.csv").open(encoding="utf-8") as handle:
+                rows_off = list(csv.DictReader(handle))
+            self.assertNotIn("sth_sigma2_qm2", rows_off[0])
 
 
 if __name__ == "__main__":

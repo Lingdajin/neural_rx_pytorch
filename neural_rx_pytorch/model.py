@@ -13,6 +13,12 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from .sth import (
+    DEFAULT_STH_RESIDUAL_WEIGHT,
+    STHSymbolHead,
+    validate_sth_hyperparams,
+)
+
 
 def _as_complex(value: Tensor) -> Tensor:
     """将末维为 ``[real, imag]`` 的实数张量转换为 PyTorch 复数视图。"""
@@ -284,6 +290,9 @@ class NeuralPDSCHReceiver(nn.Module):
         max_num_rbs: int = 275,
         supported_qm: list[int] | tuple[int, ...] = (2, 4, 6, 8, 10),
         deep_supervision: bool = True,
+        use_symbol_sth: bool = False,
+        symbol_sth_residual_weight: float = DEFAULT_STH_RESIDUAL_WEIGHT,
+        symbol_sth_init_sigma2: float | None = None,
     ) -> None:
         """初始化联合导频感知接收机各子模块及按调制阶数路由的初始化/输出分支。
 
@@ -299,6 +308,13 @@ class NeuralPDSCHReceiver(nn.Module):
             supported_qm: 支持的调制阶数集合（默认支持 QPSK 至 1024-QAM）。
             deep_supervision: 训练模式下默认是否在每轮迭代后均接入共享读出层并
                 返回 ``iteration_outputs`` 列表，默认开启以支持推理期自由截断深度。
+            use_symbol_sth: 是否在均衡符号输出头后端挂载训练期软阈值（STH）+ 尺度保持
+                残差连接层以缓解星座牢窗/网格畸变（评估与推理期自动剥离，零额外开销）。
+                构造器默认 ``False`` 以兼容历史检查点，预设配置中默认开启。
+            symbol_sth_residual_weight: STH 残差连接恒等支路权重 ``alpha ∈ [0.0, 1.0)``，
+                默认 ``0.5``（对称尺度保持残差均值）。
+            symbol_sth_init_sigma2: 可选的统一初始 STH 方差 ``sigma^2``；为 ``None`` 时
+                按各调制半相邻间距平方 ``3 / (2 * (2^Qm - 1))`` 自动初始化。
 
         Raises:
             ValueError: 当天线/层数非 2x2、``supported_qm`` 超出 ``max_bits_per_symbol``
@@ -311,12 +327,18 @@ class NeuralPDSCHReceiver(nn.Module):
             raise ValueError("supported_qm exceeds max_bits_per_symbol.")
         if num_iterations <= 0:
             raise ValueError("num_iterations must be positive.")
+        sth_res_weight, sth_init_sigma2 = validate_sth_hyperparams(
+            symbol_sth_residual_weight, symbol_sth_init_sigma2
+        )
         self.num_rx_antennas = num_rx_antennas
         self.num_layers = num_layers
         self.max_bits_per_symbol = max_bits_per_symbol
         self.max_num_rbs = max_num_rbs
         self.supported_qm = tuple(int(value) for value in supported_qm)
         self.deep_supervision = bool(deep_supervision)
+        self.use_symbol_sth = bool(use_symbol_sth)
+        self.symbol_sth_residual_weight = sth_res_weight
+        self.symbol_sth_init_sigma2 = sth_init_sigma2
 
         self.condition = nn.Sequential(
             nn.Linear(3, condition_channels),
@@ -354,16 +376,23 @@ class NeuralPDSCHReceiver(nn.Module):
             )
             for index in range(num_iterations)
         )
-        # 符号头与比特头均按调制阶数独立建枝并稀疏路由，通道头跨调制共享。
-        self.symbol_heads = nn.ModuleDict(
-            {
-                str(order): nn.Sequential(
-                    ConvBlock(hidden_channels, hidden_channels),
-                    nn.Conv2d(hidden_channels, 3, 1),
+        # 符号头（启用 use_symbol_sth 时挂载训练期 STH+残差层）与比特头均按调制阶数独立建枝并稀疏路由，通道头跨调制共享。
+        symbol_head_map: dict[str, nn.Module] = {}
+        for order in self.supported_qm:
+            base_head: nn.Module = nn.Sequential(
+                ConvBlock(hidden_channels, hidden_channels),
+                nn.Conv2d(hidden_channels, 3, 1),
+            )
+            if self.use_symbol_sth:
+                base_head = STHSymbolHead(
+                    base_head,
+                    qm=order,
+                    channel_dim=1,
+                    residual_weight=self.symbol_sth_residual_weight,
+                    init_sigma2=self.symbol_sth_init_sigma2,
                 )
-                for order in self.supported_qm
-            }
-        )
+            symbol_head_map[str(order)] = base_head
+        self.symbol_heads = nn.ModuleDict(symbol_head_map)
         self.bit_heads = nn.ModuleDict(
             {
                 str(order): nn.Sequential(
@@ -377,6 +406,20 @@ class NeuralPDSCHReceiver(nn.Module):
             ConvBlock(hidden_channels, hidden_channels),
             nn.Conv2d(hidden_channels, 2 * num_rx_antennas, 1),
         )
+
+    def get_symbol_sth_sigma2(self) -> dict[int, float]:
+        """返回各调制阶数符号头当前学习到的 STH 方差 ``sigma^2`` 映射。
+
+        Returns:
+            键为调制阶数 ``Qm``、值为当前钳位后正值方差的字典；未启用 STH 时返回空字典。
+        """
+        if not self.use_symbol_sth:
+            return {}
+        return {
+            int(order_key): float(head.sth.sigma2.detach().item())
+            for order_key, head in self.symbol_heads.items()
+            if isinstance(head, STHSymbolHead)
+        }
 
     @property
     def max_iterations(self) -> int:

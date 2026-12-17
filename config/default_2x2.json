@@ -59,6 +59,12 @@
     "use_local_conv": true,
     // 是否启用按调制阶数稀疏路由的均衡符号输出头（symbol_heads，输出 equalized_symbols 与 log_symbol_var）；设为 false 时不构建该输出头并自动跳过符号损失与神经 EVM 统计，便于开展消融实验。
     "use_symbol_head": true,
+    // 是否在均衡符号输出头后端挂载训练期软阈值（STH）+ 尺度保持残差连接层以缓解星座牢窗/网格畸变（评估与推理期自动移除，零额外推理开销）；仅在 use_symbol_head=true 时生效。
+    "use_symbol_sth": true,
+    // STH 残差连接恒等支路 r_2 的凸组合权重 alpha ∈ [0.0, 1.0)；默认 0.5 对应对称尺度保持均值 0.5 * (r_2 + STH(r_2))，设为 0.0 退化为无残差纯 STH（论文 Fig. 5a 消融）。
+    "symbol_sth_residual_weight": 0.5,
+    // 可选的统一初始 STH 方差 sigma^2；设为 null 时按各调制阶数自动初始化为半相邻间距平方 3 / (2 * (2^Qm - 1))（QPSK=0.5、16QAM=0.1、64QAM≈0.0238、256QAM≈0.00588、1024QAM≈0.00147）。
+    "symbol_sth_init_sigma2": null,
   },
 
   // 训练循环、动态 RB 分桶配批、显存自适应校准、优化器与早停控制（由 train.py 读取）。

@@ -45,6 +45,11 @@ from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from .model import _as_complex, _as_real
+from .sth import (
+    DEFAULT_STH_RESIDUAL_WEIGHT,
+    STHSymbolHead,
+    validate_sth_hyperparams,
+)
 
 AXIAL_RBLSTM_ARCHITECTURE = "rb_axial_bilstm_v1"
 SUBCARRIERS_PER_RB = 12
@@ -991,6 +996,9 @@ class AxialRBLSTMReceiver(nn.Module):
         deep_supervision: bool = True,
         use_local_conv: bool = False,
         use_symbol_head: bool = True,
+        use_symbol_sth: bool = False,
+        symbol_sth_residual_weight: float = DEFAULT_STH_RESIDUAL_WEIGHT,
+        symbol_sth_init_sigma2: float | None = None,
         force_fp32_lstm: bool = False,
     ) -> None:
         """初始化三轴解耦 BiLSTM 神经接收机。
@@ -1030,6 +1038,15 @@ class AxialRBLSTMReceiver(nn.Module):
                 （``symbol_heads``）。默认 ``True`` 以兼容既有四项输出契约与检查点；
                 设为 ``False`` 时跳过 ``symbol_heads`` 实例化与前向读出，输出字典不再包含
                 ``equalized_symbols`` 与 ``log_symbol_var``，用于均衡符号辅助任务消融实验。
+            use_symbol_sth: 是否在均衡符号输出头后端挂载训练期软阈值（STH）+ 尺度保持
+                残差连接层以缓解 MMSE 诱导的星座牢窗/网格畸变（评估与推理期自动剥离，零额外
+                开销）。构造器默认 ``False`` 以兼容历史检查点，默认预设 ``config/default_2x2.json``
+                中默认设为 ``True``；当 ``use_symbol_head=False`` 时自动无效。
+            symbol_sth_residual_weight: STH 残差连接中恒等支路 ``r_2`` 的凸组合权重
+                ``alpha ∈ [0.0, 1.0)``，默认 ``0.5``（即 ``0.5 * r_2 + 0.5 * STH(r_2)``）；
+                设为 ``0.0`` 退化为无残差纯 STH 消融。
+            symbol_sth_init_sigma2: 可选的统一初始 STH 方差 ``sigma^2``；为 ``None`` 时按各调制
+                阶数的半相邻星座间距平方 ``3 / (2 * (2^Qm - 1))`` 自动初始化。
             force_fp32_lstm: 是否强制所有内置 ``nn.LSTM`` 在 CUDA 上关闭 ``autocast``
                 并以 ``float32`` 执行，用于在异常 GPU/cuDNN 驱动或非 32 对齐自定义隐维下
                 充当零精度退化回退保护（不影响检查点 ``state_dict`` 结构）。
@@ -1048,6 +1065,9 @@ class AxialRBLSTMReceiver(nn.Module):
             raise ValueError("pilot_channels must be positive.")
         if layer_lstm_hidden <= 0 or layer_lstm_layers <= 0:
             raise ValueError("layer_lstm_hidden and layer_lstm_layers must be positive.")
+        sth_res_weight, sth_init_sigma2 = validate_sth_hyperparams(
+            symbol_sth_residual_weight, symbol_sth_init_sigma2
+        )
 
         self.num_rx_antennas = num_rx_antennas
         self.num_layers = num_layers
@@ -1060,6 +1080,9 @@ class AxialRBLSTMReceiver(nn.Module):
         self.deep_supervision = bool(deep_supervision)
         self.use_local_conv = bool(use_local_conv)
         self.use_symbol_head = bool(use_symbol_head)
+        self.use_symbol_sth = bool(use_symbol_sth) and self.use_symbol_head
+        self.symbol_sth_residual_weight = sth_res_weight
+        self.symbol_sth_init_sigma2 = sth_init_sigma2
 
         cond_in_dim = 3 if self.use_num_rbs_condition else 2
         self.condition = nn.Sequential(
@@ -1117,19 +1140,25 @@ class AxialRBLSTMReceiver(nn.Module):
             for _ in range(num_blocks)
         )
 
-        # 符号头（受 use_symbol_head 开关控制）与比特头均按调制阶数独立建枝并稀疏路由，
-        # 始终保持逐 RE MLP 以维护高阶 QAM 判决锐度；信道头跨调制共享，启用 V5 局部卷积时
-        # 采用严格掩码 3x3 深度可分离卷积以平滑有效信道估计。
-        self.symbol_heads: nn.ModuleDict | None = (
-            nn.ModuleDict(
-                {
-                    str(order): PointwiseHead(hidden_channels, 3)
-                    for order in self.supported_qm
-                }
-            )
-            if self.use_symbol_head
-            else None
-        )
+        # 符号头（受 use_symbol_head 开关控制，启用 use_symbol_sth 时挂载训练期 STH+残差层）
+        # 与比特头均按调制阶数独立建枝并稀疏路由，始终保持逐 RE MLP 以维护高阶 QAM 判决锐度；
+        # 信道头跨调制共享，启用 V5 局部卷积时采用严格掩码 3x3 深度可分离卷积以平滑有效信道估计。
+        if self.use_symbol_head:
+            symbol_head_map: dict[str, nn.Module] = {}
+            for order in self.supported_qm:
+                base_head: nn.Module = PointwiseHead(hidden_channels, 3)
+                if self.use_symbol_sth:
+                    base_head = STHSymbolHead(
+                        base_head,
+                        qm=order,
+                        channel_dim=-1,
+                        residual_weight=self.symbol_sth_residual_weight,
+                        init_sigma2=self.symbol_sth_init_sigma2,
+                    )
+                symbol_head_map[str(order)] = base_head
+            self.symbol_heads: nn.ModuleDict | None = nn.ModuleDict(symbol_head_map)
+        else:
+            self.symbol_heads = None
         self.bit_heads = nn.ModuleDict(
             {
                 str(order): PointwiseHead(hidden_channels, order)
@@ -1160,6 +1189,21 @@ class AxialRBLSTMReceiver(nn.Module):
             block.time_bilstm.force_fp32_lstm = flag
             block.freq_rb_bilstm.force_fp32_lstm = flag
             block.layer_bilstm.force_fp32_lstm = flag
+
+    def get_symbol_sth_sigma2(self) -> dict[int, float]:
+        """返回各调制阶数符号头当前学习到的 STH 方差 ``sigma^2`` 映射。
+
+        Returns:
+            键为调制阶数 ``Qm``、值为当前钳位后正值方差的字典；未启用 STH 或关闭
+            符号输出头时返回空字典。
+        """
+        if not self.use_symbol_sth or self.symbol_heads is None:
+            return {}
+        return {
+            int(order_key): float(head.sth.sigma2.detach().item())
+            for order_key, head in self.symbol_heads.items()
+            if isinstance(head, STHSymbolHead)
+        }
 
     @property
     def max_iterations(self) -> int:
