@@ -3750,6 +3750,428 @@ class ReceiverSmokeTest(unittest.TestCase):
                 rows_off = list(csv.DictReader(handle))
             self.assertNotIn("sth_sigma2_qm2", rows_off[0])
 
+    def test_validate_constellation_snr_config_and_reservoir(self) -> None:
+        """验证 validate.py 星座图按调制 SNR 配置解析、覆盖及蓄水池无偏采样逻辑。"""
+        import validate
+
+        # 1. 脚本内默认配置应为五种调制阶数均固定 20 dB。
+        for qm in (2, 4, 6, 8, 10):
+            self.assertEqual(validate.CONSTELLATION_SNR_BY_QM[qm], 20.0)
+        self.assertEqual(validate.DEFAULT_CONSTELLATION_SNR_DB, 20.0)
+
+        # 2. 解析默认配置、全局覆盖、按调制键局部覆盖及混合覆盖。
+        default_map, default_snr = validate.parse_constellation_snr_overrides(None)
+        self.assertEqual(default_snr, 20.0)
+        self.assertEqual(default_map[6], 20.0)
+
+        global_map, global_snr = validate.parse_constellation_snr_overrides(["25"])
+        self.assertEqual(global_snr, 25.0)
+        self.assertTrue(all(value == 25.0 for value in global_map.values()))
+
+        per_mod_map, per_mod_default = validate.parse_constellation_snr_overrides(
+            ["QPSK=15", "16-QAM=17.5", "qm6=25", "10=30"]
+        )
+        self.assertEqual(per_mod_default, 20.0)
+        self.assertEqual(per_mod_map[2], 15.0)
+        self.assertEqual(per_mod_map[4], 17.5)
+        self.assertEqual(per_mod_map[6], 25.0)
+        self.assertEqual(per_mod_map[8], 20.0)
+        self.assertEqual(per_mod_map[10], 30.0)
+
+        mixed_map, mixed_default = validate.parse_constellation_snr_overrides(
+            ["25", "64QAM=22.5"]
+        )
+        self.assertEqual(mixed_default, 25.0)
+        self.assertEqual(mixed_map[2], 25.0)
+        self.assertEqual(mixed_map[6], 22.5)
+
+        with self.assertRaises(ValueError):
+            validate.parse_constellation_snr_overrides(["UNKNOWN=20"])
+        with self.assertRaises(ValueError):
+            validate.parse_constellation_snr_overrides(["QPSK=nan"])
+        with self.assertRaises(ValueError):
+            validate.parse_constellation_snr_overrides(["not_a_number"])
+
+        # 3. 蓄水池采样应保持有界容量、精确全量 EVM 以及固定种子可复现性。
+        torch.manual_seed(7)
+        ref_a = torch.randn(1, 4, 12, 2, 2)
+        neu_a = ref_a + 0.1 * torch.randn_like(ref_a)
+        trad_a = ref_a + 0.25 * torch.randn_like(ref_a)
+        mask_a = torch.ones(1, 4, 12, 2, dtype=torch.bool)
+        mask_a[:, 1, 0::2, 0] = False
+
+        ref_b = torch.randn(1, 4, 24, 2, 2)
+        neu_b = ref_b + 0.08 * torch.randn_like(ref_b)
+        trad_b = ref_b + 0.20 * torch.randn_like(ref_b)
+        mask_b = torch.ones(1, 4, 24, 2, dtype=torch.bool)
+
+        r1 = validate.ConstellationReservoir(qm=4, target_snr_db=20.0, max_points=50, seed=42)
+        r2 = validate.ConstellationReservoir(qm=4, target_snr_db=20.0, max_points=50, seed=42)
+        for r in (r1, r2):
+            r.update(ref_a, neu_a, mask_a, trad_a, num_rbs=1, mcs_index=13)
+            r.update(ref_b, neu_b, mask_b, trad_b, num_rbs=2, mcs_index=13)
+
+        expected_seen = int(mask_a.sum().item() + mask_b.sum().item())
+        self.assertEqual(r1.seen, expected_seen)
+        self.assertEqual(r1.filled, 50)
+        self.assertEqual(r1.samples, 2)
+        self.assertEqual(r1.rb_allocations, {1, 2})
+        self.assertTrue(r1.has_traditional)
+        pts1 = r1.get_points()
+        pts2 = r2.get_points()
+        np.testing.assert_array_equal(pts1[0], pts2[0])
+        np.testing.assert_array_equal(pts1[1], pts2[1])
+        np.testing.assert_array_equal(pts1[2], pts2[2])
+
+        # 验证无传统基线时自动关闭传统均衡面板。
+        r_no_trad = validate.ConstellationReservoir(qm=2, target_snr_db=20.0, max_points=50)
+        r_no_trad.update(ref_a, neu_a, mask_a, None, num_rbs=1, mcs_index=6)
+        self.assertFalse(r_no_trad.has_traditional)
+        self.assertIsNone(r_no_trad.traditional_evm)
+        self.assertIsNone(r_no_trad.get_points()[2])
+
+    def test_validate_outputs_per_modulation_constellations(self) -> None:
+        """验证 validate.py 在评估输出目录中按调制方式与配置 SNR 生成星座图及总览图。"""
+        import validate
+        from neural_rx_pytorch.checkpoint import save_checkpoint
+
+        png_magic = b"\x89PNG\r\n\x1a\n"
+
+        def write_multi_mod_snr_dataset(
+            path: Path, *, include_traditional: bool = True
+        ) -> None:
+            """创建覆盖 QPSK/16QAM/64QAM 及 10/20/25 dB 的合成 HDF5 测试集。"""
+            rng = np.random.default_rng(2026)
+            scenarios = [
+                # 前两条分别作为 train / validation 占位，保持三份划分互不相交。
+                (6, 2, 1, 0.0),
+                (13, 4, 1, 5.0),
+                # 后 11 条作为 test 划分，覆盖 QPSK/16QAM/64QAM 及 10/20/25 dB。
+                (6, 2, 1, 10.0),
+                (6, 2, 1, 20.0),
+                (6, 2, 2, 20.0),
+                (6, 2, 1, 25.0),
+                (13, 4, 1, 10.0),
+                (13, 4, 1, 20.0),
+                (13, 4, 2, 20.0),
+                (13, 4, 1, 25.0),
+                (24, 6, 1, 10.0),
+                (24, 6, 1, 20.0),
+                (24, 6, 2, 25.0),
+            ]
+            count = len(scenarios)
+            symbols, max_k = 4, 24
+            rx = rng.normal(size=(count, symbols, max_k, 2, 2)).astype(np.float32)
+            channel = np.zeros((count, symbols, max_k, 2, 2, 2), np.float32)
+            channel[..., 0, 0, 0] = 1.0
+            channel[..., 1, 1, 0] = 1.0
+            tx = np.zeros((count, symbols, max_k, 2, 2), np.float32)
+            trad = np.zeros((count, symbols, max_k, 2, 2), np.float32)
+            bits = rng.integers(0, 2, size=(count, symbols, max_k, 2, 6)).astype(np.float32)
+            dmrs = np.zeros((count, symbols, max_k, 2, 2), np.float32)
+            dmrs_mask = np.zeros((count, symbols, max_k, 2), np.uint8)
+            data_mask = np.zeros((count, symbols, max_k, 2), np.uint8)
+            mcs_arr = np.zeros(count, np.int64)
+            qm_arr = np.zeros(count, np.int64)
+            rb_arr = np.zeros(count, np.int64)
+            snr_arr = np.zeros(count, np.float32)
+
+            for idx, (mcs, qm_val, rbs, snr_val) in enumerate(scenarios):
+                k_len = rbs * 12
+                levels = qam_pam_levels(qm_val).numpy()
+                tx[idx, :, :k_len] = rng.choice(
+                    levels, size=(symbols, k_len, 2, 2)
+                ).astype(np.float32)
+                trad[idx, :, :k_len] = tx[idx, :, :k_len] + 0.08 * rng.normal(
+                    size=(symbols, k_len, 2, 2)
+                ).astype(np.float32)
+                dmrs_mask[idx, 1, 0:k_len:2, 0] = 1
+                dmrs_mask[idx, 1, 1:k_len:2, 1] = 1
+                dmrs[idx, :, :k_len, :, 0][dmrs_mask[idx, :, :k_len].astype(bool)] = 1.0
+                data_mask[idx, :, :k_len] = 1 - dmrs_mask[idx, :, :k_len]
+                mcs_arr[idx] = mcs
+                qm_arr[idx] = qm_val
+                rb_arr[idx] = rbs
+                snr_arr[idx] = snr_val
+
+            with h5py.File(path, "w") as handle:
+                handle.attrs["axis_order"] = "python"
+                handle.create_dataset("rx_grid", data=rx)
+                handle.create_dataset("dmrs_grid", data=dmrs)
+                handle.create_dataset("dmrs_mask", data=dmrs_mask)
+                handle.create_dataset("ideal_channel", data=channel)
+                handle.create_dataset("data_mask", data=data_mask)
+                handle.create_dataset("tx_symbols", data=tx)
+                handle.create_dataset("coded_bits", data=bits)
+                if include_traditional:
+                    handle.create_dataset("traditional_eq", data=trad)
+                handle.create_dataset("mcs_index", data=mcs_arr)
+                handle.create_dataset("qm", data=qm_arr)
+                handle.create_dataset("code_rate", data=np.full(count, 0.5, np.float32))
+                handle.create_dataset("num_rbs", data=rb_arr)
+                handle.create_dataset("noise_var", data=np.full(count, 0.01, np.float32))
+                handle.create_dataset("snr_db", data=snr_arr)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data_path = root / "multi_mod.h5"
+            no_trad_path = root / "no_trad.h5"
+            write_multi_mod_snr_dataset(data_path, include_traditional=True)
+            write_multi_mod_snr_dataset(no_trad_path, include_traditional=False)
+
+            config = {
+                "model": {
+                    "architecture": AXIAL_RBLSTM_ARCHITECTURE,
+                    "num_rx_antennas": 2,
+                    "num_layers": 2,
+                    "max_bits_per_symbol": 6,
+                    "hidden_channels": 8,
+                    "condition_channels": 4,
+                    "pilot_channels": 4,
+                    "pilot_rb_subcarrier_dim": 2,
+                    "pilot_rb_lstm_hidden": 4,
+                    "pilot_time_lstm_hidden": 4,
+                    "num_blocks": 1,
+                    "time_lstm_hidden": 4,
+                    "rb_subcarrier_dim": 4,
+                    "rb_lstm_hidden": 8,
+                    "rb_lstm_layers": 1,
+                    "max_num_rbs": 275,
+                    "supported_qm": [2, 4, 6],
+                    "use_num_rbs_condition": False,
+                    "gradient_checkpointing": False,
+                    "use_symbol_head": True,
+                },
+                "training": {"epochs": 1, "batch_size": 4, "num_workers": 0},
+                "split": {"train": 0.1, "validation": 0.1, "test": 0.8},
+                "loss": {
+                    "bit_weight": 1.0,
+                    "symbol_weight": 0.2,
+                    "channel_weight": 0.05,
+                    "pilot_weight": 0.05,
+                },
+            }
+            model = build_receiver(config["model"])
+            ckpt_path = root / "best.pt"
+            save_checkpoint(
+                {
+                    "architecture": AXIAL_RBLSTM_ARCHITECTURE,
+                    "epoch": 1,
+                    "model_state": model.state_dict(),
+                    "config": config,
+                },
+                ckpt_path,
+            )
+            dataset = MatlabH5Dataset(data_path, max_bits_per_symbol=6)
+            splits_path = root / "splits.npz"
+            try:
+                all_idx = np.arange(len(dataset), dtype=np.int64)
+                save_splits(
+                    {"train": all_idx[:1], "validation": all_idx[1:2], "test": all_idx[2:]},
+                    dataset,
+                    splits_path,
+                )
+            finally:
+                dataset.close()
+
+            # 场景 A：默认固定 20 dB 配置，输出全部 3 种调制星座图及多调制总览图。
+            out_default = root / "out_default"
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "validate.py",
+                    "--data",
+                    str(data_path),
+                    "--checkpoint",
+                    str(ckpt_path),
+                    "--splits",
+                    str(splits_path),
+                    "--split",
+                    "test",
+                    "--output-dir",
+                    str(out_default),
+                    "--device",
+                    "cpu",
+                    "--num-workers",
+                    "0",
+                ],
+            ):
+                validate.main()
+
+            self.assertTrue((out_default / "metrics_by_scenario.csv").is_file())
+            summary_a = json.loads((out_default / "summary.json").read_text(encoding="utf-8"))
+            const_a = summary_a["constellations"]
+            self.assertEqual(const_a["status"], "ok")
+            self.assertEqual(const_a["overview_file"], "constellation_overview.png")
+            self.assertEqual(const_a["skipped_modulations"], [])
+            self.assertEqual([item["qm"] for item in const_a["modulations"]], [2, 4, 6])
+            for filename in (
+                "constellation_qm02_QPSK_snr20dB.png",
+                "constellation_qm04_16QAM_snr20dB.png",
+                "constellation_qm06_64QAM_snr20dB.png",
+                "constellation_overview.png",
+            ):
+                file_path = out_default / filename
+                self.assertTrue(file_path.is_file(), f"Missing expected figure {filename}")
+                self.assertEqual(file_path.read_bytes()[:8], png_magic)
+            # QPSK 与 16QAM 在 20 dB 下各有 2 个样本（1 RB + 2 RB），64QAM 有 1 个样本。
+            by_qm_a = {item["qm"]: item for item in const_a["modulations"]}
+            self.assertEqual(by_qm_a[2]["samples"], 2)
+            self.assertEqual(by_qm_a[2]["rb_allocations"], [1, 2])
+            self.assertEqual(by_qm_a[4]["samples"], 2)
+            self.assertEqual(by_qm_a[6]["samples"], 1)
+            self.assertIn("neural_evm", by_qm_a[2])
+            self.assertIn("traditional_evm", by_qm_a[2])
+
+            # 场景 B：直接修改脚本顶部 CONSTELLATION_SNR_BY_QM 为不同调制指定不同 SNR。
+            out_script_cfg = root / "out_script_cfg"
+            with patch.dict(
+                validate.CONSTELLATION_SNR_BY_QM, {2: 10.0, 4: 20.0, 6: 25.0}
+            ):
+                with patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "validate.py",
+                        "--data",
+                        str(data_path),
+                        "--checkpoint",
+                        str(ckpt_path),
+                        "--splits",
+                        str(splits_path),
+                        "--split",
+                        "test",
+                        "--output-dir",
+                        str(out_script_cfg),
+                        "--device",
+                        "cpu",
+                        "--num-workers",
+                        "0",
+                    ],
+                ):
+                    validate.main()
+            for filename in (
+                "constellation_qm02_QPSK_snr10dB.png",
+                "constellation_qm04_16QAM_snr20dB.png",
+                "constellation_qm06_64QAM_snr25dB.png",
+                "constellation_overview.png",
+            ):
+                self.assertTrue((out_script_cfg / filename).is_file())
+
+            # 场景 C：CLI --constellation-snr 覆盖且部分调制目标 SNR 缺失时优雅跳过不报错。
+            out_cli_override = root / "out_cli_override"
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "validate.py",
+                    "--data",
+                    str(data_path),
+                    "--checkpoint",
+                    str(ckpt_path),
+                    "--splits",
+                    str(splits_path),
+                    "--split",
+                    "test",
+                    "--output-dir",
+                    str(out_cli_override),
+                    "--device",
+                    "cpu",
+                    "--num-workers",
+                    "0",
+                    "--constellation-snr",
+                    "QPSK=10",
+                    "16QAM=35",
+                    "64QAM=25",
+                    "--constellation-max-points",
+                    "64",
+                ],
+            ):
+                validate.main()
+            summary_c = json.loads(
+                (out_cli_override / "summary.json").read_text(encoding="utf-8")
+            )
+            const_c = summary_c["constellations"]
+            self.assertEqual(const_c["status"], "ok")
+            self.assertEqual([item["qm"] for item in const_c["modulations"]], [2, 6])
+            self.assertEqual([item["qm"] for item in const_c["skipped_modulations"]], [4])
+            self.assertEqual(const_c["modulations"][0]["plotted_points"], 64)
+            self.assertTrue((out_cli_override / "constellation_qm02_QPSK_snr10dB.png").is_file())
+            self.assertTrue((out_cli_override / "constellation_qm06_64QAM_snr25dB.png").is_file())
+            self.assertFalse((out_cli_override / "constellation_qm04_16QAM_snr35dB.png").is_file())
+
+            # 场景 D：传 --no-constellation 时禁用星座图输出。
+            out_disabled = root / "out_disabled"
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "validate.py",
+                    "--data",
+                    str(data_path),
+                    "--checkpoint",
+                    str(ckpt_path),
+                    "--splits",
+                    str(splits_path),
+                    "--split",
+                    "test",
+                    "--output-dir",
+                    str(out_disabled),
+                    "--device",
+                    "cpu",
+                    "--num-workers",
+                    "0",
+                    "--no-constellation",
+                ],
+            ):
+                validate.main()
+            summary_d = json.loads((out_disabled / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary_d["constellations"]["status"], "disabled")
+            self.assertEqual(list(out_disabled.glob("*.png")), [])
+
+            # 场景 E：数据集中无 traditional_eq 且无 channel_est 时退化为 2 面板星座图。
+            no_trad_ds = MatlabH5Dataset(no_trad_path, max_bits_per_symbol=6)
+            no_trad_splits = root / "no_trad_splits.npz"
+            try:
+                all_idx = np.arange(len(no_trad_ds), dtype=np.int64)
+                save_splits(
+                    {"train": all_idx[:1], "validation": all_idx[1:2], "test": all_idx[2:]},
+                    no_trad_ds,
+                    no_trad_splits,
+                )
+            finally:
+                no_trad_ds.close()
+            out_no_trad = root / "out_no_trad"
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "validate.py",
+                    "--data",
+                    str(no_trad_path),
+                    "--checkpoint",
+                    str(ckpt_path),
+                    "--splits",
+                    str(no_trad_splits),
+                    "--split",
+                    "test",
+                    "--output-dir",
+                    str(out_no_trad),
+                    "--device",
+                    "cpu",
+                    "--num-workers",
+                    "0",
+                ],
+            ):
+                validate.main()
+            summary_e = json.loads((out_no_trad / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary_e["constellations"]["status"], "ok")
+            for item in summary_e["constellations"]["modulations"]:
+                self.assertIn("neural_evm", item)
+                self.assertNotIn("traditional_evm", item)
+            self.assertTrue((out_no_trad / "constellation_overview.png").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

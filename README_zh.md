@@ -168,6 +168,14 @@ python validate.py --data dataset_h5 \
   --checkpoint runs/cgnn_2x2/best.pt \
   --splits runs/cgnn_2x2/splits.npz \
   --split test --output-dir results/test_cgnn
+
+# 可选：通过命令行临时覆盖各调制方式绘制星座图的目标 SNR（单位：dB）
+# （默认直接读取 validate.py 顶部的 CONSTELLATION_SNR_BY_QM 配置，各调制均固定为 20 dB）
+python validate.py --data dataset_h5 \
+  --checkpoint runs/rb_lstm_2x2/best.pt \
+  --splits runs/rb_lstm_2x2/splits.npz \
+  --split test --output-dir results/test_bilstm \
+  --constellation-snr QPSK=15 16QAM=20 64QAM=20 256QAM=25 1024QAM=30
 ```
 
 使用**同一个已训练检查点**自由截断迭代深度（例如对 3 块 `rb_axial_bilstm_v1` 截断至 1 轮
@@ -182,8 +190,8 @@ python validate.py --data dataset_h5 \
 ```
 
 输出 `summary.json`（含 `architecture`、`use_symbol_head`、`use_symbol_sth`、`num_iterations`、`max_iterations`、全局损失、
-coded BER、精确误码数/总比特数、零误码 95% 置信上界及神经/传统 EVM）和按
-`(mcs_index, qm, num_rbs, snr_db)` 分组的 `metrics_by_scenario.csv`。
+coded BER、精确误码数/总比特数、零误码 95% 置信上界、神经/传统 EVM 及星座图摘要 `constellations`）和按
+`(mcs_index, qm, num_rbs, snr_db)` 分组的 `metrics_by_scenario.csv`。同时，`validate.py` 会在 `--output-dir` 中自动输出按调制方式区分的固定 SNR 星座对比图（`constellation_qm02_QPSK_snr20dB.png` .. `constellation_qm10_1024QAM_snr20dB.png`，展示参考发送符号、神经接收机均衡输出与传统均衡器输出及全量 EVM）和多调制总览图（`constellation_overview.png`）。各调制方式的目标 SNR 默认固定为 `20 dB`，可直接修改 `validate.py` 顶部的 `CONSTELLATION_SNR_BY_QM` 字典进行配置，也可在命令行通过 `--constellation-snr` 临时覆盖、`--constellation-max-points` 调整绘图抽样上限或 `--no-constellation` 关闭绘图；当检查点关闭均衡符号头（`use_symbol_head=False`）或评估划分缺少目标 SNR 样本时会自动优雅跳过。
 
 > 这里的 BER 是 LDPC 译码前的 coded BER；正式链路性能结论应将网络输出 LLR 接回 MATLAB
 > PDSCH 解扰、速率恢复、LDPC 译码与 CRC 流程，统计各 MCS/RB/SNR 与各截断深度下的 BLER。

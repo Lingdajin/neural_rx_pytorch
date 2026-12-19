@@ -169,6 +169,14 @@ python validate.py --data dataset_h5 \
   --checkpoint runs/cgnn_2x2/best.pt \
   --splits runs/cgnn_2x2/splits.npz \
   --split test --output-dir results/test_cgnn
+
+# Optional: override per-modulation constellation target SNR (dB) from CLI
+# (defaults come from CONSTELLATION_SNR_BY_QM at the top of validate.py, fixed at 20 dB)
+python validate.py --data dataset_h5 \
+  --checkpoint runs/rb_lstm_2x2/best.pt \
+  --splits runs/rb_lstm_2x2/splits.npz \
+  --split test --output-dir results/test_bilstm \
+  --constellation-snr QPSK=15 16QAM=20 64QAM=20 256QAM=25 1024QAM=30
 ```
 
 Evaluate the **same checkpoint** at a truncated iteration depth
@@ -186,9 +194,20 @@ python validate.py --data dataset_h5 \
 `summary.json` reports `architecture`, `use_symbol_head`, `use_symbol_sth`,
 `num_iterations`, `max_iterations`,
 aggregate loss, coded-bit BER, exact bit error/count, zero-error 95% BER upper
-bound, neural EVM, and traditional EVM. `metrics_by_scenario.csv` provides
-`(mcs_index, qm, num_rbs, snr_db)` breakdowns. Post-LDPC BLER should be measured
-by feeding the logits back into the MATLAB decoder.
+bound, neural EVM, traditional EVM, and a `constellations` metadata summary.
+`metrics_by_scenario.csv` provides `(mcs_index, qm, num_rbs, snr_db)` breakdowns.
+In addition, `validate.py` automatically renders per-modulation constellation
+comparison plots (`constellation_qm02_QPSK_snr20dB.png`, ...,
+`constellation_qm10_1024QAM_snr20dB.png`) plus a multi-modulation summary grid
+(`constellation_overview.png`) in `--output-dir`, showing reference Tx symbols,
+neural equalized outputs, and traditional/LMMSE baseline outputs with full-set
+EVM annotations. Target SNR per modulation defaults to `20 dB` and can be
+configured directly in `CONSTELLATION_SNR_BY_QM` at the top of `validate.py`
+(or overridden per run via `--constellation-snr`, capped with
+`--constellation-max-points`, or disabled with `--no-constellation`; checkpoints
+with `use_symbol_head=False` or splits without matching SNR samples skip
+constellation rendering gracefully). Post-LDPC BLER should be measured by
+feeding the logits back into the MATLAB decoder.
 
 ## Export Constellation Points
 
