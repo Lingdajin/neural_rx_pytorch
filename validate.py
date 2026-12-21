@@ -1179,6 +1179,10 @@ def main() -> None:
         "architecture": architecture,
         "use_symbol_head": use_symbol_head,
         "use_symbol_sth": bool(getattr(model, "use_symbol_sth", False)),
+        "symbol_sth_snr_adaptive": bool(getattr(model, "symbol_sth_snr_adaptive", False)),
+        "symbol_sth_max_sigma2_ratio": getattr(
+            model, "symbol_sth_max_sigma2_ratio", None
+        ),
         "num_iterations": used_iterations,
         "max_iterations": max_iterations,
         "samples": len(indices),

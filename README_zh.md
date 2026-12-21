@@ -35,9 +35,9 @@ MATLAB 链路级 PDSCH 接收流程无缝协同。单个检查点即可覆盖多
 - **32 对齐三轴解耦 BiLSTM 与 V5 精修局部混合卷积（`use_local_conv`）**：每个 `AxialRBLSTMBlock` 依次沿时间符号轴（`TimeAxisBiLSTM`，`64`）、频域 RB 轴（`FrequencyRBBiLSTM`，`96`）与 MIMO 空间发送层轴（`LayerAxisBiLSTM`，`64`，`L = 2`，正/逆序门控 Bi-SIC）执行双向 LSTM 扫描。默认预设 `config/default_2x2.json` 将全部 5 类 BiLSTM 隐维统一对齐为 32 的整数倍（`64/32/64/96/64`），从根源规避 cuDNN FP16 Tensor Core RNN 核在非 32 对齐隐维（如 `48`/`80`）下的静默数值损坏，并配合 `train.py` 启动期 `verify_amp_fp32_consistency` 自检与 `force_fp32_lstm` 自动保护回退。开启 `use_local_conv: true`（V5 精修版，原生 `channels_last` NHWC 零拷贝布局）时：导频入口先按 `dmrs_mask` 严格屏蔽非导频数据 RE 的 `rx_features`，再通过“逐 RE 线性基线 + 2 层严格掩码 `3×3` 深度可分离卷积残差”无损补全 Comb-2 局部导频；主干 `FrequencyRBBiLSTM` 并联全分辨率 `(1, 3)` 频域局部卷积残差旁路绕过 RB 打包压缩瓶颈；跨调制共享的 `channel_head` 采用 `3×3` DSConv 平滑信道估计；而 `state_inits`、`symbol_heads` 与 `bit_heads` 全部保持纯逐 RE MLP，杜绝邻域卷积混叠独立随机 QAM 符号。构造器默认 `use_local_conv=False`，保证既有纯 BiLSTM 检查点与零卷积消融实验完全兼容。
 - **任意 RB 带宽自适应与零补零污染（`rb_axial_bilstm_v1`）**：采用固定尺度最近导频距离（`Δt/14`、`Δf/12`）、RB 内周期正余弦位置编码（`k mod 12`）、逐 RE `LayerNorm`、卷积前后严格掩码清零、默认关闭 `use_num_rbs_condition` 防止过拟合离散 RB 档位，并结合 `pack_padded_sequence`（同 RB/同符号桶走数学等价的连续 cuDNN 快路径），确保混合 RB 批次的补零区域在前向与反传中严格隔离。
 - **均衡符号输出头消融开关（`model.use_symbol_head`，默认 `true`）**：在配置文件中设置 `"use_symbol_head": false`（或在 `train.py` 传入 `--no-use-symbol-head`）即可在无需修改损失权重的前提下关闭 `symbol_heads`（并自动关闭 STH）进行消融实验。关闭后不再构建 5 套调制路由符号头（参数量由 `1,505,550` 降至 `1,483,130`，减少 `22,420`；单独关闭 STH 为 `1,505,545`），前向输出省略 `equalized_symbols` 与 `log_symbol_var`，`ReceiverLoss` 自动跳过符号损失并置零，训练/验证日志与 `summary.json` 省略 `neural_evm` 并记录 `use_symbol_head: false`，`infer.py` 导出 `bit_llr_positive_one`、`refined_channel` 与 `use_symbol_head=0`，`export_constellation.py` 遇到该检查点会直接抛出清晰错误提示。
-- **均衡符号头训练期 STH + 残差抗牢窗机制（`model.use_symbol_sth`，两套预设均默认 `true`）**：参考 Sotomayor 等人 JLT 2024 论文（*MMSE-Driven Signal Constellation Scatterplot Using Neural Networks-Based Nonlinear Equalizers*），通过 `STHSymbolHead`（`neural_rx_pytorch/sth.py`）封装按 `Qm` 稀疏路由的均衡符号头，在不引入半尺度塌缩或外圈星座漂移的前提下缓解 MSE 驱动的星座“监狱网格（jail-window）”畸变：
-  - **训练阶段（`model.train()`）**：仅对符号头 I/Q 两通道（`ch 0..1`）在强制 FP32 精度（AMP 安全防溢出）下施加 3GPP TS 38.211 单位功率方形 $M$-QAM 精确可分离 1D PAM 软阈值（Soft-Thresholding）与尺度保持凸残差 $r_3 = \alpha r_2 + (1-\alpha)\mathcal{S}_{\mathcal{X}}(r_2; \sigma_{Q_m}^2)$，而 `log_symbol_var`（`ch 2`）保持原样透传。由 `model.symbol_sth_residual_weight`（$\alpha \in [0, 1)$，默认 `0.5`）与 `model.symbol_sth_init_sigma2`（默认 `null`，按 $(d_{\min}/2)^2 = \frac{3}{2(2^{Q_m}-1)}$ 为各调制阶数自适应初始化可学习标量 $\sigma_{Q_m}^2$，跨 `Qm ∈ {2, 4, 6, 8, 10}` 仅新增 **+5 个可学习参数**）控制。
-  - **验证与推理阶段（`model.eval()`）**：在验证、`best.pt` 选优、`validate.py`、`export_constellation.py` 与 `infer.py` 中自动剥离 STH 层，**零额外计算开销**直接输出无网格畸变的均衡前符号 $r_2$。两套模型构造器默认 `use_symbol_sth=False`，完全向后兼容历史检查点。
+- **均衡符号头训练期 SNR 自适应限幅 STH + 残差抗牢窗机制（`model.use_symbol_sth`，两套预设均默认 `true`）**：参考 Sotomayor 等人 JLT 2024 论文（*MMSE-Driven Signal Constellation Scatterplot Using Neural Networks-Based Nonlinear Equalizers*），通过 `STHSymbolHead`（`neural_rx_pytorch/sth.py`）封装按 `Qm` 稀疏路由的均衡符号头，在宽动态范围多 SNR（如 `-5..35 dB`）训练下兼顾缓解牢窗畸变与防止高阶 QAM 星座外扩：
+  - **训练阶段（`model.train()`）**：仅对符号头 I/Q 两通道（`ch 0..1`）在强制 FP32 精度（AMP 安全防溢出）下施加 3GPP TS 38.211 单位功率方形 $M$-QAM 精确可分离 1D PAM 软阈值与尺度保持凸残差 $r_3 = \alpha r_2 + (1-\alpha)\mathcal{S}_{\mathcal{X}}(r_2; \sigma_{\text{eff}}^2)$（`model.symbol_sth_residual_weight`，默认 `0.5`），`log_symbol_var`（`ch 2`）原样透传。默认预设开启 SNR 自适应与按调制几何上限约束（`model.symbol_sth_snr_adaptive: true`、`model.symbol_sth_max_sigma2_ratio: 1.0`、`model.symbol_sth_noise_scale: 2.0`），按逐样本接收归一化噪声方差 $\tilde{n}_0 = \text{noise\_var}/\text{rms}^2$（对任意接收增益尺度不变）动态计算 $\sigma_{\text{eff}}^2(b) = \operatorname{clamp}(s_{Q_m}\cdot\tilde{n}_0(b),\, 10^{-5},\, \text{ratio}\cdot(d_{\min}/2)^2)$，其中 $s_{Q_m}$ 为每调制可学习缩放因子（跨 `Qm ∈ {2, 4, 6, 8, 10}` 仅新增 **+5 个可学习参数**），上限 $(d_{\min}/2)^2 = \frac{3}{2(2^{Q_m}-1)}$ 既锁定外圈几何偏移上界又在低 SNR 饱和样本上截断梯度，彻底防止低 SNR 样本拉爆高阶 QAM 方差；设为 `symbol_sth_snr_adaptive: false` 可退回全局标量模式（仍可配合 `symbol_sth_max_sigma2_ratio` 封顶）。
+  - **验证与推理阶段（`model.eval()`）**：在验证、`best.pt` 选优、`validate.py`、`export_constellation.py` 与 `infer.py` 中自动剥离 STH 层，**零额外计算开销**直接输出均衡前符号 $r_2$。两套模型构造器默认 `use_symbol_sth=False` 且 `symbol_sth_snr_adaptive=False`，完全向后兼容历史检查点。
 - **逐轮共享读出深监督与推理深度自由截断（两种模型均支持）**：
   - **训练阶段**（默认 `model.deep_supervision = true`）：在每一轮迭代之后均接入**跨轮共享**的多任务读出头（`symbol_heads`、`bit_heads`、`channel_head`，**零新增参数**，保持检查点权重键兼容），返回顶层末轮输出及逐轮列表 `iteration_outputs`。
   - **全轮损失累加**：`ReceiverLoss` 对每一轮读出分别计算四项掩码损失（比特 BCE + 符号归一化 MSE + 理想信道监督 + 导频一致性）并默认等权累加（`loss.iteration_loss_reduction = "sum"`，亦支持 `"mean"` 与自定义 `loss.iteration_loss_weights`），同时在 `history.csv` 中记录每轮独立损失 `iter_1_loss..iter_T_loss`。
@@ -107,9 +107,9 @@ python train.py --data dataset_h5/*.h5 --model bilstm --output-dir runs/rb_lstm_
 # 消融实验：关闭均衡符号输出头训练三轴 BiLSTM 模型
 python train.py --data dataset_h5/*.h5 --model bilstm --no-use-symbol-head --output-dir runs/rb_lstm_no_sym --device cuda
 
-# 消融实验：关闭符号头 STH+残差抗牢窗层，或自定义残差权重与初始 STH 方差
+# 消融实验：关闭符号头 STH+残差抗牢窗层，或自定义 SNR 自适应上限倍率、缩放初值与残差权重
 python train.py --data dataset_h5/*.h5 --model bilstm --no-use-symbol-sth --output-dir runs/rb_lstm_no_sth --device cuda
-python train.py --data dataset_h5/*.h5 --model bilstm --symbol-sth-residual-weight 0.5 --symbol-sth-init-sigma2 0.025 --output-dir runs/rb_lstm_sth_custom --device cuda
+python train.py --data dataset_h5/*.h5 --model bilstm --symbol-sth-snr-adaptive --symbol-sth-max-sigma2-ratio 1.0 --symbol-sth-noise-scale 2.0 --symbol-sth-residual-weight 0.5 --output-dir runs/rb_lstm_sth_custom --device cuda
 
 # 训练空洞卷积 CGNN 模型（joint_dmrs_cgnn_v1）
 python train.py --data dataset_h5/*.h5 --model cgnn --output-dir runs/cgnn_2x2 --device cuda
@@ -139,7 +139,7 @@ python train.py --data dataset_h5 --output-dir runs/rb_lstm_2x2 \
 
 - `best.pt`：验证集累加损失最优检查点；
 - `last.pt`：最近一轮完整训练状态；
-- `loss.png` 与 `history.csv`：训练/验证曲线及逐轮损失（`train_iter_1_loss..`、`validation_iter_1_loss..`）、BER、EVM 以及启用 STH 时每轮各调制阶数可学习方差（`sth_sigma2_qm2..sth_sigma2_qm10`）记录；
+- `loss.png` 与 `history.csv`：训练/验证曲线及逐轮损失（`train_iter_1_loss..`、`validation_iter_1_loss..`）、BER、EVM 以及启用 STH 时每轮各调制阶数学习到的缩放因子（`sth_noise_scale_qm2..qm10`，SNR 自适应模式）或全局方差（`sth_sigma2_qm2..qm10`，全局模式）记录；
 - `splits.npz` 与 `split_report.json`：带数据集指纹的固定划分及各场景样本统计；
 - `config.json`：本次训练配置副本。
 
@@ -189,7 +189,7 @@ python validate.py --data dataset_h5 \
   --split test --num-iterations 1 --output-dir results/test_iter1
 ```
 
-输出 `summary.json`（含 `architecture`、`use_symbol_head`、`use_symbol_sth`、`num_iterations`、`max_iterations`、全局损失、
+输出 `summary.json`（含 `architecture`、`use_symbol_head`、`use_symbol_sth`、`symbol_sth_snr_adaptive`、`symbol_sth_max_sigma2_ratio`、`num_iterations`、`max_iterations`、全局损失、
 coded BER、精确误码数/总比特数、零误码 95% 置信上界、神经/传统 EVM 及星座图摘要 `constellations`）和按
 `(mcs_index, qm, num_rbs, snr_db)` 分组的 `metrics_by_scenario.csv`。同时，`validate.py` 会在 `--output-dir` 中自动输出按调制方式区分的固定 SNR 星座对比图（`constellation_qm02_QPSK_snr20dB.png` .. `constellation_qm10_1024QAM_snr20dB.png`，展示参考发送符号、神经接收机均衡输出与传统均衡器输出及全量 EVM）和多调制总览图（`constellation_overview.png`）。各调制方式的目标 SNR 默认固定为 `20 dB`，可直接修改 `validate.py` 顶部的 `CONSTELLATION_SNR_BY_QM` 字典进行配置，也可在命令行通过 `--constellation-snr` 临时覆盖、`--constellation-max-points` 调整绘图抽样上限或 `--no-constellation` 关闭绘图；当检查点关闭均衡符号头（`use_symbol_head=False`）或评估划分缺少目标 SNR 样本时会自动优雅跳过。
 

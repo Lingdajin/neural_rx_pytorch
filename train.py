@@ -124,7 +124,25 @@ def parse_args() -> argparse.Namespace:
         "--symbol-sth-init-sigma2",
         type=float,
         default=None,
-        help="Optional explicit initial STH variance sigma^2 shared across modulations (default auto per Qm)",
+        help="Optional explicit initial STH variance sigma^2 for global non-adaptive mode (default auto per Qm)",
+    )
+    parser.add_argument(
+        "--symbol-sth-snr-adaptive",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable per-sample SNR-adaptive STH variance driven by normalized_n0 = noise_var / rms^2",
+    )
+    parser.add_argument(
+        "--symbol-sth-max-sigma2-ratio",
+        type=float,
+        default=None,
+        help="Per-modulation STH variance upper cap ratio relative to (d_min/2)^2 (default 1.0; pass 0 to disable cap)",
+    )
+    parser.add_argument(
+        "--symbol-sth-noise-scale",
+        type=float,
+        default=None,
+        help="Initial learnable scale multiplier s_Qm for SNR-adaptive STH variance (default 2.0)",
     )
     return parser.parse_args()
 
@@ -242,6 +260,31 @@ def main() -> None:
                 f"--symbol-sth-init-sigma2 is not supported by architecture {target_arch!r}."
             )
         config["model"]["symbol_sth_init_sigma2"] = float(args.symbol_sth_init_sigma2)
+    if args.symbol_sth_snr_adaptive is not None:
+        if "symbol_sth_snr_adaptive" not in supported_model_keys:
+            raise ValueError(
+                f"--symbol-sth-snr-adaptive is not supported by architecture {target_arch!r}."
+            )
+        config["model"]["symbol_sth_snr_adaptive"] = bool(args.symbol_sth_snr_adaptive)
+    if args.symbol_sth_max_sigma2_ratio is not None:
+        if "symbol_sth_max_sigma2_ratio" not in supported_model_keys:
+            raise ValueError(
+                f"--symbol-sth-max-sigma2-ratio is not supported by architecture {target_arch!r}."
+            )
+        ratio_val = float(args.symbol_sth_max_sigma2_ratio)
+        if ratio_val < 0.0:
+            raise ValueError(
+                "--symbol-sth-max-sigma2-ratio must be >= 0 (0 disables per-Qm geometric cap)."
+            )
+        config["model"]["symbol_sth_max_sigma2_ratio"] = (
+            ratio_val if ratio_val > 0.0 else None
+        )
+    if args.symbol_sth_noise_scale is not None:
+        if "symbol_sth_noise_scale" not in supported_model_keys:
+            raise ValueError(
+                f"--symbol-sth-noise-scale is not supported by architecture {target_arch!r}."
+            )
+        config["model"]["symbol_sth_noise_scale"] = float(args.symbol_sth_noise_scale)
     training = config["training"]
     epochs = args.epochs or int(training["epochs"])
     batch_size = args.batch_size or int(training["batch_size"])
@@ -542,8 +585,16 @@ def main() -> None:
         row: dict[str, float] = {"epoch": float(epoch), "lr": optimizer.param_groups[0]["lr"]}
         row.update({f"train_{key}": value for key, value in train_metrics.items()})
         row.update({f"validation_{key}": value for key, value in validation_metrics.items()})
-        # 启用均衡符号头 STH 时记录各调制阶数当前学习到的方差 sigma^2，便于追踪收敛与早停状态。
-        if hasattr(model, "get_symbol_sth_sigma2"):
+        # 启用均衡符号头 STH 时记录各调制阶数当前学习到的噪声缩放因子（SNR 自适应模式）或全局方差。
+        sth_scales = (
+            model.get_symbol_sth_noise_scale()
+            if hasattr(model, "get_symbol_sth_noise_scale")
+            else {}
+        )
+        if sth_scales:
+            for order, scale_val in sorted(sth_scales.items()):
+                row[f"sth_noise_scale_qm{order}"] = float(scale_val)
+        elif hasattr(model, "get_symbol_sth_sigma2"):
             for order, sigma2_val in sorted(model.get_symbol_sth_sigma2().items()):
                 row[f"sth_sigma2_qm{order}"] = float(sigma2_val)
         history.append(row)

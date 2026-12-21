@@ -49,6 +49,7 @@ from neural_rx_pytorch.splits import load_splits, make_stratified_splits, save_s
 from neural_rx_pytorch.sth import (
     ResidualSoftThresholding,
     STHSymbolHead,
+    default_sth_max_sigma2,
     default_sth_sigma2,
     qam_pam_levels,
 )
@@ -3443,15 +3444,15 @@ class ReceiverSmokeTest(unittest.TestCase):
                 self.assertIsInstance(head, STHSymbolHead)
                 self.assertIsNone(head.sth.log_sigma2.grad)
 
-        # CUDA AMP 极端小 sigma2 (1e-5 @ 1024-QAM) 前向/反传有限性及 AMP/FP32 启动自检。
+        # CUDA AMP 极端小噪声（1e-6）及高噪声饱和（10.0）下，SNR 自适应 + 上限约束 STH 前向/反传有限性及 AMP/FP32 启动自检。
         if torch.cuda.is_available():
             device = torch.device("cuda")
             preset_bilstm = load_config(get_preset_config_path("bilstm"))["model"]
             self.assertTrue(preset_bilstm["use_symbol_sth"])
             self.assertEqual(preset_bilstm["symbol_sth_residual_weight"], 0.5)
-            cuda_model = build_receiver(
-                dict(preset_bilstm, symbol_sth_init_sigma2=1e-5)
-            ).to(device)
+            self.assertTrue(preset_bilstm["symbol_sth_snr_adaptive"])
+            self.assertEqual(preset_bilstm["symbol_sth_max_sigma2_ratio"], 1.0)
+            cuda_model = build_receiver(preset_bilstm).to(device)
             amp_report = verify_amp_fp32_consistency(
                 cuda_model,
                 device,
@@ -3464,6 +3465,8 @@ class ReceiverSmokeTest(unittest.TestCase):
 
             cuda_model.train()
             cuda_model.zero_grad(set_to_none=True)
+            # 样本 0 (Qm=2) 取中噪声（未饱和），样本 1 (Qm=10) 取极小噪声（触发 AMP 小 sigma2 压测且未饱和）。
+            amp_noise_var = torch.tensor([0.05, 1e-4], dtype=torch.float32)
             cuda_batch = {
                 name: value.to(device)
                 for name, value in {
@@ -3477,7 +3480,7 @@ class ReceiverSmokeTest(unittest.TestCase):
                     "qm": qm,
                     "code_rate": code_rate,
                     "num_rbs": num_rbs,
-                    "noise_var": noise_var,
+                    "noise_var": amp_noise_var,
                 }.items()
             }
             with torch.amp.autocast("cuda", dtype=torch.float16):
@@ -3495,9 +3498,212 @@ class ReceiverSmokeTest(unittest.TestCase):
             self.assertTrue(torch.isfinite(amp_loss))
             amp_loss.backward()
             for routed_key in ("2", "10"):
-                grad = cuda_model.symbol_heads[routed_key].sth.log_sigma2.grad
+                grad = cuda_model.symbol_heads[routed_key].sth.log_noise_scale.grad
                 self.assertIsNotNone(grad)
                 self.assertTrue(torch.isfinite(grad).all())
+            for skipped_key in ("4", "6", "8"):
+                self.assertIsNone(
+                    cuda_model.symbol_heads[skipped_key].sth.log_noise_scale.grad
+                )
+
+    def test_sth_snr_adaptive_upper_bound_and_scale_invariance(self) -> None:
+        """验证 SNR 自适应 STH 的逐样本方差缩放、按调制上限约束、低 SNR 梯度截断与接收增益尺度不变性。"""
+        torch.manual_seed(6061)
+
+        # 1. 按调制几何上限约束校验：即使 log_noise_scale 极大，有效方差严格不超 ratio * (d_min/2)^2。
+        for qm in (2, 4, 6, 8, 10):
+            expected_cap = default_sth_max_sigma2(qm, 1.0)
+            self.assertAlmostEqual(expected_cap, default_sth_sigma2(qm), places=10)
+            sth_cap = ResidualSoftThresholding(
+                qm=qm,
+                residual_weight=0.5,
+                snr_adaptive=True,
+                max_sigma2_ratio=1.0,
+                init_noise_scale=2.0,
+            ).train()
+            self.assertIsNotNone(sth_cap.log_noise_scale)
+            self.assertIsNone(sth_cap.log_sigma2)
+
+            # 同批次包含高 SNR (n0=2e-4) 与极低 SNR (n0=2.0)：高 SNR 按 scale*n0 缩放，低 SNR 严格封顶。
+            n0 = torch.tensor([2e-4, 2.0], dtype=torch.float32)
+            eff = sth_cap.effective_sigma2(n0)
+            self.assertAlmostEqual(
+                float(eff[0].item()),
+                min(max(2.0 * 2e-4, sth_cap.min_sigma2), expected_cap),
+                places=6,
+            )
+            self.assertAlmostEqual(float(eff[1].item()), expected_cap, places=6)
+            self.assertLess(float(eff[0].item()), float(eff[1].item()))
+
+            # 即使强行把 log_noise_scale 推到极大值，所有样本方差仍严格 <= expected_cap。
+            with torch.no_grad():
+                sth_cap.log_noise_scale.fill_(10.0)
+            eff_extreme = sth_cap.effective_sigma2(torch.tensor([0.5, 5.0]))
+            self.assertLessEqual(float(eff_extreme.max().item()), expected_cap + 1e-8)
+
+        # 2. 低 SNR 饱和梯度截断校验：所有样本均触发 max_sigma2 封顶时，log_noise_scale 梯度严格为 0，
+        #    确保低 SNR 样本无法把缩放因子 s_Qm 无限推高；未饱和高/中 SNR 样本则能产生有限非零梯度。
+        sth_64 = ResidualSoftThresholding(
+            qm=6,
+            residual_weight=0.5,
+            snr_adaptive=True,
+            max_sigma2_ratio=1.0,
+            init_noise_scale=2.0,
+        ).train()
+        levels_64 = qam_pam_levels(6)
+        r2_batch = torch.randn(8, 2) * 0.6
+        target_batch = levels_64[torch.randint(0, len(levels_64), (8, 2))]
+
+        sth_64.zero_grad(set_to_none=True)
+        low_snr_n0 = torch.full((8,), 0.5)  # 2.0 * 0.5 = 1.0 >> 0.02381，全批饱和封顶
+        (sth_64(r2_batch, noise_var=low_snr_n0) - target_batch).square().mean().backward()
+        self.assertIsNotNone(sth_64.log_noise_scale.grad)
+        self.assertEqual(float(sth_64.log_noise_scale.grad.abs().item()), 0.0)
+
+        sth_64.zero_grad(set_to_none=True)
+        mid_snr_n0 = torch.full((8,), 0.005)  # 2.0 * 0.005 = 0.01 < 0.02381，未饱和
+        (sth_64(r2_batch, noise_var=mid_snr_n0) - target_batch).square().mean().backward()
+        self.assertIsNotNone(sth_64.log_noise_scale.grad)
+        self.assertTrue(torch.isfinite(sth_64.log_noise_scale.grad).all())
+        self.assertGreater(float(sth_64.log_noise_scale.grad.abs().item()), 0.0)
+
+        # 3. 全局模式（snr_adaptive=False）配合 max_sigma2_ratio 也应严格执行上限封顶。
+        sth_global_cap = ResidualSoftThresholding(
+            qm=6,
+            residual_weight=0.5,
+            snr_adaptive=False,
+            max_sigma2_ratio=1.0,
+            init_sigma2=0.5,
+        )
+        self.assertAlmostEqual(
+            float(sth_global_cap.sigma2.item()), default_sth_sigma2(6), places=6
+        )
+
+        # 4. 非法超参数与 noise_var 形状拦截。
+        for bad_ratio in (0.0, -1.0, float("inf"), True):
+            with self.assertRaises(ValueError):
+                ResidualSoftThresholding(qm=6, snr_adaptive=True, max_sigma2_ratio=bad_ratio)
+        for bad_scale in (0.0, -2.0, float("nan"), False):
+            with self.assertRaises(ValueError):
+                ResidualSoftThresholding(qm=6, snr_adaptive=True, init_noise_scale=bad_scale)
+        with self.assertRaises(ValueError):
+            sth_64.soft_threshold(torch.randn(4, 2), noise_var=torch.ones(3))
+
+        # 5. 双架构（AxialRBLSTMReceiver & NeuralPDSCHReceiver）在单调制与混调制下验证：
+        #    (a) SNR 自适应 STH 随样本 noise_var 差异化输出，(b) 接收增益缩放 rx*g & noise_var*g^2
+        #    下保持严格尺度不变性，(c) 参数量仍精确为 +5。
+        bs, sym, rbs = 2, 4, 2
+        k_len = rbs * 12
+        rx = torch.randn(bs, sym, k_len, 2, 2)
+        dmrs_mask = torch.zeros(bs, sym, k_len, 2, dtype=torch.bool)
+        dmrs_mask[:, 1, 0:k_len:2, 0] = True
+        dmrs_mask[:, 1, 1:k_len:2, 1] = True
+        dmrs = torch.zeros(bs, sym, k_len, 2, 2)
+        dmrs[..., 0][dmrs_mask] = 1.0
+        data_mask = ~dmrs_mask
+        code_rate = torch.full((bs,), 0.5)
+        num_rbs = torch.full((bs,), rbs, dtype=torch.long)
+        noise_var_pair = torch.tensor([1e-3, 1.0], dtype=torch.float32)
+
+        for arch_cfg in (
+            {
+                "architecture": AXIAL_RBLSTM_ARCHITECTURE,
+                "max_bits_per_symbol": 10,
+                "hidden_channels": 16,
+                "condition_channels": 8,
+                "pilot_channels": 8,
+                "pilot_rb_subcarrier_dim": 4,
+                "pilot_rb_lstm_hidden": 8,
+                "pilot_time_lstm_hidden": 4,
+                "num_blocks": 2,
+                "time_lstm_hidden": 8,
+                "rb_subcarrier_dim": 4,
+                "rb_lstm_hidden": 16,
+                "rb_lstm_layers": 1,
+                "layer_lstm_hidden": 8,
+                "layer_lstm_layers": 1,
+                "max_num_rbs": 275,
+                "supported_qm": [2, 4, 6, 8, 10],
+                "use_num_rbs_condition": False,
+                "gradient_checkpointing": False,
+                "deep_supervision": True,
+                "use_local_conv": True,
+                "use_symbol_head": True,
+                "use_symbol_sth": True,
+                "symbol_sth_residual_weight": 0.5,
+                "symbol_sth_snr_adaptive": True,
+                "symbol_sth_max_sigma2_ratio": 1.0,
+                "symbol_sth_noise_scale": 2.0,
+            },
+            {
+                "architecture": LEGACY_CNN_ARCHITECTURE,
+                "max_bits_per_symbol": 10,
+                "hidden_channels": 8,
+                "condition_channels": 4,
+                "pilot_channels": 4,
+                "num_iterations": 2,
+                "max_num_rbs": 275,
+                "supported_qm": [2, 4, 6, 8, 10],
+                "deep_supervision": True,
+                "use_symbol_sth": True,
+                "symbol_sth_residual_weight": 0.5,
+                "symbol_sth_snr_adaptive": True,
+                "symbol_sth_max_sigma2_ratio": 1.0,
+                "symbol_sth_noise_scale": 2.0,
+            },
+        ):
+            model = build_receiver(arch_cfg)
+            self.assertTrue(model.symbol_sth_snr_adaptive)
+            self.assertEqual(model.symbol_sth_max_sigma2_ratio, 1.0)
+            self.assertEqual(set(model.get_symbol_sth_noise_scale().keys()), {2, 4, 6, 8, 10})
+
+            for qm_tensor in (
+                torch.tensor([6, 6], dtype=torch.long),  # 单调制快路径
+                torch.tensor([4, 6], dtype=torch.long),  # 混调制稀疏路由路径
+            ):
+                model.train()
+                with torch.no_grad():
+                    out_base = model(
+                        rx, dmrs, dmrs_mask, noise_var_pair, data_mask, qm_tensor, code_rate, num_rbs
+                    )
+                    # 将接收网格放大 5 倍且 noise_var 放大 25 倍，normalized_n0 不变，输出应完全一致。
+                    out_scaled = model(
+                        rx * 5.0,
+                        dmrs,
+                        dmrs_mask,
+                        noise_var_pair * 25.0,
+                        data_mask,
+                        qm_tensor,
+                        code_rate,
+                        num_rbs,
+                    )
+                torch.testing.assert_close(
+                    out_base["equalized_symbols"],
+                    out_scaled["equalized_symbols"],
+                    atol=1e-4,
+                    rtol=1e-4,
+                )
+
+                # 反向传播验证：仅命中分支的 log_noise_scale 有有限梯度，未命中分支保持 None。
+                model.zero_grad(set_to_none=True)
+                out_train = model(
+                    rx, dmrs, dmrs_mask, noise_var_pair, data_mask, qm_tensor, code_rate, num_rbs
+                )
+                out_train["equalized_symbols"].square().mean().backward()
+                routed_set = {str(int(v)) for v in qm_tensor.tolist()}
+                for order_key, head in model.symbol_heads.items():
+                    self.assertIsInstance(head, STHSymbolHead)
+                    if order_key in routed_set:
+                        self.assertIsNotNone(head.sth.log_noise_scale.grad)
+                        self.assertTrue(torch.isfinite(head.sth.log_noise_scale.grad).all())
+                    else:
+                        self.assertIsNone(head.sth.log_noise_scale.grad)
+
+        # 6. 验证两套默认预设总参数量保持精确不变（仍仅新增 +5 个可学习标量）。
+        bilstm_default = build_receiver(load_config(get_preset_config_path("bilstm"))["model"])
+        cgnn_default = build_receiver(load_config(get_preset_config_path("cgnn"))["model"])
+        self.assertEqual(sum(p.numel() for p in bilstm_default.parameters()), 1_505_550)
+        self.assertEqual(sum(p.numel() for p in cgnn_default.parameters()), 334_010)
 
     def test_symbol_sth_cli_ablation_logging_and_resume(self) -> None:
         """验证 STH+残差机制在 train(--use-symbol-sth/--no-use-symbol-sth/--resume)/validate/export/infer 全链路。"""
@@ -3512,16 +3718,26 @@ class ReceiverSmokeTest(unittest.TestCase):
         cgnn_preset = load_config(get_preset_config_path("cgnn"))["model"]
         self.assertTrue(bilstm_preset["use_symbol_sth"])
         self.assertTrue(cgnn_preset["use_symbol_sth"])
+        self.assertTrue(bilstm_preset["symbol_sth_snr_adaptive"])
+        self.assertTrue(cgnn_preset["symbol_sth_snr_adaptive"])
+        self.assertEqual(bilstm_preset["symbol_sth_max_sigma2_ratio"], 1.0)
+        self.assertEqual(cgnn_preset["symbol_sth_max_sigma2_ratio"], 1.0)
         custom_sth_cfg = dict(
             bilstm_preset,
             use_symbol_sth=True,
             symbol_sth_residual_weight=0.35,
             symbol_sth_init_sigma2=0.025,
+            symbol_sth_snr_adaptive=True,
+            symbol_sth_max_sigma2_ratio=0.75,
+            symbol_sth_noise_scale=2.5,
         )
         adapted_cgnn = adapt_model_config(custom_sth_cfg, LEGACY_CNN_ARCHITECTURE)
         self.assertTrue(adapted_cgnn["use_symbol_sth"])
         self.assertEqual(adapted_cgnn["symbol_sth_residual_weight"], 0.35)
         self.assertEqual(adapted_cgnn["symbol_sth_init_sigma2"], 0.025)
+        self.assertTrue(adapted_cgnn["symbol_sth_snr_adaptive"])
+        self.assertEqual(adapted_cgnn["symbol_sth_max_sigma2_ratio"], 0.75)
+        self.assertEqual(adapted_cgnn["symbol_sth_noise_scale"], 2.5)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -3607,7 +3823,7 @@ class ReceiverSmokeTest(unittest.TestCase):
                 ):
                     train.main()
 
-            # 2. 命令行开启 --use-symbol-sth 并覆盖超参训练 + 续训。
+            # 2. 命令行开启 SNR 自适应 + 上限约束 STH 训练与续训。
             with patch.object(
                 sys,
                 "argv",
@@ -3618,10 +3834,13 @@ class ReceiverSmokeTest(unittest.TestCase):
                     "--config",
                     str(cfg_path),
                     "--use-symbol-sth",
+                    "--symbol-sth-snr-adaptive",
+                    "--symbol-sth-max-sigma2-ratio",
+                    "1.0",
+                    "--symbol-sth-noise-scale",
+                    "2.5",
                     "--symbol-sth-residual-weight",
                     "0.35",
-                    "--symbol-sth-init-sigma2",
-                    "0.05",
                     "--output-dir",
                     str(run_on),
                     "--device",
@@ -3631,15 +3850,17 @@ class ReceiverSmokeTest(unittest.TestCase):
                 train.main()
             saved_on = json.loads((run_on / "config.json").read_text(encoding="utf-8"))
             self.assertTrue(saved_on["model"]["use_symbol_sth"])
+            self.assertTrue(saved_on["model"]["symbol_sth_snr_adaptive"])
+            self.assertEqual(saved_on["model"]["symbol_sth_max_sigma2_ratio"], 1.0)
+            self.assertEqual(saved_on["model"]["symbol_sth_noise_scale"], 2.5)
             self.assertEqual(saved_on["model"]["symbol_sth_residual_weight"], 0.35)
-            self.assertEqual(saved_on["model"]["symbol_sth_init_sigma2"], 0.05)
 
             with (run_on / "history.csv").open(encoding="utf-8") as handle:
                 rows_on = list(csv.DictReader(handle))
             self.assertEqual(len(rows_on), 1)
-            self.assertIn("sth_sigma2_qm2", rows_on[0])
-            self.assertIn("sth_sigma2_qm4", rows_on[0])
-            self.assertGreater(float(rows_on[0]["sth_sigma2_qm2"]), 0.0)
+            self.assertIn("sth_noise_scale_qm2", rows_on[0])
+            self.assertIn("sth_noise_scale_qm4", rows_on[0])
+            self.assertGreater(float(rows_on[0]["sth_noise_scale_qm2"]), 0.0)
 
             with patch.object(
                 sys,
@@ -3685,6 +3906,8 @@ class ReceiverSmokeTest(unittest.TestCase):
                 validate.main()
             summary_on = json.loads((val_dir / "summary.json").read_text(encoding="utf-8"))
             self.assertTrue(summary_on["use_symbol_sth"])
+            self.assertTrue(summary_on["symbol_sth_snr_adaptive"])
+            self.assertEqual(summary_on["symbol_sth_max_sigma2_ratio"], 1.0)
 
             with patch.object(
                 sys,
@@ -3749,6 +3972,39 @@ class ReceiverSmokeTest(unittest.TestCase):
             with (run_off / "history.csv").open(encoding="utf-8") as handle:
                 rows_off = list(csv.DictReader(handle))
             self.assertNotIn("sth_sigma2_qm2", rows_off[0])
+            self.assertNotIn("sth_noise_scale_qm2", rows_off[0])
+
+            # 5. 全局非自适应 + 上限约束模式（--no-symbol-sth-snr-adaptive）应记录 sth_sigma2 列并受上限约束。
+            run_global_cap = root / "run_sth_global_cap"
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "train.py",
+                    "--data",
+                    str(data_path),
+                    "--config",
+                    str(cfg_path),
+                    "--use-symbol-sth",
+                    "--no-symbol-sth-snr-adaptive",
+                    "--symbol-sth-max-sigma2-ratio",
+                    "0.8",
+                    "--symbol-sth-init-sigma2",
+                    "0.5",
+                    "--output-dir",
+                    str(run_global_cap),
+                    "--device",
+                    "cpu",
+                ],
+            ):
+                train.main()
+            with (run_global_cap / "history.csv").open(encoding="utf-8") as handle:
+                rows_g = list(csv.DictReader(handle))
+            self.assertIn("sth_sigma2_qm4", rows_g[0])
+            self.assertLessEqual(
+                float(rows_g[0]["sth_sigma2_qm4"]),
+                default_sth_max_sigma2(4, 0.8) + 1e-6,
+            )
 
     def test_validate_constellation_snr_config_and_reservoir(self) -> None:
         """验证 validate.py 星座图按调制 SNR 配置解析、覆盖及蓄水池无偏采样逻辑。"""

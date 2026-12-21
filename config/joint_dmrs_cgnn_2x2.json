@@ -34,8 +34,14 @@
     "use_symbol_sth": true,
     // STH 残差连接恒等支路 r_2 的凸组合权重 alpha ∈ [0.0, 1.0)；默认 0.5 对应对称尺度保持均值 0.5 * (r_2 + STH(r_2))，设为 0.0 退化为无残差纯 STH。
     "symbol_sth_residual_weight": 0.5,
-    // 可选的统一初始 STH 方差 sigma^2；设为 null 时按各调制阶数自动初始化为半相邻间距平方 3 / (2 * (2^Qm - 1))。
+    // 可选的统一初始 STH 方差 sigma^2（仅在 symbol_sth_snr_adaptive=false 的全局模式下生效）；设为 null 时按各调制阶数自动初始化为半相邻间距平方 3 / (2 * (2^Qm - 1))。
     "symbol_sth_init_sigma2": null,
+    // 是否启用基于逐样本接收归一化噪声方差（normalized_n0 = noise_var / rms^2）的 SNR 自适应 STH 方差模式，防止宽 SNR 训练下低 SNR 拉爆高阶 QAM 方差。
+    "symbol_sth_snr_adaptive": true,
+    // 按调制几何上限倍率 ratio，将每调制有效 STH 方差封顶于 ratio * (d_min / 2)^2（默认 1.0），彻底抑制高阶 QAM 星座外扩；设为 null 可取消几何上限。
+    "symbol_sth_max_sigma2_ratio": 1.0,
+    // SNR 自适应模式下每调制可学习噪声缩放因子 s_Qm 的初始值，默认 2.0。
+    "symbol_sth_noise_scale": 2.0,
   },
 
   // 训练循环、动态 RB 分桶配批、显存自适应校准、优化器与早停控制（由 train.py 读取）。

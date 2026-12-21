@@ -46,6 +46,7 @@ from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from .model import _as_complex, _as_real
 from .sth import (
+    DEFAULT_STH_INIT_NOISE_SCALE,
     DEFAULT_STH_RESIDUAL_WEIGHT,
     STHSymbolHead,
     validate_sth_hyperparams,
@@ -999,6 +1000,9 @@ class AxialRBLSTMReceiver(nn.Module):
         use_symbol_sth: bool = False,
         symbol_sth_residual_weight: float = DEFAULT_STH_RESIDUAL_WEIGHT,
         symbol_sth_init_sigma2: float | None = None,
+        symbol_sth_snr_adaptive: bool = False,
+        symbol_sth_max_sigma2_ratio: float | None = None,
+        symbol_sth_noise_scale: float = DEFAULT_STH_INIT_NOISE_SCALE,
         force_fp32_lstm: bool = False,
     ) -> None:
         """初始化三轴解耦 BiLSTM 神经接收机。
@@ -1045,8 +1049,17 @@ class AxialRBLSTMReceiver(nn.Module):
             symbol_sth_residual_weight: STH 残差连接中恒等支路 ``r_2`` 的凸组合权重
                 ``alpha ∈ [0.0, 1.0)``，默认 ``0.5``（即 ``0.5 * r_2 + 0.5 * STH(r_2)``）；
                 设为 ``0.0`` 退化为无残差纯 STH 消融。
-            symbol_sth_init_sigma2: 可选的统一初始 STH 方差 ``sigma^2``；为 ``None`` 时按各调制
-                阶数的半相邻星座间距平方 ``3 / (2 * (2^Qm - 1))`` 自动初始化。
+            symbol_sth_init_sigma2: 可选的统一初始 STH 方差 ``sigma^2``（仅全局模式
+                ``symbol_sth_snr_adaptive=False`` 时生效）；为 ``None`` 时按各调制阶数的
+                半相邻星座间距平方 ``3 / (2 * (2^Qm - 1))`` 自动初始化。
+            symbol_sth_snr_adaptive: 是否启用基于逐样本接收归一化噪声方差
+                ``normalized_n0 = noise_var / rms^2`` 的 SNR 自适应 STH 方差模式。构造器
+                默认 ``False`` 以兼容历史全局 STH 检查点，仓库预设配置中默认设为 ``True``。
+            symbol_sth_max_sigma2_ratio: 可选的按调制几何方差上限倍率 ``ratio``，将每调制
+                STH 方差封顶于 ``ratio * (d_min / 2)^2`` 以彻底抑制宽 SNR 下高阶 QAM 星座
+                外扩；构造器默认 ``None``（不施加调制几何上限），仓库预设默认设为 ``1.0``。
+            symbol_sth_noise_scale: ``symbol_sth_snr_adaptive=True`` 模式下各调制可学习
+                缩放因子 ``s_Qm`` 的初始值，默认 ``2.0``。
             force_fp32_lstm: 是否强制所有内置 ``nn.LSTM`` 在 CUDA 上关闭 ``autocast``
                 并以 ``float32`` 执行，用于在异常 GPU/cuDNN 驱动或非 32 对齐自定义隐维下
                 充当零精度退化回退保护（不影响检查点 ``state_dict`` 结构）。
@@ -1065,8 +1078,18 @@ class AxialRBLSTMReceiver(nn.Module):
             raise ValueError("pilot_channels must be positive.")
         if layer_lstm_hidden <= 0 or layer_lstm_layers <= 0:
             raise ValueError("layer_lstm_hidden and layer_lstm_layers must be positive.")
-        sth_res_weight, sth_init_sigma2 = validate_sth_hyperparams(
-            symbol_sth_residual_weight, symbol_sth_init_sigma2
+        (
+            sth_res_weight,
+            sth_init_sigma2,
+            sth_snr_adaptive,
+            sth_max_sigma2_ratio,
+            sth_noise_scale,
+        ) = validate_sth_hyperparams(
+            symbol_sth_residual_weight,
+            symbol_sth_init_sigma2,
+            snr_adaptive=symbol_sth_snr_adaptive,
+            max_sigma2_ratio=symbol_sth_max_sigma2_ratio,
+            noise_scale=symbol_sth_noise_scale,
         )
 
         self.num_rx_antennas = num_rx_antennas
@@ -1083,6 +1106,9 @@ class AxialRBLSTMReceiver(nn.Module):
         self.use_symbol_sth = bool(use_symbol_sth) and self.use_symbol_head
         self.symbol_sth_residual_weight = sth_res_weight
         self.symbol_sth_init_sigma2 = sth_init_sigma2
+        self.symbol_sth_snr_adaptive = sth_snr_adaptive and self.use_symbol_sth
+        self.symbol_sth_max_sigma2_ratio = sth_max_sigma2_ratio if self.use_symbol_sth else None
+        self.symbol_sth_noise_scale = sth_noise_scale
 
         cond_in_dim = 3 if self.use_num_rbs_condition else 2
         self.condition = nn.Sequential(
@@ -1154,6 +1180,9 @@ class AxialRBLSTMReceiver(nn.Module):
                         channel_dim=-1,
                         residual_weight=self.symbol_sth_residual_weight,
                         init_sigma2=self.symbol_sth_init_sigma2,
+                        snr_adaptive=self.symbol_sth_snr_adaptive,
+                        max_sigma2_ratio=self.symbol_sth_max_sigma2_ratio,
+                        init_noise_scale=self.symbol_sth_noise_scale,
                     )
                 symbol_head_map[str(order)] = base_head
             self.symbol_heads: nn.ModuleDict | None = nn.ModuleDict(symbol_head_map)
@@ -1191,7 +1220,7 @@ class AxialRBLSTMReceiver(nn.Module):
             block.layer_bilstm.force_fp32_lstm = flag
 
     def get_symbol_sth_sigma2(self) -> dict[int, float]:
-        """返回各调制阶数符号头当前学习到的 STH 方差 ``sigma^2`` 映射。
+        """返回各调制阶数符号头当前 STH 基准方差 ``sigma^2`` 映射。
 
         Returns:
             键为调制阶数 ``Qm``、值为当前钳位后正值方差的字典；未启用 STH 或关闭
@@ -1203,6 +1232,25 @@ class AxialRBLSTMReceiver(nn.Module):
             int(order_key): float(head.sth.sigma2.detach().item())
             for order_key, head in self.symbol_heads.items()
             if isinstance(head, STHSymbolHead)
+        }
+
+    def get_symbol_sth_noise_scale(self) -> dict[int, float]:
+        """返回 SNR 自适应模式下各调制阶数当前学习到的噪声缩放因子 ``s_Qm`` 映射。
+
+        Returns:
+            键为调制阶数 ``Qm``、值为当前钳位后正缩放因子的字典；未启用 STH 或未开启
+            SNR 自适应模式时返回空字典。
+        """
+        if (
+            not self.use_symbol_sth
+            or not self.symbol_sth_snr_adaptive
+            or self.symbol_heads is None
+        ):
+            return {}
+        return {
+            int(order_key): float(head.sth.noise_scale.detach().item())
+            for order_key, head in self.symbol_heads.items()
+            if isinstance(head, STHSymbolHead) and head.sth.noise_scale is not None
         }
 
     @property
@@ -1256,6 +1304,7 @@ class AxialRBLSTMReceiver(nn.Module):
         valid_data_mask: Tensor,
         active_grid_mask: Tensor,
         rms: Tensor,
+        normalized_n0: Tensor | None = None,
     ) -> dict[str, Tensor]:
         """从单轮主干隐状态经共享多任务读出头生成符号、比特 logits 与有效信道。
 
@@ -1266,6 +1315,8 @@ class AxialRBLSTMReceiver(nn.Module):
             valid_data_mask: 有效数据 RE 布尔掩码，形状 ``[B, S, K, L]``。
             active_grid_mask: 有效时频网格布尔掩码，形状 ``[B, S, K]``。
             rms: 每样本接收网格 RMS 归一化因子，形状 ``[B]``。
+            normalized_n0: 可选每样本归一化复噪声方差 ``noise_var / rms^2``，形状 ``[B]``，
+                用于在训练态开启 SNR 自适应 STH 时动态确定每样本 STH 方差。
 
         Returns:
             包含 ``bit_logits`` 与 ``refined_channel`` 的单轮输出字典；当
@@ -1276,7 +1327,9 @@ class AxialRBLSTMReceiver(nn.Module):
         outputs: dict[str, Tensor] = {}
         # 符号头（按 use_symbol_head 可选启用）与比特头按样本调制阶数 qm 稀疏路由；信道头跨调制共享。
         if self.use_symbol_head:
-            symbol_output = self._route_symbol_heads(state, active_groups, inv_indices)
+            symbol_output = self._route_symbol_heads(
+                state, active_groups, inv_indices, normalized_n0=normalized_n0
+            )
             symbol_mask = valid_data_mask.to(symbol_output.dtype)
             equalized = symbol_output[..., :2].permute(0, 2, 3, 1, 4) * symbol_mask[..., None]
             log_symbol_var = (
@@ -1405,6 +1458,7 @@ class AxialRBLSTMReceiver(nn.Module):
         state: Tensor,
         active_groups: list[tuple[int, Tensor]],
         inv_indices: Tensor | None,
+        normalized_n0: Tensor | None = None,
     ) -> Tensor:
         """按样本调制阶数稀疏路由符号输出头，仅激活批次内存在的调制分支。
 
@@ -1412,6 +1466,8 @@ class AxialRBLSTMReceiver(nn.Module):
             state: 主干输出的逐层隐状态，形状 ``[B, L, S, K, d]``。
             active_groups: 由 ``_build_qm_routing`` 生成的活跃 ``(order, indices)`` 列表。
             inv_indices: 多调制批次的批顺序还原索引；单调制批次为 ``None``。
+            normalized_n0: 可选每样本归一化复噪声方差 ``[B]``，在训练态启用 SNR 自适应 STH
+                时按活跃调制分组切分并传入对应 ``STHSymbolHead``。
 
         Returns:
             按原批次顺序排列的符号头原始输出，形状 ``[B, L, S, K, 3]``。
@@ -1423,13 +1479,24 @@ class AxialRBLSTMReceiver(nn.Module):
             raise RuntimeError("symbol_heads is disabled (use_symbol_head=False).")
         if len(active_groups) == 1:
             order = active_groups[0][0]
-            return self.symbol_heads[str(order)](state)
+            head = self.symbol_heads[str(order)]
+            if isinstance(head, STHSymbolHead):
+                return head(state, noise_var=normalized_n0)
+            return head(state)
 
         chunks: list[Tensor] = []
         for order, indices in active_groups:
-            chunks.append(
-                self.symbol_heads[str(order)](state.index_select(0, indices))
-            )
+            head = self.symbol_heads[str(order)]
+            sub_state = state.index_select(0, indices)
+            if isinstance(head, STHSymbolHead):
+                sub_n0 = (
+                    normalized_n0.index_select(0, indices)
+                    if normalized_n0 is not None
+                    else None
+                )
+                chunks.append(head(sub_state, noise_var=sub_n0))
+            else:
+                chunks.append(head(sub_state))
         assert inv_indices is not None
         return torch.cat(chunks, dim=0).index_select(0, inv_indices)
 
@@ -1732,6 +1799,11 @@ class AxialRBLSTMReceiver(nn.Module):
         )
 
         valid_data_mask = data_bool & active_grid_mask[..., None]
+        sth_n0 = (
+            normalized_n0.detach()
+            if (self.training and self.symbol_sth_snr_adaptive)
+            else None
+        )
         # 仅执行前 steps 个三轴块；深监督开启时每轮后接入共享读出层，推理截断时仅在末轮读出一次。
         iteration_outputs: list[dict[str, Tensor]] | None = [] if collect_all else None
         for block in self.blocks[:steps]:
@@ -1764,6 +1836,7 @@ class AxialRBLSTMReceiver(nn.Module):
                         valid_data_mask,
                         active_grid_mask,
                         rms,
+                        normalized_n0=sth_n0,
                     )
                 )
 
@@ -1778,4 +1851,5 @@ class AxialRBLSTMReceiver(nn.Module):
             valid_data_mask,
             active_grid_mask,
             rms,
+            normalized_n0=sth_n0,
         )

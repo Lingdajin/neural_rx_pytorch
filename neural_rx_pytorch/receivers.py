@@ -74,6 +74,9 @@ _DEFAULT_MODEL_CONFIGS: dict[str, dict[str, Any]] = {
         "use_symbol_sth": True,
         "symbol_sth_residual_weight": 0.5,
         "symbol_sth_init_sigma2": None,
+        "symbol_sth_snr_adaptive": True,
+        "symbol_sth_max_sigma2_ratio": 1.0,
+        "symbol_sth_noise_scale": 2.0,
     },
     LEGACY_CNN_ARCHITECTURE: {
         "architecture": LEGACY_CNN_ARCHITECTURE,
@@ -90,6 +93,9 @@ _DEFAULT_MODEL_CONFIGS: dict[str, dict[str, Any]] = {
         "use_symbol_sth": True,
         "symbol_sth_residual_weight": 0.5,
         "symbol_sth_init_sigma2": None,
+        "symbol_sth_snr_adaptive": True,
+        "symbol_sth_max_sigma2_ratio": 1.0,
+        "symbol_sth_noise_scale": 2.0,
     },
 }
 

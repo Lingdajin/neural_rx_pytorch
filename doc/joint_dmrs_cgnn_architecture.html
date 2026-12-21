@@ -383,13 +383,13 @@
         <h1>NeuralPDSCHReceiver 模型结构图</h1>
         <span class="arch-pill mono">joint_dmrs_cgnn_v1</span>
       </div>
-      <p>2×2 MIMO 5G NR PDSCH 导频感知联合卷积图神经接收机（向后兼容模型）— 多尺度空洞卷积导频扩散 · 63ch 证据 · 6 步迭代跨层干扰消除 · 均衡符号头训练期 STH+残差抗牢窗层 · 逐轮共享读出深监督与推理深度截断</p>
+      <p>2×2 MIMO 5G NR PDSCH 导频感知联合卷积图神经接收机（向后兼容模型）— 多尺度空洞卷积导频扩散 · 63ch 证据 · 6 步迭代跨层干扰消除 · 符号头训练期 SNR 自适应限幅 STH+残差抗牢窗层 · 逐轮共享读出深监督与推理深度截断</p>
       <div class="badges">
         <span class="badge">总参数量 334,010 (0.334 M · 关闭 STH 334,005)</span>
         <span class="badge">深度可分离空洞卷积 (d ∈ {1,2,4})</span>
         <span class="badge">6 步层间迭代消息传递</span>
         <span class="badge">调制路由 Q<sub>m</sub> ∈ {2, 4, 6, 8, 10}</span>
-        <span class="badge">符号头 STH + 残差抗牢窗 (训练期生效 / 推理期零开销剥离)</span>
+        <span class="badge">符号头 SNR 自适应+上限约束 STH 残差 (训练期生效 / 推理期零开销剥离)</span>
         <span class="badge">逐轮深监督 + 推理截断 (1..6 轮)</span>
         <span class="badge">无 CSI 输入泄露</span>
       </div>
@@ -984,16 +984,16 @@
 </g>
 <path class="wire-main" d="M 251 1418 L 251 1428" marker-end="url(#arrow-main)" />
 <path class="wire-main" d="M 251 1486 L 251 1498" marker-end="url(#arrow-main)" />
-<g class="node-card" data-tip="STHSymbolHead (channel_dim=1, use_symbol_sth=True)：训练期对 ch 0..1 施加可分离 1D PAM STH + 尺度保持残差 r_3 = α·r_2 + (1−α)·S_X(r_2; σ²_Qm)（FP32 防溢出，每调制独享可学习 σ²_Qm）；评估与推理期完全剥离，零开销直通输出 r_2">
+<g class="node-card" data-tip="STHSymbolHead (channel_dim=1, use_symbol_sth=True, snr_adaptive=True, max_sigma2_ratio=1.0)：训练期对 ch 0..1 施加可分离 1D PAM STH + 尺度保持残差 r_3 = α·r_2 + (1−α)·S_X(r_2; σ²_eff)（FP32 防溢出），每样本方差 σ²_eff(b) = clamp(s_Qm · normalized_n0(b), 1e-5, (d_min/2)²)，由每调制独享可学习缩放因子 s_Qm 驱动且按星座半最小间距平方封顶以彻底抑制高阶 QAM 星座外扩；评估与推理期完全剥离，零开销直通输出 r_2">
   <defs><clipPath id="clip_52_1498_398_78"><rect x="52" y="1498" width="398" height="78" rx="10" /></clipPath></defs>
   <rect class="card-gate" x="52" y="1498" width="398" height="78" rx="10" filter="url(#card-shadow)" />
   <rect class="acc-gate" x="52" y="1498" width="4" height="78" clip-path="url(#clip_52_1498_398_78)" />
   <rect class="chip-gate" x="387" y="1504" width="56" height="15" rx="4" />
   <text class="t-tag" fill="var(--gate-accent)" x="415" y="1514.6" text-anchor="middle">STH+Res</text>
-  <text class="t-node" x="234" y="1518.8" text-anchor="middle">STH + 残差抗牢窗层 (STHSymbolHead · 仅 I/Q)</text>
-  <text class="t-mono" style="font-size:10.3px" x="251" y="1538" text-anchor="middle">Train: r<tspan baseline-shift="sub" font-size="78%">3</tspan>=α·r<tspan baseline-shift="sub" font-size="78%">2</tspan>+(1−α)·S<tspan baseline-shift="sub" font-size="78%">X</tspan>(r<tspan baseline-shift="sub" font-size="78%">2</tspan>; σ<tspan baseline-shift="super" font-size="78%">2</tspan><tspan baseline-shift="sub" font-size="78%">Qm</tspan>)  (α=0.5, FP32)</text>
-  <rect class="chip-gate" x="68" y="1548" width="366" height="20" rx="5" />
-  <text class="t-mono" style="font-size:10.1px" x="251" y="1561.4" text-anchor="middle">Eval/Infer: 剥离 STH 零开销直通 r<tspan baseline-shift="sub" font-size="78%">2</tspan> (消除星座网格畸变)</text>
+  <text class="t-node" x="234" y="1518.8" text-anchor="middle">SNR 自适应限幅 STH + 残差层 (仅 I/Q)</text>
+  <text class="t-mono" style="font-size:10.1px" x="251" y="1538" text-anchor="middle">Train: r<tspan baseline-shift="sub" font-size="78%">3</tspan> = 0.5·r<tspan baseline-shift="sub" font-size="78%">2</tspan> + 0.5·S<tspan baseline-shift="sub" font-size="78%">X</tspan>(r<tspan baseline-shift="sub" font-size="78%">2</tspan>; σ<tspan baseline-shift="super" font-size="78%">2</tspan><tspan baseline-shift="sub" font-size="78%">eff</tspan>)  (FP32)</text>
+  <rect class="chip-gate" x="62" y="1548" width="378" height="20" rx="5" />
+  <text class="t-mono" style="font-size:9.6px" x="251" y="1561.4" text-anchor="middle">σ<tspan baseline-shift="super" font-size="78%">2</tspan><tspan baseline-shift="sub" font-size="78%">eff</tspan>=clamp(s<tspan baseline-shift="sub" font-size="78%">Qm</tspan>·n<tspan baseline-shift="sub" font-size="78%">0</tspan>, 1e-5, (d<tspan baseline-shift="sub" font-size="78%">min</tspan>/2)<tspan baseline-shift="super" font-size="78%">2</tspan>) · Eval/Infer直通 r<tspan baseline-shift="sub" font-size="78%">2</tspan></text>
 </g>
 <rect class="box-cont" x="488" y="1334" width="470" height="164" rx="13" />
 <circle cx="512" cy="1356" r="10" fill="var(--cont-badge)" />
@@ -1097,7 +1097,7 @@
   <rect class="chip-prep" x="120" y="1751.5" width="1200" height="19" rx="5" />
   <text class="t-mono" x="720" y="1764.8" text-anchor="middle">L<tspan baseline-shift="sub" font-size="78%">total</tspan> = Σ<tspan baseline-shift="sub" font-size="78%">t=1..6</tspan> w<tspan baseline-shift="sub" font-size="78%">t</tspan>·(1.0·L<tspan baseline-shift="sub" font-size="78%">bit</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan> + 0.2·L<tspan baseline-shift="sub" font-size="78%">sym</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan>[STH+Res] + 0.05·L<tspan baseline-shift="sub" font-size="78%">ch</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan> + 0.05·L<tspan baseline-shift="sub" font-size="78%">pilot</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan>)  ·  推理 --num-iterations k 截断</text>
 </g>
-<text class="t-note" x="720" y="1796" text-anchor="middle">注：ConvBlock(C_in→C_out, d) = 2×(SeparableConv2d(k=3, d) + GroupNorm(≤8) + SiLU)；预设默认启用符号头训练期 STH+残差层 (α=0.5, +5 标量 σ²_Qm, 推理零开销剥离)，推理可通过 num_iterations ∈ [1, 6] 截断深度。</text>
+<text class="t-note" x="720" y="1796" text-anchor="middle">注：ConvBlock(C_in→C_out, d) = 2×(SeparableConv2d(k=3, d) + GroupNorm(≤8) + SiLU)；预设默认启用符号头训练期 SNR 自适应限幅 STH 残差层 (α=0.5, +5 缩放标量 s_Qm, 上限 (d_min/2)², 推理零开销剥离)，推理可通过 num_iterations ∈ [1, 6] 截断深度。</text>
         </svg>
       </div>
     </div>
@@ -1113,7 +1113,7 @@
         <tbody>
           <tr><td class="mono">iterations</td><td class="mono">163,914</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:49.1%"></div></div><span class="pct-text mono">49.1%</span></div></td><td>6 × ReceiverIteration (dilation = 1, 2, 4, 1, 2, 4)</td></tr>
           <tr><td class="mono">bit_heads</td><td class="mono">50,590</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:15.1%"></div></div><span class="pct-text mono">15.1%</span></div></td><td>5 套调制专属头 ConvBlock(64→64)+Conv1×1(64→Q<sub>m</sub>)</td></tr>
-          <tr><td class="mono">symbol_heads</td><td class="mono">49,620</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:14.9%"></div></div><span class="pct-text mono">14.9%</span></div></td><td>5 套独立 STHSymbolHead（ConvBlock(64→64)+Conv1×1(64→3) + 训练期可学习 STH 方差 <span class="mono">log_sigma2</span>，+5 参数）</td></tr>
+          <tr><td class="mono">symbol_heads</td><td class="mono">49,620</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:14.9%"></div></div><span class="pct-text mono">14.9%</span></div></td><td>5 套独立 STHSymbolHead（ConvBlock(64→64)+Conv1×1(64→3) + SNR 自适应限幅 STH 缩放标量 <span class="mono">log_noise_scale</span>，+5 参数）</td></tr>
           <tr><td class="mono">state_inits</td><td class="mono">48,275</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:14.5%"></div></div><span class="pct-text mono">14.5%</span></div></td><td>5 套独立状态初始化 ConvBlock(63→64)，按 qm 路由</td></tr>
           <tr><td class="mono">pilot_encoder</td><td class="mono">11,287</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:3.4%"></div></div><span class="pct-text mono">3.4%</span></div></td><td>PilotEncoder (ConvBlock(31→32) + d=1,2,4 残差扩散)</td></tr>
           <tr><td class="mono">channel_head</td><td class="mono">9,988</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:3.0%"></div></div><span class="pct-text mono">3.0%</span></div></td><td>跨调制共享信道头 ConvBlock(64→64)+Conv1×1(64→4)</td></tr>
@@ -1132,7 +1132,7 @@
           <tr><td><strong>空间/时频建模</strong></td><td>深度可分离 2D 空洞卷积 (<span class="mono">dilation ∈ {1,2,4}</span>) + GroupNorm；张量布局 <span class="mono">[B, L, C, S, K]</span>。</td></tr>
           <tr><td><strong>原始证据通道</strong></td><td>31ch（无 <span class="mono">intra_rb_pos</span>），距离采用 <span class="mono">Δt/(S-1), Δf/(K-1)</span>；条件输入含 <span class="mono">num_rbs/275</span>。</td></tr>
           <tr><td><strong>调制稀疏路由</strong></td><td>与 <span class="mono">rb_axial_bilstm_v1</span> 一致，共享按 <span class="mono">qm</span> 稀疏路由的 <span class="mono">state_inits / symbol_heads / bit_heads</span> 设计。</td></tr>
-          <tr><td><strong>STH + 残差抗牢窗</strong></td><td>与 <span class="mono">rb_axial_bilstm_v1</span> 共用 <span class="mono">STHSymbolHead</span>（<span class="mono">use_symbol_sth=True</span>，通道优先布局 <span class="mono">channel_dim=1</span>）：训练期对 I/Q 施加 <span class="mono">r<sub>3</sub> = 0.5·r<sub>2</sub> + 0.5·S<sub>X</sub>(r<sub>2</sub>; σ²<sub>Qm</sub>)</span>（FP32，+5 可学习标量），评估与推理期自动剥离 STH 零开销直通 <span class="mono">r<sub>2</sub></span>。</td></tr>
+          <tr><td><strong>SNR 自适应限幅 STH 残差</strong></td><td>与 <span class="mono">rb_axial_bilstm_v1</span> 共用 <span class="mono">STHSymbolHead</span>（<span class="mono">use_symbol_sth=True</span>、<span class="mono">snr_adaptive=True</span>、<span class="mono">max_sigma2_ratio=1.0</span>，<span class="mono">channel_dim=1</span>）：训练期对 I/Q 施加 <span class="mono">r<sub>3</sub> = 0.5·r<sub>2</sub> + 0.5·S<sub>X</sub>(r<sub>2</sub>; σ²<sub>eff</sub>)</span>（FP32，+5 可学习缩放因子 <span class="mono">s<sub>Qm</sub></span>），按每样本 <span class="mono">normalized_n0</span> 自适应缩放并封顶于 <span class="mono">(d<sub>min</sub>/2)²</span>，评估与推理期自动剥离零开销直通 <span class="mono">r<sub>2</sub></span>。</td></tr>
           <tr><td><strong>逐轮深监督与截断</strong></td><td><span class="mono">deep_supervision=True</span> 时每步迭代后均经共享读出层并由 <span class="mono">ReceiverLoss</span> 累加全轮损失；推理期经 <span class="mono">num_iterations</span> / <span class="mono">--num-iterations</span> 自由截断深度（<span class="mono">1..6</span>）且跳过后续步。</td></tr>
           <tr><td><strong>LLR 符号约定</strong></td><td><span class="mono">bit_logits</span> 正值表示 bit 1（<span class="mono">infer.py</span> 导出字段名 <span class="mono">bit_llr_positive_one</span>）。</td></tr>
         </tbody>

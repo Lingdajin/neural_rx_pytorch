@@ -14,6 +14,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .sth import (
+    DEFAULT_STH_INIT_NOISE_SCALE,
     DEFAULT_STH_RESIDUAL_WEIGHT,
     STHSymbolHead,
     validate_sth_hyperparams,
@@ -293,6 +294,9 @@ class NeuralPDSCHReceiver(nn.Module):
         use_symbol_sth: bool = False,
         symbol_sth_residual_weight: float = DEFAULT_STH_RESIDUAL_WEIGHT,
         symbol_sth_init_sigma2: float | None = None,
+        symbol_sth_snr_adaptive: bool = False,
+        symbol_sth_max_sigma2_ratio: float | None = None,
+        symbol_sth_noise_scale: float = DEFAULT_STH_INIT_NOISE_SCALE,
     ) -> None:
         """初始化联合导频感知接收机各子模块及按调制阶数路由的初始化/输出分支。
 
@@ -313,8 +317,17 @@ class NeuralPDSCHReceiver(nn.Module):
                 构造器默认 ``False`` 以兼容历史检查点，预设配置中默认开启。
             symbol_sth_residual_weight: STH 残差连接恒等支路权重 ``alpha ∈ [0.0, 1.0)``，
                 默认 ``0.5``（对称尺度保持残差均值）。
-            symbol_sth_init_sigma2: 可选的统一初始 STH 方差 ``sigma^2``；为 ``None`` 时
-                按各调制半相邻间距平方 ``3 / (2 * (2^Qm - 1))`` 自动初始化。
+            symbol_sth_init_sigma2: 可选的统一初始 STH 方差 ``sigma^2``（仅全局模式
+                ``symbol_sth_snr_adaptive=False`` 时生效）；为 ``None`` 时按各调制半相邻间距
+                平方 ``3 / (2 * (2^Qm - 1))`` 自动初始化。
+            symbol_sth_snr_adaptive: 是否启用基于逐样本归一化噪声方差
+                ``normalized_n0 = noise_var / rms^2`` 的 SNR 自适应 STH 方差模式；构造器默认
+                ``False`` 以兼容历史检查点，预设配置中默认开启。
+            symbol_sth_max_sigma2_ratio: 可选的按调制几何方差上限倍率 ``ratio``，将每调制
+                STH 方差封顶于 ``ratio * (d_min / 2)^2`` 以防止高阶 QAM 星座外扩；构造器默认
+                ``None``，预设配置默认设为 ``1.0``。
+            symbol_sth_noise_scale: ``symbol_sth_snr_adaptive=True`` 模式下可学习缩放因子
+                ``s_Qm`` 的初始值，默认 ``2.0``。
 
         Raises:
             ValueError: 当天线/层数非 2x2、``supported_qm`` 超出 ``max_bits_per_symbol``
@@ -327,8 +340,18 @@ class NeuralPDSCHReceiver(nn.Module):
             raise ValueError("supported_qm exceeds max_bits_per_symbol.")
         if num_iterations <= 0:
             raise ValueError("num_iterations must be positive.")
-        sth_res_weight, sth_init_sigma2 = validate_sth_hyperparams(
-            symbol_sth_residual_weight, symbol_sth_init_sigma2
+        (
+            sth_res_weight,
+            sth_init_sigma2,
+            sth_snr_adaptive,
+            sth_max_sigma2_ratio,
+            sth_noise_scale,
+        ) = validate_sth_hyperparams(
+            symbol_sth_residual_weight,
+            symbol_sth_init_sigma2,
+            snr_adaptive=symbol_sth_snr_adaptive,
+            max_sigma2_ratio=symbol_sth_max_sigma2_ratio,
+            noise_scale=symbol_sth_noise_scale,
         )
         self.num_rx_antennas = num_rx_antennas
         self.num_layers = num_layers
@@ -339,6 +362,9 @@ class NeuralPDSCHReceiver(nn.Module):
         self.use_symbol_sth = bool(use_symbol_sth)
         self.symbol_sth_residual_weight = sth_res_weight
         self.symbol_sth_init_sigma2 = sth_init_sigma2
+        self.symbol_sth_snr_adaptive = sth_snr_adaptive and self.use_symbol_sth
+        self.symbol_sth_max_sigma2_ratio = sth_max_sigma2_ratio if self.use_symbol_sth else None
+        self.symbol_sth_noise_scale = sth_noise_scale
 
         self.condition = nn.Sequential(
             nn.Linear(3, condition_channels),
@@ -390,6 +416,9 @@ class NeuralPDSCHReceiver(nn.Module):
                     channel_dim=1,
                     residual_weight=self.symbol_sth_residual_weight,
                     init_sigma2=self.symbol_sth_init_sigma2,
+                    snr_adaptive=self.symbol_sth_snr_adaptive,
+                    max_sigma2_ratio=self.symbol_sth_max_sigma2_ratio,
+                    init_noise_scale=self.symbol_sth_noise_scale,
                 )
             symbol_head_map[str(order)] = base_head
         self.symbol_heads = nn.ModuleDict(symbol_head_map)
@@ -408,7 +437,7 @@ class NeuralPDSCHReceiver(nn.Module):
         )
 
     def get_symbol_sth_sigma2(self) -> dict[int, float]:
-        """返回各调制阶数符号头当前学习到的 STH 方差 ``sigma^2`` 映射。
+        """返回各调制阶数符号头当前 STH 基准方差 ``sigma^2`` 映射。
 
         Returns:
             键为调制阶数 ``Qm``、值为当前钳位后正值方差的字典；未启用 STH 时返回空字典。
@@ -419,6 +448,21 @@ class NeuralPDSCHReceiver(nn.Module):
             int(order_key): float(head.sth.sigma2.detach().item())
             for order_key, head in self.symbol_heads.items()
             if isinstance(head, STHSymbolHead)
+        }
+
+    def get_symbol_sth_noise_scale(self) -> dict[int, float]:
+        """返回 SNR 自适应模式下各调制阶数当前学习到的噪声缩放因子 ``s_Qm`` 映射。
+
+        Returns:
+            键为调制阶数 ``Qm``、值为当前钳位后正缩放因子的字典；未启用 STH 或未开启
+            SNR 自适应模式时返回空字典。
+        """
+        if not self.use_symbol_sth or not self.symbol_sth_snr_adaptive:
+            return {}
+        return {
+            int(order_key): float(head.sth.noise_scale.detach().item())
+            for order_key, head in self.symbol_heads.items()
+            if isinstance(head, STHSymbolHead) and head.sth.noise_scale is not None
         }
 
     @property
@@ -464,6 +508,7 @@ class NeuralPDSCHReceiver(nn.Module):
         inv_indices: Tensor | None,
         data_mask: Tensor,
         rms: Tensor,
+        normalized_n0: Tensor | None = None,
     ) -> dict[str, Tensor]:
         """从单轮隐状态经共享多任务读出头生成符号、比特 logits 与有效信道。
 
@@ -473,6 +518,8 @@ class NeuralPDSCHReceiver(nn.Module):
             inv_indices: 多调制批次顺序还原索引；单调制批次为 ``None``。
             data_mask: 数据 RE 有效掩码，形状 ``[B, S, K, L]``。
             rms: 每样本接收网格 RMS 归一化因子，形状 ``[B]``。
+            normalized_n0: 可选每样本归一化复噪声方差 ``noise_var / rms^2``，形状 ``[B]``，
+                用于在训练态开启 SNR 自适应 STH 时动态确定每样本 STH 方差。
 
         Returns:
             包含 ``equalized_symbols``、``bit_logits``、``log_symbol_var`` 与
@@ -481,7 +528,11 @@ class NeuralPDSCHReceiver(nn.Module):
         batch, _, _, symbols, subcarriers = state.shape
         # 符号头与比特头均按样本调制阶数稀疏路由；信道头保持跨调制共享。
         symbol_output = self._route_layer_modules(
-            self.symbol_heads, state, active_groups, inv_indices
+            self.symbol_heads,
+            state,
+            active_groups,
+            inv_indices,
+            normalized_n0=normalized_n0,
         )
         equalized = symbol_output[:, :, :2].permute(0, 3, 4, 1, 2)
         equalized = equalized * data_mask[..., None].to(equalized.dtype)
@@ -557,6 +608,7 @@ class NeuralPDSCHReceiver(nn.Module):
         inputs: Tensor,
         active_groups: list[tuple[int, Tensor]],
         inv_indices: Tensor | None,
+        normalized_n0: Tensor | None = None,
     ) -> Tensor:
         """按调制阶数稀疏路由作用于 ``[B, L, C, S, K]`` 的同输出通道子模块。
 
@@ -568,6 +620,8 @@ class NeuralPDSCHReceiver(nn.Module):
             inputs: 待处理张量，形状 ``[B, L, C_in, S, K]``。
             active_groups: 由 ``_build_qm_routing`` 生成的活跃 ``(order, indices)`` 列表。
             inv_indices: 多调制批次的批顺序还原索引；单调制批次为 ``None``。
+            normalized_n0: 可选每样本归一化复噪声方差 ``[B]``；当目标分支为
+                ``STHSymbolHead`` 时按层数展开为 ``[B_sub * L]`` 传入以驱动 SNR 自适应 STH。
 
         Returns:
             按原批次样本顺序排列的输出张量，形状 ``[B, L, C_out, S, K]``。
@@ -576,7 +630,16 @@ class NeuralPDSCHReceiver(nn.Module):
         if len(active_groups) == 1:
             order = active_groups[0][0]
             flat = inputs.reshape(batch * layers, channels, symbols, subcarriers)
-            output = modules[str(order)](flat)
+            branch = modules[str(order)]
+            if isinstance(branch, STHSymbolHead):
+                flat_n0 = (
+                    normalized_n0.repeat_interleave(layers)
+                    if normalized_n0 is not None
+                    else None
+                )
+                output = branch(flat, noise_var=flat_n0)
+            else:
+                output = branch(flat)
             return output.reshape(batch, layers, output.shape[1], symbols, subcarriers)
 
         chunks: list[Tensor] = []
@@ -586,7 +649,16 @@ class NeuralPDSCHReceiver(nn.Module):
             sub_flat = sub_inputs.reshape(
                 sub_batch * layers, channels, symbols, subcarriers
             )
-            sub_output = modules[str(order)](sub_flat)
+            branch = modules[str(order)]
+            if isinstance(branch, STHSymbolHead):
+                sub_flat_n0 = (
+                    normalized_n0.index_select(0, indices).repeat_interleave(layers)
+                    if normalized_n0 is not None
+                    else None
+                )
+                sub_output = branch(sub_flat, noise_var=sub_flat_n0)
+            else:
+                sub_output = branch(sub_flat)
             chunks.append(
                 sub_output.reshape(
                     sub_batch, layers, sub_output.shape[1], symbols, subcarriers
@@ -774,17 +846,36 @@ class NeuralPDSCHReceiver(nn.Module):
         state = self._route_layer_modules(
             self.state_inits, evidence, active_groups, inv_indices
         )
+        sth_n0 = (
+            normalized_n0.detach()
+            if (self.training and self.symbol_sth_snr_adaptive)
+            else None
+        )
         # 仅执行前 steps 轮迭代；深监督开启时每轮后接入共享读出层，推理截断时仅在末轮读出一次。
         iteration_outputs: list[dict[str, Tensor]] | None = [] if collect_all else None
         for iteration in self.iterations[:steps]:
             state = iteration(state, evidence)
             if iteration_outputs is not None:
                 iteration_outputs.append(
-                    self._readout(state, active_groups, inv_indices, data_mask, rms)
+                    self._readout(
+                        state,
+                        active_groups,
+                        inv_indices,
+                        data_mask,
+                        rms,
+                        normalized_n0=sth_n0,
+                    )
                 )
 
         if iteration_outputs is not None:
             final_output: dict[str, Any] = dict(iteration_outputs[-1])
             final_output["iteration_outputs"] = iteration_outputs
             return final_output
-        return self._readout(state, active_groups, inv_indices, data_mask, rms)
+        return self._readout(
+            state,
+            active_groups,
+            inv_indices,
+            data_mask,
+            rms,
+            normalized_n0=sth_n0,
+        )

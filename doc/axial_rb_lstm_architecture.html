@@ -383,14 +383,14 @@
         <h1>AxialRBLSTMReceiver 模型结构图</h1>
         <span class="arch-pill mono">rb_axial_bilstm_v1</span>
       </div>
-      <p>2×2 MIMO 5G NR PDSCH 三轴解耦 BiLSTM（32 对齐安全隐维）+ V5 精修局部混合卷积接收机 — 数据隔离导频入口(逐点基线+3×3 DSConv 残差) · 65ch 增强证据 · 逐 RE MLP 调制路由初始化 · 时间(64)/频域 RB(96+1×3 旁路)/空间层(64)三轴 BiLSTM · 3×3 DSConv 信道头 · 均衡符号头训练期 STH+残差抗牢窗层 · 逐轮深监督与推理截断</p>
+      <p>2×2 MIMO 5G NR PDSCH 三轴解耦 BiLSTM（32 对齐安全隐维）+ V5 精修局部混合卷积接收机 — 数据隔离导频入口(逐点基线+3×3 DSConv 残差) · 65ch 增强证据 · 逐 RE MLP 调制路由初始化 · 时间(64)/频域 RB(96+1×3 旁路)/空间层(64)三轴 BiLSTM · 3×3 DSConv 信道头 · 符号头训练期 SNR 自适应限幅 STH+残差抗牢窗层 · 逐轮深监督与推理截断</p>
       <div class="badges">
         <span class="badge">总参数量 1,505,550 (关闭 STH 1,505,545 · 关闭符号头 1,483,130)</span>
         <span class="badge">32 对齐安全 BiLSTM (64/32/64/96/64) · AMP/FP32 一致</span>
         <span class="badge">V5 精修局部 DSConv (NHWC · 导频数据隔离)</span>
         <span class="badge">自适应带宽 1..275 RB · 零补零污染</span>
         <span class="badge">调制路由 Q<sub>m</sub> ∈ {2, 4, 6, 8, 10}</span>
-        <span class="badge">符号头 STH + 残差抗牢窗 (训练期生效 / 推理期零开销剥离)</span>
+        <span class="badge">符号头 SNR 自适应+上限约束 STH 残差 (训练期生效 / 推理期零开销剥离)</span>
         <span class="badge">逐轮深监督 + 推理截断 (1..3 轮)</span>
         <span class="badge">无 CSI 输入泄露</span>
       </div>
@@ -1115,16 +1115,16 @@
 </g>
 <path class="wire-main" d="M 251 1652 L 251 1662" marker-end="url(#arrow-main)" />
 <path class="wire-main" d="M 251 1720 L 251 1732" marker-end="url(#arrow-main)" />
-<g class="node-card" data-tip="STHSymbolHead (use_symbol_sth=True)：训练期对 ch 0..1 施加可分离 1D PAM STH + 尺度保持残差 r_3 = α·r_2 + (1−α)·S_X(r_2; σ²_Qm)（FP32 防溢出，每调制独享可学习 σ²_Qm），吸收 MMSE 牢窗网格畸变并防止小方差梯度消失；评估与推理期完全剥离，零额外开销直通输出 r_2">
+<g class="node-card" data-tip="STHSymbolHead (use_symbol_sth=True, snr_adaptive=True, max_sigma2_ratio=1.0)：训练期对 ch 0..1 施加可分离 1D PAM STH + 尺度保持残差 r_3 = α·r_2 + (1−α)·S_X(r_2; σ²_eff)（FP32 防溢出），每样本方差 σ²_eff(b) = clamp(s_Qm · normalized_n0(b), 1e-5, (d_min/2)²)，由每调制独享可学习缩放因子 s_Qm 驱动且按星座半最小间距平方封顶以彻底抑制高阶 QAM 星座外扩；评估与推理期完全剥离，零额外开销直通输出 r_2">
   <defs><clipPath id="clip_52_1732_398_78"><rect x="52" y="1732" width="398" height="78" rx="10" /></clipPath></defs>
   <rect class="card-gate" x="52" y="1732" width="398" height="78" rx="10" filter="url(#card-shadow)" />
   <rect class="acc-gate" x="52" y="1732" width="4" height="78" clip-path="url(#clip_52_1732_398_78)" />
   <rect class="chip-gate" x="387" y="1738" width="56" height="15" rx="4" />
   <text class="t-tag" fill="var(--gate-accent)" x="415" y="1748.6" text-anchor="middle">STH+Res</text>
-  <text class="t-node" x="234" y="1752.8" text-anchor="middle">STH + 残差抗牢窗层 (STHSymbolHead · 仅 I/Q)</text>
-  <text class="t-mono" style="font-size:10.3px" x="251" y="1772" text-anchor="middle">Train: r<tspan baseline-shift="sub" font-size="78%">3</tspan>=α·r<tspan baseline-shift="sub" font-size="78%">2</tspan>+(1−α)·S<tspan baseline-shift="sub" font-size="78%">X</tspan>(r<tspan baseline-shift="sub" font-size="78%">2</tspan>; σ<tspan baseline-shift="super" font-size="78%">2</tspan><tspan baseline-shift="sub" font-size="78%">Qm</tspan>)  (α=0.5, FP32)</text>
-  <rect class="chip-gate" x="68" y="1782" width="366" height="20" rx="5" />
-  <text class="t-mono" style="font-size:10.1px" x="251" y="1795.4" text-anchor="middle">Eval/Infer: 剥离 STH 零开销直通 r<tspan baseline-shift="sub" font-size="78%">2</tspan> (消除星座网格畸变)</text>
+  <text class="t-node" x="234" y="1752.8" text-anchor="middle">SNR 自适应限幅 STH + 残差层 (仅 I/Q)</text>
+  <text class="t-mono" style="font-size:10.1px" x="251" y="1772" text-anchor="middle">Train: r<tspan baseline-shift="sub" font-size="78%">3</tspan> = 0.5·r<tspan baseline-shift="sub" font-size="78%">2</tspan> + 0.5·S<tspan baseline-shift="sub" font-size="78%">X</tspan>(r<tspan baseline-shift="sub" font-size="78%">2</tspan>; σ<tspan baseline-shift="super" font-size="78%">2</tspan><tspan baseline-shift="sub" font-size="78%">eff</tspan>)  (FP32)</text>
+  <rect class="chip-gate" x="62" y="1782" width="378" height="20" rx="5" />
+  <text class="t-mono" style="font-size:9.6px" x="251" y="1795.4" text-anchor="middle">σ<tspan baseline-shift="super" font-size="78%">2</tspan><tspan baseline-shift="sub" font-size="78%">eff</tspan>=clamp(s<tspan baseline-shift="sub" font-size="78%">Qm</tspan>·n<tspan baseline-shift="sub" font-size="78%">0</tspan>, 1e-5, (d<tspan baseline-shift="sub" font-size="78%">min</tspan>/2)<tspan baseline-shift="super" font-size="78%">2</tspan>) · Eval/Infer直通 r<tspan baseline-shift="sub" font-size="78%">2</tspan></text>
 </g>
 <rect class="box-cont" x="488" y="1568" width="470" height="164" rx="13" />
 <circle cx="512" cy="1590" r="10" fill="var(--cont-badge)" />
@@ -1232,7 +1232,7 @@
   <rect class="chip-prep" x="106" y="1985.5" width="1228" height="19" rx="5" />
   <text class="t-mono" x="720" y="1998.8" text-anchor="middle">L<tspan baseline-shift="sub" font-size="78%">total</tspan> = Σ<tspan baseline-shift="sub" font-size="78%">t=1..3</tspan> w<tspan baseline-shift="sub" font-size="78%">t</tspan>·(1.0·L<tspan baseline-shift="sub" font-size="78%">bit</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan> + 0.2·L<tspan baseline-shift="sub" font-size="78%">sym</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan>[STH+Res/可选] + 0.05·L<tspan baseline-shift="sub" font-size="78%">ch</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan> + 0.05·L<tspan baseline-shift="sub" font-size="78%">pilot</tspan><tspan baseline-shift="super" font-size="78%">(t)</tspan>) · 推理 --num-iterations k 截断</text>
 </g>
-<text class="t-note" x="720" y="2030" text-anchor="middle">注：默认预设采用 32 对齐 BiLSTM (64/32/64/96/64) + V5 局部混合卷积 + 均衡符号头训练期 STH 残差抗牢窗层 (α=0.5, +5 标量 σ²_Qm, 推理零开销剥离)；支持 use_symbol_head / use_symbol_sth 消融与 num_iterations ∈ [1, 3] 截断。</text>
+<text class="t-note" x="720" y="2030" text-anchor="middle">注：默认预设采用 32 对齐 BiLSTM (64/32/64/96/64) + V5 局部混合卷积 + 均衡符号头训练期 SNR 自适应限幅 STH 残差层 (α=0.5, +5 缩放标量 s_Qm, 上限 (d_min/2)², 推理零开销剥离)；支持 use_symbol_head / use_symbol_sth 消融与 num_iterations ∈ [1, 3] 截断。</text>
         </svg>
       </div>
     </div>
@@ -1250,7 +1250,7 @@
           <tr><td class="mono">pilot_encoder</td><td class="mono">120,616</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:8.0%"></div></div><span class="pct-text mono">8.0%</span></div></td><td>AxialPilotPropagator (导频数据隔离逐点基线+2层 3×3 DSConv 残差 + RB 64 / 时间 32 BiLSTM)</td></tr>
           <tr><td class="mono">state_inits</td><td class="mono">43,200</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:2.9%"></div></div><span class="pct-text mono">2.9%</span></div></td><td>5 套独立纯逐 RE StateInitializer MLP (65→64→64，按 qm 稀疏路由)</td></tr>
           <tr><td class="mono">bit_heads</td><td class="mono">23,390</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:1.6%"></div></div><span class="pct-text mono">1.6%</span></div></td><td>5 套调制专属 PointwiseHead MLP (64→Q<sub>m</sub>，按 qm 稀疏路由)</td></tr>
-          <tr><td class="mono">symbol_heads</td><td class="mono">22,420</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:1.5%"></div></div><span class="pct-text mono">1.5%</span></div></td><td>5 套独立 STHSymbolHead（PointwiseHead MLP 64→3 + 训练期可学习 STH 方差 <span class="mono">log_sigma2</span>，+5 参数；<span class="mono">use_symbol_head=false</span> 时移除，总参降至 1,483,130）</td></tr>
+          <tr><td class="mono">symbol_heads</td><td class="mono">22,420</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:1.5%"></div></div><span class="pct-text mono">1.5%</span></div></td><td>5 套独立 STHSymbolHead（PointwiseHead MLP 64→3 + SNR 自适应限幅 STH 缩放标量 <span class="mono">log_noise_scale</span>，+5 参数；<span class="mono">use_symbol_head=false</span> 时移除，总参降至 1,483,130）</td></tr>
           <tr><td class="mono">channel_head</td><td class="mono">5,124</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:0.3%"></div></div><span class="pct-text mono">0.3%</span></div></td><td>跨调制共享 LocalConvHead (3×3 DSConv 64→64→4，监督 ideal_channel)</td></tr>
           <tr><td class="mono">condition</td><td class="mono">320</td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:0.0%"></div></div><span class="pct-text mono">0.0%</span></div></td><td>条件编码 MLP (2→16→16，默认不含 num_rbs)</td></tr>
           <tr><td><strong>总计</strong></td><td class="mono"><strong>1,505,550</strong></td><td><div class="pct-wrap"><div class="pct-bar-bg"><div class="pct-bar-fill" style="width:100%"></div></div><span class="pct-text mono"><strong>100.0%</strong></span></div></td><td>32 对齐三轴 BiLSTM + V5 精修局部混合卷积 + 训练期 STH 残差抗牢窗层 · 支持 1..275 RB 自适应</td></tr>
@@ -1269,7 +1269,7 @@
           <tr><td><strong>32 对齐 AMP/FP32 一致性</strong></td><td>全部 5 类 BiLSTM 隐维统一 32 对齐（<span class="mono">64/32/64/96/64</span>）以规避 cuDNN FP16 Tensor Core RNN 核在 <span class="mono">48/80</span> 维下的静默精度异常；训练启动前执行 <span class="mono">verify_amp_fp32_consistency</span> 自检并在异常驱动上自动回退 <span class="mono">force_fp32_lstm=True</span>。</td></tr>
           <tr><td><strong>V5 精修局部混合卷积</strong></td><td><span class="mono">use_local_conv=True</span>（默认预设）：导频入口先按 <span class="mono">dmrs_mask</span> 屏蔽数据 RE <span class="mono">rx_features</span> 再以逐点基线 + 2 层 <span class="mono">3×3</span> DSConv 残差插值、主干频域 <span class="mono">(1×3)</span> 全分辨率旁路与信道头 <span class="mono">3×3</span> DSConv（原生 NHWC 零拷贝）；<span class="mono">state_inits</span>/符号/比特头保持纯逐 RE MLP 防止随机符号混叠；设 <span class="mono">False</span> 兼容历史纯 BiLSTM。</td></tr>
           <tr><td><strong>调制稀疏路由</strong></td><td><span class="mono">state_inits</span>、<span class="mono">symbol_heads</span>（启用时）与 <span class="mono">bit_heads</span> 共用 <span class="mono">_build_qm_routing</span>；未命中分支梯度为 <span class="mono">None</span>，推理完全跳过。</td></tr>
-          <tr><td><strong>均衡符号头与 STH 残差抗牢窗</strong></td><td><span class="mono">use_symbol_head=True</span> + <span class="mono">use_symbol_sth=True</span>（默认预设，可由 <span class="mono">--no-use-symbol-head</span> / <span class="mono">--no-use-symbol-sth</span> 消融）：训练期在各调制符号头 I/Q 输出后串联 3GPP 方形 M-QAM 可分离 1D PAM STH + 尺度保持残差层 <span class="mono">r<sub>3</sub> = α·r<sub>2</sub> + (1−α)·S<sub>X</sub>(r<sub>2</sub>; σ²<sub>Qm</sub>)</span>（默认 <span class="mono">α=0.5</span>，FP32 计算防 AMP 溢出，每调制按 <span class="mono">3/(2(2<sup>Qm</sup>−1))</span> 初始化可学习 <span class="mono">σ²<sub>Qm</sub></span>），将 MMSE 诱导的星座牢窗网格畸变交由 STH 承接并维持残差梯度与外圈幅度锚定；验证与推理期自动剥离 STH，零额外开销输出干净类高斯均衡星座 <span class="mono">r<sub>2</sub></span>。</td></tr>
+          <tr><td><strong>均衡符号头与 SNR 自适应限幅 STH</strong></td><td><span class="mono">use_symbol_head=True</span> + <span class="mono">use_symbol_sth=True</span> + <span class="mono">symbol_sth_snr_adaptive=True</span> + <span class="mono">symbol_sth_max_sigma2_ratio=1.0</span>（默认预设，可由 CLI 开关消融）：训练期在各调制符号头 I/Q 后串联 3GPP 方形 M-QAM 可分离 1D PAM STH + 尺度保持残差 <span class="mono">r<sub>3</sub> = 0.5·r<sub>2</sub> + 0.5·S<sub>X</sub>(r<sub>2</sub>; σ²<sub>eff</sub>)</span>（FP32 防 AMP 溢出），每样本方差 <span class="mono">σ²<sub>eff</sub>(b) = clamp(s<sub>Qm</sub>·normalized_n0(b), 1e-5, (d<sub>min</sub>/2)²)</span>（仅 +5 个可学习缩放因子 <span class="mono">s<sub>Qm</sub></span>，初值 2.0），按星座半最小间距平方封顶并在低 SNR 饱和样本上截断梯度，既避免宽 SNR 下低 SNR 拉爆高阶 QAM 方差诱发外圈扩张，又在验证与推理期零开销剥离直通输出 <span class="mono">r<sub>2</sub></span>。</td></tr>
           <tr><td><strong>层轴 BiLSTM 跨层融合</strong></td><td>逐 RE 沿空间层轴 <span class="mono">L=2</span> 双向扫描（<span class="mono">layer_lstm_hidden=64</span>），双线性分支免拼接融合 <span class="mono">65ch</span> 固定证据完成正/逆序门控干扰消除（Bi-SIC），跨 RE 零串扰。</td></tr>
           <tr><td><strong>逐轮深监督与截断</strong></td><td><span class="mono">deep_supervision=True</span> 时每轮三轴块后均经共享读出层并由 <span class="mono">ReceiverLoss</span> 累加全轮损失；推理期经 <span class="mono">num_iterations</span> / <span class="mono">--num-iterations</span> 自由截断深度（<span class="mono">1..3</span>）且跳过后续块。</td></tr>
           <tr><td><strong>LLR 符号约定</strong></td><td><span class="mono">bit_logits</span> 正值表示 bit 1（<span class="mono">infer.py</span> 导出字段名 <span class="mono">bit_llr_positive_one</span>）。</td></tr>

@@ -29,9 +29,12 @@ from .receivers import (
     resolve_architecture,
 )
 from .sth import (
+    DEFAULT_STH_INIT_NOISE_SCALE,
+    DEFAULT_STH_MAX_SIGMA2_RATIO,
     DEFAULT_STH_RESIDUAL_WEIGHT,
     ResidualSoftThresholding,
     STHSymbolHead,
+    default_sth_max_sigma2,
     default_sth_sigma2,
     qam_pam_levels,
 )
@@ -40,6 +43,8 @@ __all__ = [
     "AXIAL_RBLSTM_ARCHITECTURE",
     "AxialRBLSTMReceiver",
     "DEFAULT_ARCHITECTURE",
+    "DEFAULT_STH_INIT_NOISE_SCALE",
+    "DEFAULT_STH_MAX_SIGMA2_RATIO",
     "DEFAULT_STH_RESIDUAL_WEIGHT",
     "LEGACY_CNN_ARCHITECTURE",
     "MODEL_ALIASES",
@@ -53,6 +58,7 @@ __all__ = [
     "adapt_model_config",
     "build_receiver",
     "default_model_config",
+    "default_sth_max_sigma2",
     "default_sth_sigma2",
     "get_model_architecture",
     "get_preset_config_path",
